@@ -2,6 +2,33 @@ use std::rc::Rc;
 use crate::heap::{JObject, JValue, NativePayload};
 
 impl super::Vm {
+    /// `Array.newInstance`: an array of `dims.len()` dimensions whose
+    /// innermost component type is the class `component` stands for.
+    fn new_reflective_array(&mut self, component: Option<&JValue>, dims: &[i32]) -> JValue {
+        let Some(component) = component.and_then(|c| c.as_ref()).and_then(|c| self.class_id_from_class_object(c)) else {
+            self.throw_null_pointer("componentType");
+            return JValue::Void;
+        };
+        let is_void = self.class_record(component).is_some_and(|r| r.internal_name == "void");
+        if dims.is_empty() || dims.len() > 255 || is_void {
+            let _ = self.vm_error("java/lang/IllegalArgumentException", "bad array type or dimensions".to_owned());
+            return JValue::Void;
+        }
+        if let Some(&negative) = dims.iter().find(|&&n| n < 0) {
+            let _ = self.vm_error("java/lang/NegativeArraySizeException", negative.to_string());
+            return JValue::Void;
+        }
+        let mut class_id = component;
+        for _ in dims {
+            class_id = self.array_class_of(class_id);
+        }
+        let sizes: Vec<usize> = dims.iter().map(|&n| n as usize).collect();
+        match self.create_multi_array(class_id, &sizes) {
+            Ok(array) => JValue::Ref(Some(array)),
+            Err(_) => JValue::Void,
+        }
+    }
+
     pub(super) fn native_static(
         &mut self,
         _class_name: &str,
@@ -171,47 +198,15 @@ impl super::Vm {
                         return Some(JValue::Void);
                     }
                 };
-                Some(JValue::Ref(Some(self.class_object(name))))
-            }
-            ("java/lang/Class", "forName0", "(Ljava/lang/String;)Ljava/lang/Class;") => {
-                let runtime_name = match _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| r.borrow().as_java_string().map(|s| s.to_owned()))
-                {
-                    Some(n) => n,
-                    None => {
-                        self.throw_null_pointer("Class.forName: className is null");
-                        return Some(JValue::Void);
-                    }
-                };
-                let internal = Self::class_internal_name_from_runtime_name(&runtime_name);
-                // Primitive class names are VM-defined synthetic Class objects.
-                if matches!(
-                    internal.as_str(),
+                if !matches!(
+                    name.as_str(),
                     "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double" | "void"
                 ) {
-                    return Some(JValue::Ref(Some(self.class_object(internal))));
+                    let _ = self.vm_error("java/lang/IllegalArgumentException", name);
+                    return Some(JValue::Void);
                 }
-                // Array descriptors (e.g. "[I", "[Ljava/lang/String;") are synthetic types
-                // not backed by a ClassFile entry — return a class object directly.
-                if internal.starts_with('[') {
-                    return Some(JValue::Ref(Some(self.class_object(internal))));
-                }
-                self.ensure_class_ready(&internal);
-                match self.classes.get(&internal) {
-                    Some(super::LazyClass::Ready(_)) => {}
-                    Some(super::LazyClass::ParseError(msg)) => {
-                        let msg = msg.clone();
-                        self.throw_class_format_error(&msg);
-                        return Some(JValue::Void);
-                    }
-                    _ => {
-                        self.throw_class_not_found(&runtime_name);
-                        return Some(JValue::Void);
-                    }
-                }
-                Some(JValue::Ref(Some(self.class_object(internal))))
+                let class_id = self.primitive_class(&name);
+                Some(JValue::Ref(Some(self.mirror(class_id))))
             }
             ("java/lang/Class", "forName1", "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;") => {
                 let runtime_name = match _args
@@ -227,12 +222,10 @@ impl super::Vm {
                 };
                 let initialize = _args.get(1).map(|v| v.as_int() != 0).unwrap_or(true);
                 let internal = Self::class_internal_name_from_runtime_name(&runtime_name);
-                if internal.starts_with('[') {
-                    return Some(JValue::Ref(Some(self.class_object(internal))));
-                }
-                // The class is loaded as if `loader` initiated it. A null loader
-                // is the bootstrap loader, which has no loader object: it finds
-                // the classes the VM itself defined without calling back into
+                // The class is loaded as if `loader` initiated it; an array
+                // class through its component type. A null loader is the
+                // bootstrap loader, which has no loader object: it finds the
+                // classes the VM itself defined without calling back into
                 // ClassLoader.loadClass, which delegates here.
                 let initiating_loader = match _args.get(2).and_then(|v| v.as_ref()) {
                     Some(loader) => self.loader_id_for_classloader(loader),
@@ -246,7 +239,7 @@ impl super::Vm {
                 if initialize && self.ensure_class_init(class_id).is_err() {
                     return Some(JValue::Void);
                 }
-                self.class_object_for_id(class_id).map(|class| JValue::Ref(Some(class)))
+                Some(JValue::Ref(Some(self.mirror(class_id))))
             }
             ("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;") => {
                 let cl = self.get_or_create_system_classloader();
@@ -411,72 +404,22 @@ impl super::Vm {
                 Some(JValue::Void)
             }
             ("java/lang/reflect/Array", "newInstance", "(Ljava/lang/Class;I)Ljava/lang/Object;") => {
-                let component = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|c| self.class_internal_name_from_obj(c))
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let len = _args.get(1).map(|v| v.as_int().max(0) as usize).unwrap_or(0);
-                let arr = match component.as_str() {
-                    "boolean" => JObject::new_array("[Z", vec![JValue::Int(0); len]),
-                    "byte" => JObject::new_array("[B", vec![JValue::Int(0); len]),
-                    "char" => JObject::new_array("[C", vec![JValue::Int(0); len]),
-                    "short" => JObject::new_array("[S", vec![JValue::Int(0); len]),
-                    "int" => JObject::new_array("[I", vec![JValue::Int(0); len]),
-                    "long" => JObject::new_array("[J", vec![JValue::Long(0); len]),
-                    "float" => JObject::new_array("[F", vec![JValue::Float(0.0); len]),
-                    "double" => JObject::new_array("[D", vec![JValue::Double(0.0); len]),
-                    _ if component.starts_with('[') => {
-                        JObject::new_array(format!("[{component}"), vec![JValue::Ref(None); len])
-                    }
-                    _ => JObject::new_array(format!("[L{component};"), vec![JValue::Ref(None); len]),
-                };
-                Some(JValue::Ref(Some(arr)))
+                let len = _args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                Some(self.new_reflective_array(_args.first(), &[len]))
             }
             ("java/lang/reflect/Array", "newInstance", "(Ljava/lang/Class;[I)Ljava/lang/Object;") => {
-                let component_class = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .cloned();
-                let defining_loader = component_class
-                    .as_ref()
-                    .and_then(|c| self.class_id_from_class_object(c))
-                    .and_then(|class_id| self.class_record(class_id).map(|record| record.defining_loader))
-                    .unwrap_or(super::class_identity::LoaderId::BOOTSTRAP);
-                let component = component_class
-                    .as_ref()
-                    .and_then(|c| self.class_internal_name_from_obj(c))
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let dims = _args
-                    .get(1)
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| match &r.borrow().native {
-                        NativePayload::Array(v) => Some(v.iter().map(|x| x.as_int().max(0) as usize).collect::<Vec<_>>()),
-                        NativePayload::IntArray(v) => Some(v.iter().map(|x| (*x).max(0) as usize).collect::<Vec<_>>()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                if dims.is_empty() {
-                    return Some(JValue::Ref(None));
-                }
-                let base_desc = match component.as_str() {
-                    "boolean" => "Z".to_owned(),
-                    "byte" => "B".to_owned(),
-                    "char" => "C".to_owned(),
-                    "short" => "S".to_owned(),
-                    "int" => "I".to_owned(),
-                    "long" => "J".to_owned(),
-                    "float" => "F".to_owned(),
-                    "double" => "D".to_owned(),
-                    _ if component.starts_with('[') => component,
-                    _ => format!("L{component};"),
+                let dims = match _args.get(1).and_then(|v| v.as_ref()) {
+                    Some(dims) => match &dims.borrow().native {
+                        NativePayload::Array(v) => v.iter().map(|x| x.as_int()).collect::<Vec<_>>(),
+                        NativePayload::IntArray(v) => v.clone(),
+                        _ => Vec::new(),
+                    },
+                    None => {
+                        self.throw_null_pointer("dimensions");
+                        return Some(JValue::Void);
+                    }
                 };
-                let desc = format!("{}{}", "[".repeat(dims.len()), base_desc);
-                Some(JValue::Ref(Some(self.create_multi_array_for_descriptor(
-                    &desc,
-                    defining_loader,
-                    &dims,
-                ))))
+                Some(self.new_reflective_array(_args.first(), &dims))
             }
             ("java/lang/reflect/Array", "getLength", "(Ljava/lang/Object;)I") => {
                 let len = _args

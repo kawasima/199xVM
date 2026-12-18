@@ -10,6 +10,17 @@ use super::cp_cache::{CpCache, CpCacheEntry, ResolvedFieldEntry};
 use super::descriptors::*;
 use super::frame::*;
 
+/// The result of searching a method's exception table.
+pub(crate) enum HandlerSearch {
+    /// The handler's pc and the exception to give it.
+    Found(usize, JValue),
+    NotFound,
+    /// Resolving a handler's catch type failed: that failure, `err`, is now
+    /// the exception, searched for from the failing handler's pc as
+    /// HotSpot's `exception_handler_for_exception` does.
+    Replaced { err: String, pc: usize },
+}
+
 impl Vm {
     /// Search exception_table for a matching handler.
     /// Returns (handler_pc, exception_object) if found.
@@ -18,39 +29,44 @@ impl Vm {
         method: &Method,
         throw_pc: usize,
         err_msg: &str,
-    ) -> Option<(usize, JValue)> {
+    ) -> HandlerSearch {
         let exc_class = exception_class_of(err_msg);
-        let exception_table = &method.code.as_ref()?.exception_table;
+        let Some(code) = method.code.as_ref() else {
+            return HandlerSearch::NotFound;
+        };
 
-        for entry in exception_table {
+        for entry in &code.exception_table {
             let start = entry.start_pc as usize;
             let end = entry.end_pc as usize;
             if throw_pc < start || throw_pc >= end {
                 continue;
             }
             // catch_type == 0 means catch-all (finally).
-            if entry.catch_type == 0 {
-                let exc_obj = self.take_or_create_exception(exc_class, err_msg);
-                return Some((entry.handler_pc as usize, exc_obj));
+            if entry.catch_type != 0 {
+                // The thrown exception is set aside while the catch type
+                // resolves, so a resolution failure is told apart from a
+                // catch type that does not match.
+                let thrown = self.pending_exception_mut().take();
+                let catch_class_id = match self.resolve_symbolic_class(method.class_id, &method.cp, entry.catch_type) {
+                    Ok(catch_class_id) => catch_class_id,
+                    Err(err) => return HandlerSearch::Replaced { err, pc: entry.handler_pc as usize },
+                };
+                *self.pending_exception_mut() = thrown;
+                let JValue::Ref(Some(thrown)) = self.take_or_create_exception(exc_class, err_msg) else {
+                    unreachable!("take_or_create_exception returns an exception object")
+                };
+                let caught = self.object_is_instance_of(&thrown, catch_class_id);
+                *self.pending_exception_mut() = Some(thrown);
+                if !caught {
+                    continue;
+                }
             }
-            // A catch type that does not resolve cannot be the thrown class.
-            let Some(catch_class_id) = self.resolve_supertype_quietly(method.class_id, &method.cp, entry.catch_type) else {
-                continue;
-            };
-            let thrown = self.pending_exception_mut().clone();
-            let caught = match thrown {
-                Some(thrown) => self.object_is_instance_of(&thrown, catch_class_id),
-                None => self.class_id_by_name(exc_class)
-                    .is_some_and(|thrown_class_id| self.is_subtype_of(thrown_class_id, catch_class_id)),
-            };
-            if caught {
-                let exc_obj = self.take_or_create_exception(exc_class, err_msg);
-                return Some((entry.handler_pc as usize, exc_obj));
-            }
+            let exc_obj = self.take_or_create_exception(exc_class, err_msg);
+            return HandlerSearch::Found(entry.handler_pc as usize, exc_obj);
         }
         // No handler found — do NOT clear pending_exception here; it must survive
         // propagation through intermediate frames until a handler is found upstream.
-        None
+        HandlerSearch::NotFound
     }
 
     /// Take the pending exception object if set, or create a new one.
@@ -768,30 +784,7 @@ impl Vm {
                 0xbb => { // new
                     let idx = read_u16(code, &mut frame.pc);
                     let new_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
-                    let new_class = self.class_record(new_class_id)
-                        .map(|record| record.internal_name.clone())
-                        .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid resolved class".to_owned())?;
-                    // Run <clinit> for the class being instantiated.
-                    self.ensure_class_init(new_class_id)?;
-                    // A ParseError entry means the class was registered but malformed —
-                    // surface consistently as ClassFormatError (same as Class.forName0 path).
-                    if matches!(self.classes_by_id.get(&new_class_id), Some(super::LazyClass::ParseError(_)))
-                        || matches!(self.classes.get(&new_class), Some(super::LazyClass::ParseError(_)))
-                    {
-                        self.throw_class_format_error(&new_class);
-                        return Err(format!("java/lang/ClassFormatError: malformed class file for {new_class}"));
-                    }
-                    let obj = if self.resolve_class_by_id(new_class_id).is_some() {
-                        // Class is loaded (bytecode available) — use plain object.
-                        self.new_object_for_class_id(new_class_id)?
-                    } else {
-                        match new_class.as_str() {
-                            // JDK collection types backed by Array payload (no shim loaded).
-                            "java/util/ArrayList" | "java/util/LinkedList" =>
-                                JObject::new_array(new_class, vec![]),
-                            _ => JObject::new(&new_class),
-                        }
-                    };
+                    let obj = self.instantiate(new_class_id)?;
                     frame.stack.push(JValue::Ref(Some(obj)));
                 }
                 0xbc => { // newarray
@@ -802,27 +795,24 @@ impl Vm {
                     }
                     let count = count_int as usize;
                     let (descriptor, elements) = match atype {
-                        4 => ("[Z", vec![JValue::Int(0); count]),   // boolean
-                        5 => ("[C", vec![JValue::Int(0); count]),   // char
-                        6 => ("[F", vec![JValue::Float(0.0); count]), // float
-                        7 => ("[D", vec![JValue::Double(0.0); count]), // double
-                        8 => ("[B", vec![JValue::Int(0); count]),   // byte
-                        9 => ("[S", vec![JValue::Int(0); count]),   // short
-                        10 => ("[I", vec![JValue::Int(0); count]),  // int
-                        11 => ("[J", vec![JValue::Long(0); count]), // long
-                        _ => ("[Ljava/lang/Object;", vec![JValue::Ref(None); count]),
+                        4 => ('Z', vec![JValue::Int(0); count]),
+                        5 => ('C', vec![JValue::Int(0); count]),
+                        6 => ('F', vec![JValue::Float(0.0); count]),
+                        7 => ('D', vec![JValue::Double(0.0); count]),
+                        8 => ('B', vec![JValue::Int(0); count]),
+                        9 => ('S', vec![JValue::Int(0); count]),
+                        10 => ('I', vec![JValue::Int(0); count]),
+                        11 => ('J', vec![JValue::Long(0); count]),
+                        _ => return Err(self.vm_error("java/lang/VerifyError", format!("newarray: bad atype {atype}"))),
                     };
-                    let class_id = self.primitive_array_class_id(descriptor);
+                    let class_id = self.primitive_array_class(descriptor);
                     let arr = self.new_array_for_class_id(class_id, elements)?;
                     frame.stack.push(JValue::Ref(Some(arr)));
                 }
                 0xbd => { // anewarray
                     let idx = read_u16(code, &mut frame.pc);
                     let elem_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
-                    let array_class_id = self.resolve_array_class_for_component(
-                        caller_class_id,
-                        elem_class_id,
-                    )?;
+                    let array_class_id = self.array_class_of(elem_class_id);
                     let count_int = frame.stack.pop().unwrap().as_int();
                     if count_int < 0 {
                         return Err(format!("java/lang/NegativeArraySizeException: {count_int}"));
@@ -848,7 +838,7 @@ impl Vm {
                         dim_sizes.push(n as usize);
                     }
                     dim_sizes.reverse();
-                    let arr = self.create_multi_array_for_class_id(array_class_id, &dim_sizes)?;
+                    let arr = self.create_multi_array(array_class_id, &dim_sizes)?;
                     frame.stack.push(JValue::Ref(Some(arr)));
                 }
                 0xbe => { // arraylength
@@ -1024,13 +1014,7 @@ impl Vm {
     }
 
     fn read_static_field_target(&mut self, target: &ResolvedFieldTarget) -> JValue {
-        // Transitional Phase 4 bridge: static storage is still name-keyed until
-        // Phase 5, but bytecode resolution now chooses the declaring ClassId.
-        if let Some(v) = self.static_fields
-            .get(&target.owner_class)
-            .and_then(|fields| fields.get(&target.name))
-            .cloned()
-        {
+        if let Some(v) = self.static_field(target.owner_class_id, &target.name).cloned() {
             if target.owner_class == "java/lang/System" && target.name == "in" {
                 if let Some(r) = v.as_ref() {
                     self.system_stdin = Some(r.clone());
@@ -1062,20 +1046,7 @@ impl Vm {
     }
 
     fn write_static_field_target(&mut self, target: &ResolvedFieldTarget, value: JValue) {
-        // Transitional Phase 4 bridge: replace with ClassId-keyed static state in Phase 5.
-        // Update in place when the field exists, so a write copies no names.
-        if let Some(slot) = self
-            .static_fields
-            .get_mut(&target.owner_class)
-            .and_then(|fields| fields.get_mut(&target.name))
-        {
-            *slot = value;
-            return;
-        }
-        self.static_fields
-            .entry(target.owner_class.clone())
-            .or_default()
-            .insert(target.name.clone(), value);
+        self.set_static_field(target.owner_class_id, &target.name, value);
     }
 
     fn resolve_cached_field_target(

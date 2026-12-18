@@ -68,10 +68,7 @@ impl Vm {
         }
         let class_id = match self.receiver_class_id(&this) {
             Some(class_id) => Some(class_id),
-            None => {
-                self.ensure_class_ready(class_name);
-                self.class_id_for_name(class_name)
-            }
+            None => self.system_class_id(class_name),
         };
         let lookup = class_id.map(|class_id| self.lookup_method(class_id, method_name, descriptor, MethodLookupMode::Select));
         match lookup.as_deref() {

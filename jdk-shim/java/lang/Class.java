@@ -51,6 +51,19 @@ public final class Class<T> implements Type {
         return (lastDot >= 0) ? n.substring(lastDot + 1) : n;
     }
 
+    public String getPackageName() {
+        Class<?> c = this;
+        while (c.isArray()) {
+            c = c.getComponentType();
+        }
+        if (c.isPrimitive()) {
+            return "java.lang";
+        }
+        String cn = c.getName();
+        int dot = cn.lastIndexOf('.');
+        return (dot != -1) ? cn.substring(0, dot).intern() : "";
+    }
+
     public native boolean isInstance(Object obj);
 
     public native boolean isAssignableFrom(Class<?> cls);
@@ -153,14 +166,10 @@ public final class Class<T> implements Type {
         return (A[]) new Annotation[0];
     }
 
-    private static native Class<?> forName0(String className);
-
+    // JDK 25 loads with the caller's class loader (Reflection.getCallerClass);
+    // 199xVM has no caller-sensitive methods, so the system class loader loads.
     public static Class<?> forName(String className) throws ClassNotFoundException {
-        Class<?> c = forName0(className);
-        if (c == null) {
-            throw new ClassNotFoundException(className);
-        }
-        return c;
+        return forName(className, true, ClassLoader.getSystemClassLoader());
     }
 
     private static native Class<?> forName1(String className, boolean initialize, ClassLoader loader);

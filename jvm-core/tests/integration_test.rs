@@ -525,7 +525,6 @@ fn class_get_classloader_reflects_defining_loader_surface() {
 }
 
 #[test]
-#[ignore = "Phase 0 regression target for loader-scoped static and clinit state"]
 fn same_binary_name_under_distinct_loaders_isolates_static_state() {
     let result = run_jar_test(
         "LoaderDistinctStaticStateTest",
@@ -545,14 +544,17 @@ fn caller_loader_context_changes_symbolic_class_resolution() {
     assert_eq!(result, "left|right");
 }
 
+// ClassLoader.findLoadedClass never reports an array class (JDK 25
+// `ClassLoader.checkName` rejects the name), though the VM records the
+// loader that created it as an initiating loader (JVMS 5.3.3).
 #[test]
-fn anewarray_records_caller_as_array_initiating_loader() {
+fn find_loaded_class_does_not_report_array_classes() {
     let result = run_jar_test(
         "AnewArrayInitiatingLoaderTest",
         "run",
         "()Ljava/lang/String;",
     );
-    assert_eq!(result, "[Ljava.lang.String;|found");
+    assert_eq!(result, "[Ljava.lang.String;|missing");
 }
 
 #[test]
@@ -566,7 +568,6 @@ fn loader_linkage_error_survives_symbolic_resolution() {
 }
 
 #[test]
-#[ignore = "Phase 5 regression target for ClassId-scoped static field storage"]
 fn cp_cache_keeps_loader_distinct_member_owners_isolated() {
     let result = run_jar_test(
         "CpCacheOwnerIsolationTest",
@@ -622,10 +623,12 @@ fn invokespecial_on_static_method_throws_icce() {
     assert_eq!(result, "java.lang.IncompatibleClassChangeError");
 }
 
+// JVMS 5.3.5: loading a class loads its superinterfaces; HotSpot (JDK 25)
+// reports the missing one by its internal name.
 #[test]
-fn missing_superinterface_does_not_leave_exception_pending() {
+fn missing_superinterface_fails_class_loading() {
     let result = run_jar_test("MemberSelectionTest", "missingSuperinterface", "()Ljava/lang/String;");
-    assert_eq!(result, "okok4");
+    assert_eq!(result, "NoClassDefFoundError:phase4/MissingI");
 }
 
 #[test]
@@ -863,7 +866,46 @@ fn lambda_is_an_instance_of_a_class_implementing_its_interface() {
 #[test]
 fn custom_loader_class_is_known_by_class_id() {
     let result = run_jar_test("CustomLoaderClassIdentityTest", "run", "()Ljava/lang/String;");
-    assert_eq!(result, "true,clinit,true,true,true");
+    assert_eq!(
+        result,
+        "true,clinit,true,true,true,true:true:true:true:true:true,true:true:true:CNFE:CNFE"
+    );
+}
+
+// JLS 12.4.2: reflection throws what initialization throws as it is; only the
+// target's own exception is wrapped in InvocationTargetException.
+#[test]
+fn reflection_propagates_class_initialization_errors() {
+    let result = run_jar_test("ReflectionInitFailureTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "ExceptionInInitializerError;NoClassDefFoundError;\
+         ExceptionInInitializerError;NoClassDefFoundError;\
+         ITE(UnsupportedOperationException);ITE(UnsupportedOperationException);\
+         InstantiationException"
+    );
+}
+
+#[test]
+fn class_objects_model_primitive_and_array_kinds() {
+    let result = run_jar_test("ClassKindReflectionTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "false,false,true,false,false,true,false,true,true,true,false,true,true,true,2,0,\
+         true,true,true,true,true,[I,[[Ljava.lang.String;,void,CNFE,[I,[[Ljava.lang.String;,CNFE"
+    );
+}
+
+#[test]
+fn pattern_switch_constant_and_enum_labels() {
+    let result = run_jar_test("PatternSwitchLabelsTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "A,long,other,one,big,other,red,color,box,r,g");
+}
+
+#[test]
+fn unresolvable_catch_type_fails_instead_of_skipping_the_handler() {
+    let result = run_jar_test("CatchTypeResolutionTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "NoClassDefFoundError:phase6/MissingEx");
 }
 
 #[test]

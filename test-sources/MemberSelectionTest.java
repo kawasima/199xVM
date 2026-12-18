@@ -69,14 +69,21 @@ public class MemberSelectionTest {
                 });
     }
 
-    /** A superinterface that cannot be loaded does not leave an exception pending. */
+    /**
+     * A class whose superinterface cannot be loaded fails to load (JVMS
+     * 5.3.5 step 3), with the name of the missing interface.
+     */
     public static String missingSuperinterface() throws Exception {
-        return MemberSelectionFixtures.run(
-                "phase4.MissingImpl",
-                new String[] { "phase4.MissingImpl", "phase4.PresentI" },
-                new String[] {
-                    MemberSelectionFixtures.MISSING_IFACE_IMPL_B64,
-                    MemberSelectionFixtures.PRESENT_IFACE_B64
-                });
+        try {
+            return MemberSelectionFixtures.run(
+                    "phase4.MissingImpl",
+                    new String[] { "phase4.MissingImpl", "phase4.PresentI" },
+                    new String[] {
+                        MemberSelectionFixtures.MISSING_IFACE_IMPL_B64,
+                        MemberSelectionFixtures.PRESENT_IFACE_B64
+                    });
+        } catch (NoClassDefFoundError e) {
+            return "NoClassDefFoundError:" + e.getMessage();
+        }
     }
 }

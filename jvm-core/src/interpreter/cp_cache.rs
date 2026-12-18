@@ -5,12 +5,14 @@ use std::rc::Rc;
 /// cache hit on every getfield/putfield does not copy the owner and field names.
 pub(crate) type ResolvedFieldEntry = Rc<super::ResolvedFieldTarget>;
 
-/// A cpCache entry: the resolved method or field of a member reference.
+/// A cpCache entry: what a member reference or invokedynamic call site resolved to.
 pub(crate) enum CpCacheEntry {
     Method(Rc<super::Method>),
     Field(ResolvedFieldEntry),
     /// The class `LambdaMetafactory` defined for an invokedynamic call site.
     Class(super::class_identity::ClassId),
+    /// The resolved labels of a `typeSwitch` or `enumSwitch` call site.
+    SwitchLabels(Rc<[super::switch::SwitchLabel]>),
 }
 
 /// Per-constant-pool cache, indexed by cp entry index.

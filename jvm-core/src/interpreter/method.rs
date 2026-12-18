@@ -168,16 +168,15 @@ impl Vm {
             .cloned()
     }
 
-    /// Method resolution from the class stored under `class_name`, for callers
-    /// that only know names: native code, lambdas and entry points.
+    /// Method resolution from the class the system loader finds as
+    /// `class_name`, for the VM's own calls and its entry points.
     pub(super) fn find_method_by_name(
         &mut self,
         class_name: &str,
         name: &str,
         descriptor: &str,
     ) -> Option<Rc<Method>> {
-        self.ensure_class_ready(class_name);
-        let class_id = self.class_id_for_name(class_name)?;
+        let class_id = self.system_class_id(class_name)?;
         self.find_method_owner_by_class_id(class_id, name, descriptor)
     }
 
@@ -298,20 +297,11 @@ impl Vm {
         }
     }
 
-    /// The class to select instance methods from for `obj`.
+    /// The class to select instance methods from for `obj`: its own class.
+    /// An array class has the methods of Object (JLS 10.7) through its
+    /// superclass.
     pub(super) fn receiver_class_id(&mut self, obj: &JRef) -> Option<ClassId> {
-        if let Some(class_id) = obj.borrow().class_id {
-            return Some(class_id);
-        }
-        let receiver = obj.borrow();
-        // Arrays have the methods of Object (JLS 10.7).
-        let class_name = if receiver.class_name.starts_with('[') {
-            "java/lang/Object"
-        } else {
-            receiver.class_name.as_str()
-        };
-        self.ensure_class_ready(class_name);
-        self.class_id_for_name(class_name)
+        self.object_class_id(obj)
     }
 
     /// Invoke `method`, which resolution or selection has already chosen:
@@ -384,7 +374,7 @@ impl Vm {
         let synchronized_monitor = (method.access_flags & ACC_SYNCHRONIZED != 0).then(|| {
             let monitor = match &receiver {
                 Some(this) => Rc::clone(this),
-                None => self.class_object(method.class_name.clone()),
+                None => self.mirror(method.class_id),
             };
             self.monitor_enter(&monitor);
             monitor

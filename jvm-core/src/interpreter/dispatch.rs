@@ -340,35 +340,9 @@ impl Vm {
                 Ok(JValue::Ref(Some(JObject::new_string_utf16(result))))
             }
 
-            "java/lang/runtime/SwitchBootstraps" | "java/lang/invoke/SwitchBootstraps" => {
-                // typeSwitch: pop an object and an int index, push matched case index.
-                let n_args = count_args(&descriptor);
-                let args = pop_args(frame, n_args);
-                // args[0] = object to switch on, args[1] = restart index (int):
-                // the first label to try, so a failed guard resumes after its case.
-                let obj = args.first().and_then(|v| v.as_ref()).cloned();
-                let restart = args.get(1).map(|v| v.as_int().max(0) as usize).unwrap_or(0);
-                let labels = bm.bootstrap_arguments.clone();
-                let matched_idx = match obj {
-                    None => -1i32, // null → default case
-                    Some(r) => {
-                        let mut matched = labels.len() as i32; // no label matches → default
-                        for (i, &label) in labels.iter().enumerate().skip(restart) {
-                            if !matches!(cp.get(label as usize), Some(ConstantPoolEntry::Class { .. })) {
-                                continue;
-                            }
-                            let Ok(label_class_id) = self.resolve_symbolic_class(caller.class_id, cp, label) else {
-                                continue;
-                            };
-                            if self.object_is_instance_of(&r, label_class_id) {
-                                matched = i as i32;
-                                break;
-                            }
-                        }
-                        matched
-                    }
-                };
-                Ok(JValue::Int(matched_idx))
+            "java/lang/runtime/SwitchBootstraps" => {
+                let args = pop_args(frame, count_args(&descriptor));
+                self.type_switch(caller, idx, bm, &descriptor, &args)
             }
 
             "java/lang/runtime/ObjectMethods" => {

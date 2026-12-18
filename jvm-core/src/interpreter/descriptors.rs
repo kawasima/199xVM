@@ -242,68 +242,6 @@ impl Vm {
         name.replace('.', "/")
     }
 
-    pub(super) fn descriptor_to_runtime_class_name(desc: &str) -> String {
-        match desc.as_bytes().first().copied() {
-            Some(b'B') => "byte".to_owned(),
-            Some(b'C') => "char".to_owned(),
-            Some(b'D') => "double".to_owned(),
-            Some(b'F') => "float".to_owned(),
-            Some(b'I') => "int".to_owned(),
-            Some(b'J') => "long".to_owned(),
-            Some(b'S') => "short".to_owned(),
-            Some(b'Z') => "boolean".to_owned(),
-            Some(b'V') => "void".to_owned(),
-            Some(b'L') => desc
-                .strip_prefix('L')
-                .and_then(|s| s.strip_suffix(';'))
-                .unwrap_or("java/lang/Object")
-                .to_owned(),
-            Some(b'[') => desc.to_owned(),
-            _ => "java/lang/Object".to_owned(),
-        }
-    }
-
-    pub(super) fn parse_method_descriptor(desc: &str) -> (Vec<String>, String) {
-        let mut params = Vec::new();
-        let bytes = desc.as_bytes();
-        let mut i = 0usize;
-        if bytes.get(i) != Some(&b'(') {
-            return (params, "void".to_owned());
-        }
-        i += 1;
-        while let Some(&b) = bytes.get(i) {
-            if b == b')' {
-                i += 1;
-                break;
-            }
-            let start = i;
-            while bytes.get(i) == Some(&b'[') {
-                i += 1;
-            }
-            match bytes.get(i).copied() {
-                Some(b'L') => {
-                    i += 1;
-                    while bytes.get(i) != Some(&b';') && i < bytes.len() {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1;
-                    }
-                }
-                Some(_) => i += 1,
-                None => break,
-            }
-            let token = &desc[start..i];
-            params.push(Self::descriptor_to_runtime_class_name(token));
-        }
-        let ret = if i <= desc.len() {
-            Self::descriptor_to_runtime_class_name(&desc[i..])
-        } else {
-            "void".to_owned()
-        };
-        (params, ret)
-    }
-
     pub(super) fn parse_method_descriptor_tokens(desc: &str) -> (Vec<String>, String) {
         let mut params = Vec::new();
         let bytes = desc.as_bytes();

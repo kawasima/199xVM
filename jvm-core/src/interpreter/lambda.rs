@@ -5,10 +5,15 @@
 //! invokes the implementation method and converts the result. A lambda is
 //! then an ordinary object: `checkcast`, `instanceof`, `getClass()` and
 //! default methods need nothing from the VM beyond what any class gets.
+//!
+//! The class is a hidden class, as in JDK 25: it has its own identity, no
+//! loader finds it by its name, and the call site keeps it in its cpCache
+//! entry, so linking the site again (after a redefinition drops the cache)
+//! defines a new class instead of finding one by name.
 
 use crate::class_file::{BootstrapMethod, ConstantPoolEntry};
 use crate::class_writer::{ClassWriter, Code};
-use crate::heap::{JObject, JValue};
+use crate::heap::JValue;
 
 use super::Vm;
 use super::class_identity::ClassId;
@@ -68,14 +73,9 @@ impl Vm {
         captured: Vec<JValue>,
     ) -> Result<JValue, String> {
         let class_id = self.lambda_class(caller, indy_index, bootstrap, name, factory_type)?;
-        let class_name = self
-            .class_record(class_id)
-            .map(|record| record.internal_name.clone())
-            .ok_or_else(|| "java/lang/InternalError: lambda class was not defined".to_owned())?;
-        let lambda = JObject::new(class_name);
+        let lambda = self.instantiate(class_id)?;
         {
             let mut object = lambda.borrow_mut();
-            object.class_id = Some(class_id);
             for (i, value) in captured.into_iter().enumerate() {
                 object.fields.insert(captured_field(i), value);
             }
@@ -99,21 +99,53 @@ impl Vm {
             .class_record(caller.class_id)
             .map(|record| record.defining_loader)
             .ok_or_else(|| format!("java/lang/InternalError: no class record for {}", caller.class_name))?;
-        // One class per call site, named after the site's constant pool entry.
+        let spec = lambda_spec(caller, bootstrap, name, factory_type)
+            .and_then(|spec| validate_arity(&spec).map(|()| spec))
+            .map_err(|detail| self.vm_error("java/lang/BootstrapMethodError", detail))?;
+        // The name, after the site's constant pool entry, is only for display.
         let class_name = format!("{}$$Lambda${indy_index}", caller.class_name);
-        let class_id = match self.class_id_for_defined(loader, &class_name) {
-            Some(class_id) => class_id,
-            None => {
-                let spec = lambda_spec(caller, bootstrap, name, factory_type)?;
-                let bytes = spin_lambda_class(&class_name, &spec);
-                self.load_lazy_with_loader(loader, class_name, bytes)
-            }
-        };
+        let bytes = spin_lambda_class(&class_name, &spec);
+        let class_id = self.define_hidden_class(loader, &bytes)?;
         if let Some(slot) = caller.cache.borrow_mut().get_mut(indy_index as usize) {
             *slot = Some(CpCacheEntry::Class(class_id));
         }
         Ok(class_id)
     }
+}
+
+/// Check that the call site's types fit together, as JDK 25
+/// `AbstractValidatingLambdaMetafactory.validateMetafactoryArgs` does: the
+/// captured arguments and the interface method's parameters together are
+/// the implementation's parameters (its receiver counted), and every bridge
+/// takes as many parameters as the interface method.
+fn validate_arity(spec: &LambdaSpec) -> Result<(), String> {
+    let (captured, _) = split_method_type(&spec.factory_type);
+    let (sam_params, _) = split_method_type(&spec.interface_method_type);
+    let (impl_params, _) = split_method_type(&spec.impl_type);
+    let receiver = usize::from(!matches!(spec.impl_kind, REF_INVOKE_STATIC | REF_NEW_INVOKE_SPECIAL));
+    let impl_arity = impl_params.len() + receiver;
+    if captured.len() + sam_params.len() != impl_arity {
+        return Err(format!(
+            "Incorrect number of parameters for {} method {}.{}{}; {} captured parameters, {} functional interface method parameters, {} implementation parameters",
+            if receiver == 1 { "instance" } else { "static" },
+            spec.impl_class,
+            spec.impl_name,
+            spec.impl_type,
+            captured.len(),
+            sam_params.len(),
+            impl_arity,
+        ));
+    }
+    if let Some(bridge) = spec.bridges.iter().find(|b| split_method_type(b).0.len() != sam_params.len()) {
+        return Err(format!("Incorrect number of parameters for bridge signature {bridge}; incompatible with {}", spec.interface_method_type));
+    }
+    if split_method_type(&spec.dynamic_method_type).0.len() != sam_params.len() {
+        return Err(format!(
+            "Incorrect number of parameters for dynamic method type {}; incompatible with {}",
+            spec.dynamic_method_type, spec.interface_method_type
+        ));
+    }
+    Ok(())
 }
 
 fn captured_field(i: usize) -> String {
@@ -125,41 +157,41 @@ fn lambda_spec(caller: &Method, bootstrap: &BootstrapMethod, name: &str, factory
     let cp: &[ConstantPoolEntry] = &caller.cp;
     let utf8 = |index: u16| match cp.get(index as usize) {
         Some(ConstantPoolEntry::Utf8(s)) => Ok(s.clone()),
-        other => Err(format!("java/lang/BootstrapMethodError: expected Utf8 at #{index}, got {other:?}")),
+        other => Err(format!("expected Utf8 at #{index}, got {other:?}")),
     };
     let class_name = |index: u16| match cp.get(index as usize) {
         Some(ConstantPoolEntry::Class { name_index }) => utf8(*name_index),
-        other => Err(format!("java/lang/BootstrapMethodError: expected Class at #{index}, got {other:?}")),
+        other => Err(format!("expected Class at #{index}, got {other:?}")),
     };
     let method_type = |index: u16| match cp.get(index as usize) {
         Some(ConstantPoolEntry::MethodType { descriptor_index }) => utf8(*descriptor_index),
-        other => Err(format!("java/lang/BootstrapMethodError: expected MethodType at #{index}, got {other:?}")),
+        other => Err(format!("expected MethodType at #{index}, got {other:?}")),
     };
     let int = |index: u16| match cp.get(index as usize) {
         Some(ConstantPoolEntry::Integer(value)) => Ok(*value),
-        other => Err(format!("java/lang/BootstrapMethodError: expected Integer at #{index}, got {other:?}")),
+        other => Err(format!("expected Integer at #{index}, got {other:?}")),
     };
     let args = &bootstrap.bootstrap_arguments;
     let arg = |i: usize| {
         args.get(i)
             .copied()
-            .ok_or_else(|| format!("java/lang/BootstrapMethodError: LambdaMetafactory needs argument {i}"))
+            .ok_or_else(|| format!("LambdaMetafactory needs argument {i}"))
     };
 
     let (impl_kind, member) = match cp.get(arg(1)? as usize) {
         Some(ConstantPoolEntry::MethodHandle { reference_kind, reference_index }) => (*reference_kind, *reference_index),
-        other => return Err(format!("java/lang/BootstrapMethodError: expected MethodHandle, got {other:?}")),
+        other => return Err(format!("expected MethodHandle, got {other:?}")),
     };
     let (class_index, nat_index, impl_is_interface) = match cp.get(member as usize) {
         Some(ConstantPoolEntry::Methodref { class_index, name_and_type_index }) => (*class_index, *name_and_type_index, false),
         Some(ConstantPoolEntry::InterfaceMethodref { class_index, name_and_type_index }) => {
             (*class_index, *name_and_type_index, true)
         }
-        other => return Err(format!("java/lang/BootstrapMethodError: expected a method reference, got {other:?}")),
+        other => return Err(format!("expected a method reference, got {other:?}")),
     };
     let (impl_name, impl_type) = match cp.get(nat_index as usize) {
         Some(ConstantPoolEntry::NameAndType { name_index, descriptor_index }) => (utf8(*name_index)?, utf8(*descriptor_index)?),
-        other => return Err(format!("java/lang/BootstrapMethodError: expected NameAndType, got {other:?}")),
+        other => return Err(format!("expected NameAndType, got {other:?}")),
     };
 
     // altMetafactory: flags, then the marker interfaces and bridges they announce.

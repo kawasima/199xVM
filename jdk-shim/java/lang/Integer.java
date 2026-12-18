@@ -31,8 +31,7 @@ public final class Integer extends Number implements Comparable<Integer> {
     public static final int SIZE = 32;
     public static final int BYTES = 4;
     @SuppressWarnings("unchecked")
-    public static final Class<Integer> TYPE = (Class<Integer>) primitiveType("int");
-    private static Class<?> primitiveType(String name) { try { return Class.forName(name); } catch (ClassNotFoundException e) { return null; } }
+    public static final Class<Integer> TYPE = (Class<Integer>) Class.getPrimitiveClass("int");
 
     private final int value;
 

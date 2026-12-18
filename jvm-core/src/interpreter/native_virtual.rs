@@ -5,8 +5,6 @@ use std::rc::Rc;
 use crate::class_file::Attribute;
 use crate::heap::{JavaStringValue, JObject, JRef, JValue, NativePayload};
 
-use super::class_identity::DefineClassError;
-use super::LazyClass;
 use super::descriptors::*;
 
 #[cfg(target_arch = "wasm32")]
@@ -301,35 +299,11 @@ impl super::Vm {
         }
     }
 
-    /// Returns true if `class_name` is `java/lang/ClassLoader` or a subclass of it
-    /// (i.e., the resolved owner declared the method as a ClassLoader method).
-    fn is_classloader_subtype(&mut self, class_name: &str) -> bool {
-        let mut visited = std::collections::HashSet::new();
-        self.is_classloader_subtype_inner(class_name, &mut visited)
-    }
-
-    fn is_classloader_subtype_inner(
-        &mut self,
-        class_name: &str,
-        visited: &mut std::collections::HashSet<String>,
-    ) -> bool {
-        if class_name == "java/lang/ClassLoader" {
-            return true;
-        }
-        if !visited.insert(class_name.to_owned()) {
-            return false; // cycle guard
-        }
-        self.ensure_class_ready(class_name);
-        let super_name = self.get_class(class_name).and_then(|cf| {
-            if cf.super_class != 0 {
-                Some(cf.constant_pool.class_name(cf.super_class).to_owned())
-            } else {
-                None
-            }
-        });
-        match super_name {
-            Some(s) => self.is_classloader_subtype_inner(&s, visited),
-            None => false,
+    /// Whether `this` is a class loader: its class is ClassLoader or extends it.
+    fn is_classloader(&mut self, this: &JRef) -> bool {
+        match (self.object_class_id(this), self.system_class_id("java/lang/ClassLoader")) {
+            (Some(class_id), Some(classloader)) => self.is_subtype_of(class_id, classloader),
+            _ => false,
         }
     }
 
@@ -356,43 +330,18 @@ impl super::Vm {
                         return Some(JValue::Void);
                     }
                 };
+                // The classpath a native `findClass` (URLClassLoader's) reads
+                // is the VM's own: it finds the class the system loader
+                // defines. Asking this loader again would only come back here.
                 let internal = Self::class_internal_name_from_runtime_name(&name_str);
-                self.ensure_class_ready(&internal);
-                match self.classes.get(&internal) {
-                    Some(LazyClass::Ready(_)) => {}
-                    Some(LazyClass::ParseError(msg)) => {
-                        let msg = msg.clone();
-                        self.throw_class_format_error(&msg);
-                        return Some(JValue::Void);
-                    }
-                    _ => {
+                match self.load_system_class(&internal) {
+                    Ok(Some(class_id)) => Some(JValue::Ref(Some(self.mirror(class_id)))),
+                    Ok(None) => {
                         self.throw_class_not_found(&name_str);
-                        return Some(JValue::Void);
+                        Some(JValue::Void)
                     }
+                    Err(_) => Some(JValue::Void),
                 }
-                let initiating_loader = self.loader_id_for_classloader(this);
-                let class_id = self
-                    .class_id_for_defined(initiating_loader, &internal)
-                    .or_else(|| {
-                        self.class_id_for_defined(
-                            super::class_identity::LoaderId::SYSTEM,
-                            &internal,
-                        )
-                    })
-                    .or_else(|| {
-                        self.class_id_for_defined(
-                            super::class_identity::LoaderId::BOOTSTRAP,
-                            &internal,
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        self.register_defined_class(
-                            super::class_identity::LoaderId::SYSTEM,
-                            internal.clone(),
-                        )
-                    });
-                self.record_initiating_loader(initiating_loader, internal.clone(), class_id);
-                Some(JValue::Ref(self.class_object_for_id(class_id)))
             }
             "findLoadedClass" => {
                 let name_str = args
@@ -400,6 +349,11 @@ impl super::Vm {
                     .and_then(|v| v.as_ref())
                     .and_then(|r| r.borrow().as_java_string().map(|s| s.to_owned()))
                     .unwrap_or_default();
+                // JDK 25 `ClassLoader.checkName`: no binary name contains '/'
+                // or starts with '[', so an array class is never found.
+                if name_str.contains('/') || name_str.starts_with('[') {
+                    return Some(JValue::Ref(None));
+                }
                 let internal = Self::class_internal_name_from_runtime_name(&name_str);
                 let initiating_loader = self.loader_id_for_classloader(this);
                 if let Some(class_id) = self.class_id_for_initiating(initiating_loader, &internal) {
@@ -457,19 +411,10 @@ impl super::Vm {
                                 return Some(JValue::Void);
                             }
                         };
-                        let class_id = match self.try_register_defined_class(
-                            defining_loader,
-                            class_name.clone(),
-                        ) {
-                            Ok(class_id) => class_id,
-                            Err(DefineClassError::Duplicate(_)) => {
-                                self.throw_linkage_error(&format!("duplicate class definition: {class_name}"));
-                                return Some(JValue::Void);
-                            }
-                        };
-                        self.record_initiating_loader(defining_loader, class_name.clone(), class_id);
-                        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
-                        Some(JValue::Ref(self.class_object_for_id(class_id)))
+                        match self.define_class(defining_loader, class_file) {
+                            Ok(class_id) => Some(JValue::Ref(Some(self.mirror(class_id)))),
+                            Err(_) => Some(JValue::Void),
+                        }
                     } else {
                         self.throw_class_format_error("defineClass: cannot parse class");
                         Some(JValue::Void)
@@ -570,8 +515,8 @@ impl super::Vm {
                 return Some(JValue::Ref(self.intern_existing_string_ref(this)));
             }
             "getClass" if _descriptor == "()Ljava/lang/Class;" => {
-                let runtime_class = this.borrow().class_name.clone();
-                return Some(JValue::Ref(Some(self.class_object(runtime_class))));
+                let class_id = self.object_class_id(this)?;
+                return Some(JValue::Ref(Some(self.mirror(class_id))));
             }
             _ => {}
         }
@@ -688,7 +633,7 @@ impl super::Vm {
         // runtime class of `this`, so that subclasses of ClassLoader also hit these stubs.
         // Guard on method name first to avoid super-chain walks on unrelated calls.
         if matches!(method_name, "loadClass" | "findClass" | "findLoadedClass" | "defineClass" | "getResource" | "getResourceAsStream" | "findResource" | "findResources")
-            && self.is_classloader_subtype(_class_name)
+            && self.is_classloader(this)
         {
             if let Some(v) = self.native_classloader(this, method_name, _args) {
                 return Some(v);
@@ -728,14 +673,8 @@ impl super::Vm {
                 Some(JValue::Ref(loader))
             }
             ("java/lang/Class", "getModifiers") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let mods = self
-                    .resolve_class_for_class_object(this, &target)
-                    .map(|cf| i32::from(cf.access_flags))
-                    .unwrap_or(0);
-                Some(JValue::Int(mods))
+                let class_id = self.class_id_from_class_object(this)?;
+                Some(JValue::Int(self.class_modifiers(class_id)))
             }
             ("java/lang/Class", "isInstance") => {
                 let target = self.class_id_from_class_object(this);
@@ -748,10 +687,11 @@ impl super::Vm {
             }
             ("java/lang/Class", "isAssignableFrom") => {
                 let target = self.class_id_from_class_object(this);
-                let other = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|c| self.class_id_from_class_object(c));
+                let Some(other) = _args.first().and_then(|v| v.as_ref()).cloned() else {
+                    self.throw_null_pointer("cls");
+                    return Some(JValue::Void);
+                };
+                let other = self.class_id_from_class_object(&other);
                 let result = match (other, target) {
                     (Some(other), Some(target)) => self.is_subtype_of(other, target),
                     _ => false,
@@ -759,90 +699,40 @@ impl super::Vm {
                 Some(JValue::Int(result as i32))
             }
             ("java/lang/Class", "isInterface") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let is_iface = self
-                    .resolve_class_for_class_object(this, &target)
-                    .map(|cf| (cf.access_flags & 0x0200) != 0)
-                    .unwrap_or(false);
-                Some(JValue::Int(if is_iface { 1 } else { 0 }))
+                let class_id = self.class_id_from_class_object(this)?;
+                let is_class = self.class_record(class_id).is_some_and(|r| r.kind == super::ClassKind::Class);
+                Some(JValue::Int((is_class && self.class_is_interface_by_id(class_id)) as i32))
             }
             ("java/lang/Class", "getComponentType") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                if !target.starts_with('[') {
-                    return Some(JValue::Ref(None));
+                let class_id = self.class_id_from_class_object(this)?;
+                match self.class_record(class_id).map(|r| r.kind) {
+                    Some(super::ClassKind::Array { component }) => Some(JValue::Ref(Some(self.mirror(component)))),
+                    _ => Some(JValue::Ref(None)),
                 }
-                let elem = &target[1..];
-                let comp = match elem.as_bytes().first().copied() {
-                    Some(b'B') => "byte".to_owned(),
-                    Some(b'C') => "char".to_owned(),
-                    Some(b'D') => "double".to_owned(),
-                    Some(b'F') => "float".to_owned(),
-                    Some(b'I') => "int".to_owned(),
-                    Some(b'J') => "long".to_owned(),
-                    Some(b'S') => "short".to_owned(),
-                    Some(b'Z') => "boolean".to_owned(),
-                    Some(b'[') => elem.to_owned(),
-                    Some(b'L') if elem.ends_with(';') => {
-                        elem[1..elem.len() - 1].to_owned()
-                    }
-                    _ => "java/lang/Object".to_owned(),
-                };
-                Some(JValue::Ref(Some(self.class_object(comp))))
             }
             ("java/lang/Class", "getSuperclass") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let super_name = if target.starts_with('[') {
-                    Some("java/lang/Object".to_owned())
-                } else if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    if cf.super_class == 0 {
-                        None
-                    } else {
-                        Some(cf.constant_pool.class_name(cf.super_class).to_owned())
-                    }
-                } else if matches!(target.as_str(), "byte" | "short" | "int" | "long" | "float" | "double" | "char" | "boolean" | "void") {
-                    None
-                } else {
-                    Some("java/lang/Object".to_owned())
-                };
-                Some(JValue::Ref(super_name.map(|s| self.class_object(s))))
+                // An interface and a primitive type have no superclass; an
+                // array class has Object, which is its linked superclass.
+                let class_id = self.class_id_from_class_object(this)?;
+                let is_class = self.class_record(class_id).is_some_and(|r| r.kind == super::ClassKind::Class);
+                if is_class && self.class_is_interface_by_id(class_id) {
+                    return Some(JValue::Ref(None));
+                }
+                let superclass = self.superclass_id(class_id);
+                Some(JValue::Ref(superclass.map(|s| self.mirror(s))))
             }
             ("java/lang/Class", "getInterfaces") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let iface_names: Vec<String> = if target.starts_with('[') {
-                    vec!["java/lang/Cloneable".to_owned(), "java/io/Serializable".to_owned()]
-                } else if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    cf.interfaces
-                        .iter()
-                        .map(|idx| cf.constant_pool.class_name(*idx).to_owned())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let vals = iface_names
-                    .into_iter()
-                    .map(|n| JValue::Ref(Some(self.class_object(n))))
-                    .collect();
-                Some(JValue::Ref(Some(JObject::new_array(
-                    "[Ljava/lang/Class;",
-                    vals,
-                ))))
+                let class_id = self.class_id_from_class_object(this)?;
+                let interfaces = self.direct_interface_ids(class_id);
+                let mirrors = interfaces.iter().map(|&i| self.mirror(i)).collect();
+                self.reflection_result(|vm| vm.reflect_array("java/lang/Class", mirrors))
             }
             ("java/lang/Class", "getEnumConstants") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                if let Some(class_id) = self.class_id_from_class_object(this) {
-                    let _ = self.ensure_class_init(class_id);
+                let class_id = self.class_id_from_class_object(this)?;
+                if self.ensure_class_init(class_id).is_err() {
+                    return Some(JValue::Void);
                 }
-                if let Some(JValue::Ref(Some(arr))) = self.static_fields.get(&target).and_then(|m| m.get("$VALUES")).cloned() {
+                if let Some(JValue::Ref(Some(arr))) = self.static_field(class_id, "$VALUES").cloned() {
                     let cloned = match self.invoke_virtual(
                         arr.clone(),
                         "java/lang/Object",
@@ -859,23 +749,20 @@ impl super::Vm {
                 }
             }
             ("java/lang/Class", "isRecord") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
                 let is_record = self
-                    .resolve_class_for_class_object(this, &target)
+                    .class_file_of_mirror(this)
                     .map(|cf| cf.attributes.iter().any(|a| matches!(a, Attribute::Record { .. })))
                     .unwrap_or(false);
                 Some(JValue::Int(if is_record { 1 } else { 0 }))
             }
             ("java/lang/Class", "getRecordComponents") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
+                let class_id = self.class_id_from_class_object(this)?;
                 let mut comps_meta: Vec<(String, String)> = Vec::new();
-                if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
+                let mut is_record = false;
+                if let Some(cf) = self.resolve_class_by_id(class_id) {
                     for attr in &cf.attributes {
                         if let Attribute::Record { components } = attr {
+                            is_record = true;
                             for c in components {
                                 let name = cf.constant_pool.utf8(c.name_index).to_owned();
                                 let desc = cf.constant_pool.utf8(c.descriptor_index).to_owned();
@@ -884,210 +771,84 @@ impl super::Vm {
                         }
                     }
                 }
-                if comps_meta.is_empty() {
+                if !is_record {
                     return Some(JValue::Ref(None));
                 }
-                let comps = comps_meta
-                    .into_iter()
-                    .map(|(n, d)| JValue::Ref(Some(self.build_reflect_record_component(&target, &n, &d))))
-                    .collect();
-                Some(JValue::Ref(Some(JObject::new_array(
-                    "[Ljava/lang/reflect/RecordComponent;",
-                    comps,
-                ))))
+                self.reflection_result(|vm| {
+                    let mut comps = Vec::with_capacity(comps_meta.len());
+                    for (name, desc) in &comps_meta {
+                        comps.push(vm.build_reflect_record_component(class_id, name, desc)?);
+                    }
+                    vm.reflect_array("java/lang/reflect/RecordComponent", comps)
+                })
             }
             ("java/lang/Class", "getDeclaredAnnotations") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let anns = if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    let attrs = cf.attributes.clone();
-                    let cp = cf.constant_pool.clone();
-                    self.parse_runtime_visible_annotations(&attrs, &cp)
-                } else {
-                    Vec::new()
-                };
+                let class_id = self.class_id_from_class_object(this)?;
+                let anns = self.declared_annotations(class_id, None);
                 Some(self.build_annotation_ref_array(anns))
             }
             ("java/lang/Class", "getDeclaredFields0") | ("java/lang/Class", "getDeclaredFields") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
+                let class_id = self.class_id_from_class_object(this)?;
                 let public_only = _args.first().map(|v| v.as_int() != 0).unwrap_or(false);
-                let mut out = Vec::new();
-                let mut members: Vec<(String, String, u16)> = Vec::new();
-                if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    for f in &cf.fields {
-                        if public_only && (f.access_flags & 0x0001) == 0 {
-                            continue;
-                        }
-                        let name = cf.constant_pool.utf8(f.name_index).to_owned();
-                        let desc = cf.constant_pool.utf8(f.descriptor_index).to_owned();
-                        members.push((name, desc, f.access_flags));
+                let members = self.declared_members(class_id, false);
+                self.reflection_result(|vm| {
+                    let mut out = Vec::new();
+                    for member in members.iter().filter(|m| !public_only || m.access_flags & 0x0001 != 0) {
+                        out.push(vm.build_reflect_field(class_id, member)?);
                     }
-                }
-                for (name, desc, flags) in members {
-                    let field = self.build_reflect_field(&target, &name, &desc, flags);
-                    field
-                        .borrow_mut()
-                        .fields
-                        .insert("clazz".to_owned(), JValue::Ref(Some(Rc::clone(this))));
-                    out.push(JValue::Ref(Some(field)));
-                }
-                Some(JValue::Ref(Some(JObject::new_array(
-                    "[Ljava/lang/reflect/Field;",
-                    out,
-                ))))
+                    vm.reflect_array("java/lang/reflect/Field", out)
+                })
             }
             ("java/lang/Class", "getDeclaredMethods0") | ("java/lang/Class", "getDeclaredMethods") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
+                let class_id = self.class_id_from_class_object(this)?;
                 let public_only = _args.first().map(|v| v.as_int() != 0).unwrap_or(false);
-                let mut out = Vec::new();
-                let mut members: Vec<(String, String, u16, Vec<String>)> = Vec::new();
-                if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    for m in &cf.methods {
-                        if public_only && (m.access_flags & 0x0001) == 0 {
-                            continue;
-                        }
-                        let name = cf.constant_pool.utf8(m.name_index).to_owned();
-                        if name == "<init>" || name == "<clinit>" {
-                            continue;
-                        }
-                        let desc = cf.constant_pool.utf8(m.descriptor_index).to_owned();
-                        let mut ex = Vec::new();
-                        for attr in &m.attributes {
-                            if let Attribute::Exceptions { exception_index_table } = attr {
-                                ex = exception_index_table
-                                    .iter()
-                                    .map(|idx| cf.constant_pool.class_name(*idx).to_owned())
-                                    .collect();
-                            }
-                        }
-                        members.push((name, desc, m.access_flags, ex));
+                let members = self.declared_members(class_id, true);
+                self.reflection_result(|vm| {
+                    let mut out = Vec::new();
+                    for member in members.iter().filter(|m| {
+                        (!public_only || m.access_flags & 0x0001 != 0) && m.name != "<init>" && m.name != "<clinit>"
+                    }) {
+                        out.push(vm.build_reflect_method(class_id, member)?);
                     }
-                }
-                for (name, desc, flags, ex) in members {
-                    let method = self.build_reflect_method(
-                        &target, &name, &desc, flags, ex,
-                    );
-                    method
-                        .borrow_mut()
-                        .fields
-                        .insert("clazz".to_owned(), JValue::Ref(Some(Rc::clone(this))));
-                    out.push(JValue::Ref(Some(method)));
-                }
-                Some(JValue::Ref(Some(JObject::new_array(
-                    "[Ljava/lang/reflect/Method;",
-                    out,
-                ))))
+                    vm.reflect_array("java/lang/reflect/Method", out)
+                })
             }
             ("java/lang/Class", "getDeclaredConstructors0")
             | ("java/lang/Class", "getDeclaredConstructors") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
+                let class_id = self.class_id_from_class_object(this)?;
                 let public_only = _args.first().map(|v| v.as_int() != 0).unwrap_or(false);
-                let mut out = Vec::new();
-                let mut members: Vec<(String, u16, Vec<String>)> = Vec::new();
-                if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    for m in &cf.methods {
-                        if public_only && (m.access_flags & 0x0001) == 0 {
-                            continue;
-                        }
-                        let name = cf.constant_pool.utf8(m.name_index).to_owned();
-                        if name != "<init>" {
-                            continue;
-                        }
-                        let desc = cf.constant_pool.utf8(m.descriptor_index).to_owned();
-                        let mut ex = Vec::new();
-                        for attr in &m.attributes {
-                            if let Attribute::Exceptions { exception_index_table } = attr {
-                                ex = exception_index_table
-                                    .iter()
-                                    .map(|idx| cf.constant_pool.class_name(*idx).to_owned())
-                                    .collect();
-                            }
-                        }
-                        members.push((desc, m.access_flags, ex));
+                let members = self.declared_members(class_id, true);
+                self.reflection_result(|vm| {
+                    let mut out = Vec::new();
+                    for member in members.iter().filter(|m| (!public_only || m.access_flags & 0x0001 != 0) && m.name == "<init>") {
+                        out.push(vm.build_reflect_constructor(class_id, member)?);
                     }
-                }
-                for (desc, flags, ex) in members {
-                    let constructor = self.build_reflect_constructor(
-                        &target, &desc, flags, ex,
-                    );
-                    constructor
-                        .borrow_mut()
-                        .fields
-                        .insert("clazz".to_owned(), JValue::Ref(Some(Rc::clone(this))));
-                    out.push(JValue::Ref(Some(constructor)));
-                }
-                Some(JValue::Ref(Some(JObject::new_array(
-                    "[Ljava/lang/reflect/Constructor;",
-                    out,
-                ))))
+                    vm.reflect_array("java/lang/reflect/Constructor", out)
+                })
             }
             ("java/lang/reflect/Executable", "getParameterAnnotations")
             | ("java/lang/reflect/Method", "getParameterAnnotations")
             | ("java/lang/reflect/Constructor", "getParameterAnnotations") => {
-                let runtime_cn = this.borrow().class_name.clone();
-                let (owner, method_name, desc, param_count) = if runtime_cn == "java/lang/reflect/Method" {
-                    let m = this.borrow();
-                    let owner = m.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|c| self.class_internal_name_from_obj(c))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let method_name = m.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = m.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let param_count = m.fields.get("parameterTypes")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|arr| match &arr.borrow().native {
-                            NativePayload::Array(v) => Some(v.len()),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    (owner, method_name, desc, param_count)
-                } else {
-                    let c = this.borrow();
-                    let owner = c.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let desc = c.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let param_count = c.fields.get("parameterTypes")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|arr| match &arr.borrow().native {
-                            NativePayload::Array(v) => Some(v.len()),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    (owner, "<init>".to_owned(), desc, param_count)
-                };
-
-                self.ensure_class_ready(&owner);
-                let per_param = if let Some(cf) = self.get_class(&owner) {
-                    if let Some(mi) = cf.methods.iter().find(|m| {
-                        cf.constant_pool.utf8(m.name_index) == method_name
-                            && cf.constant_pool.utf8(m.descriptor_index) == desc
-                    }) {
-                        let attrs = mi.attributes.clone();
-                        let cp = cf.constant_pool.clone();
-                        self.parse_runtime_visible_parameter_annotations(&attrs, &cp, param_count)
-                    } else {
-                        vec![Vec::new(); param_count]
-                    }
-                } else {
-                    vec![Vec::new(); param_count]
+                let owner = self.member_owner(this)?;
+                let is_method = this.borrow().class_name == "java/lang/reflect/Method";
+                let method_name = if is_method { Self::member_string(this, "name") } else { "<init>".to_owned() };
+                let desc = Self::member_string(this, "__descriptor");
+                let param_count = this.borrow().fields.get("parameterTypes")
+                    .and_then(|v| v.as_ref())
+                    .and_then(|arr| match &arr.borrow().native {
+                        NativePayload::Array(v) => Some(v.len()),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let attrs = self.resolve_class_by_id(owner).and_then(|cf| {
+                    cf.methods
+                        .iter()
+                        .find(|m| cf.constant_pool.utf8(m.name_index) == method_name && cf.constant_pool.utf8(m.descriptor_index) == desc)
+                        .map(|m| (m.attributes.clone(), cf.constant_pool.clone()))
+                });
+                let per_param = match attrs {
+                    Some((attrs, cp)) => self.parse_runtime_visible_parameter_annotations(&attrs, &cp, param_count, owner),
+                    None => vec![Vec::new(); param_count],
                 };
                 let outer = per_param
                     .into_iter()
@@ -1099,64 +860,53 @@ impl super::Vm {
                 ))))
             }
             ("java/lang/reflect/Method", "invoke") => {
-                let (owner, owner_class_id, name, desc, modifiers) = {
-                    let m = this.borrow();
-                    let clazz = m.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .cloned();
-                    let owner = clazz.as_ref()
-                        .and_then(|c| self.class_internal_name_from_obj(c))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let owner_class_id = clazz.as_ref()
-                        .and_then(|c| self.class_id_from_class_object(c));
-                    let name = m.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = m.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_else(|| "()Ljava/lang/Object;".to_owned());
-                    let modifiers = m.fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
-                    (owner, owner_class_id, name, desc, modifiers)
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let modifiers = this.borrow().fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
+                let is_static = modifiers & 0x0008 != 0;
+                let Some(resolved) = self.declared_method(owner, &name, &desc) else {
+                    let _ = self.vm_error("java/lang/NoSuchMethodError", format!("{name}{desc}"));
+                    return Some(JValue::Void);
                 };
-
-                let recv = _args.first().cloned().unwrap_or(JValue::Ref(None));
-                let arg_array = _args.get(1).and_then(|v| v.as_ref());
-                let raw_args = self.collect_reflection_args(arg_array);
-                let (param_tokens, ret_token) = Self::parse_method_descriptor_tokens(&desc);
-                let mut call_args = Vec::with_capacity(param_tokens.len());
-                for (i, p) in param_tokens.iter().enumerate() {
-                    let src = raw_args.get(i).cloned().unwrap_or_else(|| default_value_for_descriptor(p));
-                    call_args.push(self.adapt_value_for_descriptor(p, src));
+                let receiver = _args.first().and_then(|v| v.as_ref()).cloned();
+                let receiver = match (is_static, receiver) {
+                    (true, _) => None,
+                    (false, Some(receiver)) => {
+                        if !self.object_is_instance_of(&receiver, owner) {
+                            let _ = self.vm_error("java/lang/IllegalArgumentException", "object is not an instance of declaring class".to_owned());
+                            return Some(JValue::Void);
+                        }
+                        Some(receiver)
+                    }
+                    (false, None) => {
+                        self.throw_null_pointer("Cannot invoke an instance method on null");
+                        return Some(JValue::Void);
+                    }
+                };
+                let Some(call_args) = self.reflection_call_args(&desc, _args.get(1)) else {
+                    return Some(JValue::Void);
+                };
+                // A failed initialization is thrown as it is (JLS 12.4.2);
+                // only what the invoked method throws is wrapped.
+                if is_static && self.ensure_class_init(owner).is_err() {
+                    return Some(JValue::Void);
                 }
-
-                let result = if (modifiers & 0x0008) != 0 {
-                    // The Method mirror names its declaring class by ClassId,
-                    // which may not be the class stored under its name.
-                    let method = owner_class_id
-                        .and_then(|class_id| self.find_method_owner_by_class_id(class_id, &name, &desc));
-                    match method {
-                        Some(method) => self
-                            .ensure_initialized(&method.class_initialized, method.class_id)
-                            .and_then(|()| self.invoke_method(&method, None, call_args, true))
-                            .and_then(|invoked| self.complete_invocation(invoked)),
-                        None => self.invoke_static(&owner, &name, &desc, call_args),
-                    }
-                } else {
-                    match recv {
-                        JValue::Ref(Some(r)) => self.invoke_virtual(r, &owner, &name, &desc, call_args),
-                        _ => Ok(JValue::Ref(None)),
-                    }
-                };
-
+                let result = match receiver {
+                    Some(receiver) => self
+                        .select_for_receiver(&receiver, &resolved)
+                        .and_then(|selected| self.invoke_method(&selected, Some(receiver), call_args, true)),
+                    None => self.invoke_method(&resolved, None, call_args, true),
+                }
+                .and_then(|invoked| self.complete_invocation(invoked));
                 let out = match result {
                     Ok(v) => v,
                     Err(e) => {
                         self.raise_invocation_target_exception(&e);
-                        return Some(JValue::Ref(None));
+                        return Some(JValue::Void);
                     }
                 };
+                let (_, ret_token) = Self::parse_method_descriptor_tokens(&desc);
                 if ret_token == "V" {
                     Some(JValue::Ref(None))
                 } else if !matches!(ret_token.as_bytes().first(), Some(b'L' | b'[')) {
@@ -1166,150 +916,71 @@ impl super::Vm {
                 }
             }
             ("java/lang/reflect/Method", "getDeclaredAnnotations") => {
-                let (owner, name, desc) = {
-                    let m = this.borrow();
-                    let owner = m.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|c| self.class_internal_name_from_obj(c))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let name = m.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = m.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    (owner, name, desc)
-                };
-                self.ensure_class_ready(&owner);
-                let anns = if let Some(cf) = self.get_class(&owner) {
-                    if let Some(mi) = cf.methods.iter().find(|m| {
-                        cf.constant_pool.utf8(m.name_index) == name && cf.constant_pool.utf8(m.descriptor_index) == desc
-                    }) {
-                        let attrs = mi.attributes.clone();
-                        let cp = cf.constant_pool.clone();
-                        self.parse_runtime_visible_annotations(&attrs, &cp)
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let anns = self.declared_annotations(owner, Some((&name, &desc, false)));
                 Some(self.build_annotation_ref_array(anns))
             }
             ("java/lang/reflect/Constructor", "newInstance") => {
-                let (owner, owner_class_id, desc) = {
-                    let c = this.borrow();
-                    let clazz = c.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .cloned();
-                    let owner = clazz.as_ref()
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let owner_class_id = clazz.as_ref()
-                        .and_then(|k| self.class_id_from_class_object(k));
-                    let desc = c.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_else(|| "()V".to_owned());
-                    (owner, owner_class_id, desc)
-                };
-                let arg_array = _args.first().and_then(|v| v.as_ref());
-                let raw_args = self.collect_reflection_args(arg_array);
-                let (param_tokens, _) = Self::parse_method_descriptor_tokens(&desc);
-                let mut call_args = Vec::with_capacity(param_tokens.len());
-                for (i, p) in param_tokens.iter().enumerate() {
-                    let src = raw_args.get(i).cloned().unwrap_or_else(|| default_value_for_descriptor(p));
-                    call_args.push(self.adapt_value_for_descriptor(p, src));
+                let owner = self.member_owner(this)?;
+                let desc = Self::member_string(this, "__descriptor");
+                let is_abstract = self
+                    .resolve_class_by_id(owner)
+                    .is_some_and(|cf| cf.access_flags & (0x0400 | 0x0200) != 0);
+                if is_abstract {
+                    let name = self.class_record(owner).map(|r| r.binary_name.clone()).unwrap_or_default();
+                    let _ = self.vm_error("java/lang/InstantiationException", name);
+                    return Some(JValue::Void);
                 }
-                // The Constructor mirror names its declaring class by ClassId,
-                // which may not be the class stored under its name: a class
-                // that a custom loader defined is found only this way.
-                let constructor = owner_class_id.and_then(|class_id| {
-                    self.find_method_owner_by_class_id(class_id, "<init>", &desc)
-                        .filter(|method| method.class_name == owner)
-                        .map(|method| (class_id, method))
-                });
-                let result = match constructor {
-                    Some((class_id, method)) => self
-                        .ensure_initialized(&method.class_initialized, method.class_id)
-                        .and_then(|()| self.new_object_for_class_id(class_id))
-                        .and_then(|obj| {
-                            let invoked = self.invoke_method(&method, Some(obj.clone()), call_args, true)?;
-                            self.complete_invocation(invoked)?;
-                            Ok(obj)
-                        }),
-                    None => {
-                        let obj = JObject::new(owner.clone());
-                        self.invoke_virtual(obj.clone(), &owner, "<init>", &desc, call_args).map(|_| obj)
-                    }
+                let Some(constructor) = self.declared_method(owner, "<init>", &desc) else {
+                    let _ = self.vm_error("java/lang/NoSuchMethodError", format!("<init>{desc}"));
+                    return Some(JValue::Void);
                 };
+                let Some(call_args) = self.reflection_call_args(&desc, _args.first()) else {
+                    return Some(JValue::Void);
+                };
+                // Creating the object initializes its class; a failure there
+                // is thrown as it is. Only what the constructor throws is wrapped.
+                let Ok(obj) = self.instantiate(owner) else {
+                    return Some(JValue::Void);
+                };
+                let result = self
+                    .invoke_method(&constructor, Some(obj.clone()), call_args, true)
+                    .and_then(|invoked| self.complete_invocation(invoked));
                 match result {
-                    Ok(obj) => Some(JValue::Ref(Some(obj))),
+                    Ok(_) => Some(JValue::Ref(Some(obj))),
                     Err(e) => {
                         self.raise_invocation_target_exception(&e);
-                        Some(JValue::Ref(None))
+                        Some(JValue::Void)
                     }
                 }
             }
             ("java/lang/reflect/Constructor", "getDeclaredAnnotations") => {
-                let (owner, desc) = {
-                    let c = this.borrow();
-                    let owner = c.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let desc = c.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    (owner, desc)
-                };
-                self.ensure_class_ready(&owner);
-                let anns = if let Some(cf) = self.get_class(&owner) {
-                    if let Some(mi) = cf.methods.iter().find(|m| {
-                        cf.constant_pool.utf8(m.name_index) == "<init>" && cf.constant_pool.utf8(m.descriptor_index) == desc
-                    }) {
-                        let attrs = mi.attributes.clone();
-                        let cp = cf.constant_pool.clone();
-                        self.parse_runtime_visible_annotations(&attrs, &cp)
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
+                let owner = self.member_owner(this)?;
+                let desc = Self::member_string(this, "__descriptor");
+                let anns = self.declared_annotations(owner, Some(("<init>", &desc, false)));
                 Some(self.build_annotation_ref_array(anns))
             }
             ("java/lang/reflect/Field", "get") => {
-                let (owner, name, desc, modifiers) = {
-                    let f = this.borrow();
-                    let owner = f.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let name = f.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = f.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_else(|| "Ljava/lang/Object;".to_owned());
-                    let modifiers = f.fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
-                    (owner, name, desc, modifiers)
-                };
-
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let modifiers = this.borrow().fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
                 let raw = if (modifiers & 0x0008) != 0 {
-                    self.static_fields
-                        .get(&owner).and_then(|m| m.get(&name))
+                    if self.ensure_class_init(owner).is_err() {
+                        return Some(JValue::Void);
+                    }
+                    self.static_field(owner, &name)
                         .cloned()
                         .unwrap_or_else(|| default_value_for_descriptor(&desc))
                 } else {
                     match _args.first().and_then(|v| v.as_ref()) {
                         Some(target) => target.borrow().fields.get(&name).cloned().unwrap_or_else(|| default_value_for_descriptor(&desc)),
-                        None => JValue::Ref(None),
+                        None => {
+                            self.throw_null_pointer("Cannot get an instance field of null");
+                            return Some(JValue::Void);
+                        }
                     }
                 };
                 if matches!(desc.as_bytes().first(), Some(b'L' | b'[')) {
@@ -1319,102 +990,50 @@ impl super::Vm {
                 }
             }
             ("java/lang/reflect/Field", "set") => {
-                let (owner, name, desc, modifiers) = {
-                    let f = this.borrow();
-                    let owner = f.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let name = f.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = f.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_else(|| "Ljava/lang/Object;".to_owned());
-                    let modifiers = f.fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
-                    (owner, name, desc, modifiers)
-                };
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let modifiers = this.borrow().fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
                 let val = _args.get(1).cloned().unwrap_or(JValue::Ref(None));
                 let adapted = self.adapt_value_for_descriptor(&desc, val);
                 if (modifiers & 0x0008) != 0 {
-                    self.static_fields.entry(owner).or_default().insert(name, adapted);
+                    if self.ensure_class_init(owner).is_err() {
+                        return Some(JValue::Void);
+                    }
+                    self.set_static_field(owner, &name, adapted);
                 } else if let Some(target) = _args.first().and_then(|v| v.as_ref()) {
                     target.borrow_mut().fields.insert(name, adapted);
+                } else {
+                    self.throw_null_pointer("Cannot set an instance field of null");
                 }
                 Some(JValue::Void)
             }
             ("java/lang/reflect/Field", "getDeclaredAnnotations") => {
-                let (owner, name, desc) = {
-                    let f = this.borrow();
-                    let owner = f.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let name = f.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = f.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    (owner, name, desc)
-                };
-                self.ensure_class_ready(&owner);
-                let anns = if let Some(cf) = self.get_class(&owner) {
-                    if let Some(fi) = cf.fields.iter().find(|f| {
-                        cf.constant_pool.utf8(f.name_index) == name && cf.constant_pool.utf8(f.descriptor_index) == desc
-                    }) {
-                        let attrs = fi.attributes.clone();
-                        let cp = cf.constant_pool.clone();
-                        self.parse_runtime_visible_annotations(&attrs, &cp)
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let anns = self.declared_annotations(owner, Some((&name, &desc, true)));
                 Some(self.build_annotation_ref_array(anns))
             }
             ("java/lang/reflect/RecordComponent", "getDeclaredAnnotations") => {
-                let (owner, name, desc) = {
-                    let rc = this.borrow();
-                    let owner = rc.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let name = rc.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = rc.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    (owner, name, desc)
-                };
-                self.ensure_class_ready(&owner);
-                let ann_src = self.get_class(&owner).and_then(|cf| {
-                    for attr in &cf.attributes {
-                        if let Attribute::Record { components } = attr {
-                            if let Some(c) = components.iter().find(|c| {
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let ann_src = self.resolve_class_by_id(owner).and_then(|cf| {
+                    cf.attributes.iter().find_map(|attr| match attr {
+                        Attribute::Record { components } => components
+                            .iter()
+                            .find(|c| {
                                 cf.constant_pool.utf8(c.name_index) == name
                                     && cf.constant_pool.utf8(c.descriptor_index) == desc
-                            }) {
-                                let attrs = c.attributes.clone();
-                                let cp = cf.constant_pool.clone();
-                                return Some((attrs, cp));
-                            }
-                        }
-                    }
-                    None
+                            })
+                            .map(|c| (c.attributes.clone(), cf.constant_pool.clone())),
+                        _ => None,
+                    })
                 });
-                let anns = if let Some((attrs, cp)) = ann_src {
-                    self.parse_runtime_visible_annotations(&attrs, &cp)
-                } else {
-                    Vec::new()
+                let anns = match ann_src {
+                    Some((attrs, cp)) => self.parse_runtime_visible_annotations(&attrs, &cp, owner),
+                    None => Vec::new(),
                 };
                 Some(self.build_annotation_ref_array(anns))
             }

@@ -3,6 +3,7 @@ use std::rc::Rc;
 use crate::class_file::ConstantPoolEntry;
 use crate::heap::{JObject, JRef, JValue};
 
+use super::bytecode::HandlerSearch;
 use super::frame::*;
 use super::method::{Invoked, Method};
 use super::Vm;
@@ -290,29 +291,39 @@ impl Vm {
         initial_opcode_pc: usize,
         err_msg: &str,
     ) -> Result<(), String> {
+        let mut err_msg = err_msg.to_owned();
         let mut first = true;
         let mut trace = String::new();
         while let Some(fi) = call_stack.last_mut() {
             fi.concat_state = None;
-            let pc = if first { initial_opcode_pc } else { fi.frame.pc.saturating_sub(1) };
+            let mut pc = if first { initial_opcode_pc } else { fi.frame.pc.saturating_sub(1) };
             first = false;
 
             let method = Rc::clone(&fi.method);
-            if let Some((handler_pc, exc_obj)) = self.find_exception_handler(&method, pc, err_msg) {
-                fi.frame.stack.clear();
-                fi.frame.stack.push(exc_obj);
-                fi.frame.pc = handler_pc;
-                return Ok(());
+            loop {
+                match self.find_exception_handler(&method, pc, &err_msg) {
+                    HandlerSearch::Found(handler_pc, exc_obj) => {
+                        fi.frame.stack.clear();
+                        fi.frame.stack.push(exc_obj);
+                        fi.frame.pc = handler_pc;
+                        return Ok(());
+                    }
+                    HandlerSearch::NotFound => break,
+                    HandlerSearch::Replaced { err, pc: from } => {
+                        err_msg = err;
+                        pc = from;
+                    }
+                }
             }
             if trace.is_empty() {
-                trace.push_str(err_msg);
+                trace.push_str(&err_msg);
             }
             trace.push_str("\n  at ");
             trace.push_str(&method.signature());
             let popped = call_stack.pop().unwrap();
             self.release_synchronized_monitor(&popped)?;
         }
-        Err(if trace.is_empty() { err_msg.to_owned() } else { trace })
+        Err(if trace.is_empty() { err_msg } else { trace })
     }
 
     /// Release the synchronized monitor when a frame is popped (normal return or exception unwind).
