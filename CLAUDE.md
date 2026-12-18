@@ -67,4 +67,4 @@ All build tasks are managed via `make`. Key targets:
 ## Web Compiler (`web/javac.ts`)
 
 - Import resolution: `resolveClassName(ctx, name)` converts short class names (e.g., `ArrayList`) to internal JVM names (e.g., `java/util/ArrayList`) using the import map. Always use this when emitting class references.
-- `lookupKnownMethod(owner, method, argDescs)` does exact match first, then falls back to prefix match (handles subtype args like String→Object).
+- Method calls resolve through `resolveMethodCandidateByTypes` (`web/javac/compiler.ts`), following JLS 15.12.2: member methods across the hierarchy (from the source and from `knownMethodsOf`), tried by strict invocation, then loose invocation (boxing), then variable arity, choosing the most specific; an ambiguous call is a compile error. Emit the resolved method's exact descriptor — the VM does not match descriptors loosely.
