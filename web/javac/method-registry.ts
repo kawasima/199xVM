@@ -1,4 +1,15 @@
-import type { Expr, Type } from "./ast.js";
+import type { Type } from "./ast.js";
+
+/** Class shape the compiler needs to emit valid member references. */
+export interface KnownClassInfo {
+  isInterface: boolean;
+  superClass?: string;
+  interfaces: string[];
+  /** Field name → declared descriptor, static flag and generic signature. */
+  fields: Record<string, { descriptor: string; isStatic: boolean; signature?: string }>;
+  /** Class Signature attribute: type parameters and generic supertypes (JVMS 4.7.9.1). */
+  signature?: string;
+}
 
 export interface MethodSig {
   owner: string;
@@ -6,7 +17,15 @@ export interface MethodSig {
   paramTypes: Type[];
   isInterface?: boolean;
   isStatic?: boolean;
+  /** Private methods are not inherited (JLS 8.4.8). */
+  isPrivate?: boolean;
   isAbstract?: boolean;
+  /** ACC_VARARGS: the last parameter is an array that a call may fill from trailing arguments. */
+  isVarargs?: boolean;
+  /** Signature polymorphic (JVMS 2.9.3): a call passes its own argument types. */
+  isSignaturePolymorphic?: boolean;
+  /** Method Signature attribute: type parameters and generic parameter and return types. */
+  signature?: string;
 }
 
 // VM-specific methods that are not in jdk-shim/bundle.bin.
@@ -29,11 +48,14 @@ let knownMethods: Record<string, MethodSig> = { ...BASE_KNOWN_METHODS };
 // ---- Performance indexes (rebuilt on registry mutation) ----
 /** Maps "owner.method" → array of {key, sig} for O(1) method group lookup. */
 let methodIndex = new Map<string, { key: string; sig: MethodSig }[]>();
+/** Maps owner → the methods it declares, with their names. */
+let ownerMethods = new Map<string, Map<string, { name: string; sig: MethodSig }>>();
 /** Set of all known owner class names (internal form) for O(1) hasKnownMethodOwnerPrefix(). */
 let ownerSet = new Set<string>();
 
 function rebuildIndexes(): void {
   methodIndex = new Map();
+  ownerMethods = new Map();
   ownerSet = new Set();
   addToIndexes(knownMethods);
 }
@@ -52,10 +74,19 @@ function addToIndexes(entries: Record<string, MethodSig>): void {
       group = [];
       methodIndex.set(groupKey, group);
     }
-    // Avoid duplicate entries when the same key is registered again
-    if (!group.some(e => e.key === key)) {
+    // A key registered again replaces the earlier entry.
+    const existing = group.findIndex(e => e.key === key);
+    if (existing >= 0) {
+      group[existing] = { key, sig: entries[key] };
+    } else {
       group.push({ key, sig: entries[key] });
     }
+    let declared = ownerMethods.get(owner);
+    if (!declared) {
+      declared = new Map();
+      ownerMethods.set(owner, declared);
+    }
+    declared.set(key, { name: groupKey.slice(dotIdx + 1), sig: entries[key] });
   }
 }
 
@@ -68,9 +99,6 @@ function addKnownOwners(owners: Iterable<string>): void {
 // Build initial indexes
 rebuildIndexes();
 
-/** Maps a class name to the interfaces it implements (populated from loaded JARs). */
-let knownClassInterfaces: Record<string, string[]> = {};
-
 /** Merge an externally-built method registry into the known methods table. */
 export function setMethodRegistry(reg: Record<string, MethodSig>): void {
   knownMethods = { ...knownMethods, ...reg };
@@ -82,142 +110,34 @@ export function setKnownClassOwners(owners: Iterable<string>): void {
   addKnownOwners(owners);
 }
 
-/** Merge class→interfaces mappings built from loaded JARs. */
-export function setClassInterfaces(ifaces: Record<string, string[]>): void {
-  for (const [cls, list] of Object.entries(ifaces)) {
-    const existing = new Set(knownClassInterfaces[cls] ?? []);
-    for (const i of list) existing.add(i);
-    knownClassInterfaces[cls] = [...existing];
-  }
+/** Interface flag, supertypes and fields of classes from loaded bundles and JARs. */
+let knownClassInfo: Record<string, KnownClassInfo> = {};
+
+/** Merge class information built by `buildClassInfo`. */
+export function setClassInfo(info: Record<string, KnownClassInfo>): void {
+  Object.assign(knownClassInfo, info);
 }
 
-/** Return known interfaces for a class, or undefined if none recorded. */
-export function getKnownClassInterfaces(cls: string): string[] | undefined {
-  return knownClassInterfaces[cls];
+/** Return class information for a loaded class, or undefined if unknown. */
+export function getKnownClassInfo(cls: string): KnownClassInfo | undefined {
+  return knownClassInfo[cls];
 }
 
 /** Reset the method registry to the built-in defaults (useful for test isolation). */
 export function resetMethodRegistry(): void {
   knownMethods = { ...BASE_KNOWN_METHODS };
-  knownClassInterfaces = {};
+  knownClassInfo = {};
   rebuildIndexes();
 }
 
-export interface FunctionalSig {
-  samMethod: string;
-  params: Type[];
-  returnType: Type;
+/** Methods named `method` that `owner` itself declares, as loaded from class files. */
+export function knownMethodsOf(owner: string, method: string): MethodSig[] {
+  return (methodIndex.get(`${owner}.${method}`) ?? []).map(entry => entry.sig);
 }
 
-const OBJECT_PUBLIC_INSTANCE_METHODS = new Set([
-  "toString()",
-  "hashCode()",
-  "equals(Ljava/lang/Object;)",
-  "getClass()",
-  "notify()",
-  "notifyAll()",
-  "wait()",
-  "wait(J)",
-  "wait(JI)",
-]);
-
-/** Look up a method in knownMethods, falling back to name-only match if exact arg types don't match. */
-export function lookupKnownMethod(owner: string, method: string, argDescs: string): MethodSig | undefined {
-  const exact = knownMethods[`${owner}.${method}(${argDescs})`];
-  if (exact) return exact;
-  // Fallback: choose compatible overload by arity and primitive/ref compatibility.
-  const group = methodIndex.get(`${owner}.${method}`);
-  if (!group) return undefined;
-  const wantedArgs = splitDescriptorArgs(argDescs);
-  for (const entry of group) {
-    const start = entry.key.indexOf("(");
-    const end = entry.key.indexOf(")");
-    if (start < 0 || end < 0) continue;
-    const keyArgs = splitDescriptorArgs(entry.key.slice(start + 1, end));
-    if (keyArgs.length !== wantedArgs.length) continue;
-    const compatible = keyArgs.every((a, i) => {
-      const b = wantedArgs[i];
-      if (a === b) return true;
-      const aRef = a.startsWith("L") || a.startsWith("[");
-      const bRef = b.startsWith("L") || b.startsWith("[");
-      if (aRef && bRef) return true;
-      // Autoboxing: primitive actual → reference param (e.g. int → Object)
-      if (aRef && !bRef) return true;
-      return false;
-    });
-    if (compatible) return entry.sig;
-  }
-  return undefined;
-}
-
-export function findKnownMethodByArity(owner: string, method: string, arity: number, wantStatic: boolean): MethodSig | undefined {
-  const group = methodIndex.get(`${owner}.${method}`);
-  if (!group) return undefined;
-  for (const entry of group) {
-    const isStatic = entry.sig.isStatic ?? false;
-    if (isStatic !== wantStatic) continue;
-    if (entry.sig.paramTypes.length === arity) return entry.sig;
-  }
-  return undefined;
-}
-
-export function findKnownFunctionalInterface(owner: string): FunctionalSig | undefined {
-  const prefix = `${owner}.`;
-  const candidates: { name: string; sig: MethodSig }[] = [];
-  // Filter method groups by owner prefix (still iterates all groups)
-  for (const [groupKey, group] of methodIndex) {
-    if (!groupKey.startsWith(prefix)) continue;
-    const methodName = groupKey.slice(prefix.length);
-    for (const entry of group) {
-      const open = entry.key.indexOf("(");
-      const end = entry.key.indexOf(")");
-      if (open < 0 || end < 0) continue;
-      const signatureKey = `${methodName}(${entry.key.slice(open + 1, end)})`;
-      if (methodName === "<init>" || OBJECT_PUBLIC_INSTANCE_METHODS.has(signatureKey)) continue;
-      const sig = entry.sig;
-      if (!sig.isInterface || sig.isStatic) continue;
-      if (sig.isAbstract === false) continue;
-      candidates.push({ name: methodName, sig });
-    }
-  }
-  if (candidates.length !== 1) return undefined;
-  return {
-    samMethod: candidates[0].name,
-    params: candidates[0].sig.paramTypes,
-    returnType: candidates[0].sig.returnType,
-  };
-}
-
-function splitDescriptorArgs(descs: string): string[] {
-  const args: string[] = [];
-  for (let i = 0; i < descs.length;) {
-    if (descs[i] === "[") {
-      let j = i;
-      while (descs[j] === "[") j++;
-      if (descs[j] === "L") {
-        const semi = descs.indexOf(";", j);
-        args.push(descs.slice(i, semi + 1));
-        i = semi + 1;
-      } else {
-        args.push(descs.slice(i, j + 1));
-        i = j + 1;
-      }
-      continue;
-    }
-    if (descs[i] === "L") {
-      const semi = descs.indexOf(";", i);
-      args.push(descs.slice(i, semi + 1));
-      i = semi + 1;
-      continue;
-    }
-    args.push(descs[i]);
-    i++;
-  }
-  return args;
-}
-
-export function hasFunctionalArg(args: Expr[]): boolean {
-  return args.some(a => a.kind === "lambda" || a.kind === "methodRef");
+/** Every method that `owner` itself declares, as loaded from class files. */
+export function knownMethodsDeclaredBy(owner: string): { name: string; sig: MethodSig }[] {
+  return [...(ownerMethods.get(owner)?.values() ?? [])];
 }
 
 export function hasKnownMethodOwnerPrefix(owner: string): boolean {

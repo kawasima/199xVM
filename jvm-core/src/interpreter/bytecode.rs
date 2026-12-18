@@ -1,9 +1,11 @@
 
-use crate::class_file::{BootstrapMethod, ConstantPoolEntry, ExceptionTableEntry};
+use crate::class_file::{ConstantPoolEntry, ExceptionTableEntry};
 use crate::heap::{JObject, JValue, NativePayload};
 
 use super::class_identity::ClassId;
-use super::Vm;
+use std::rc::Rc;
+
+use super::{Method, ResolvedFieldTarget, Vm, ACC_STATIC};
 use super::cp_cache::{CpCache, CpCacheEntry, ResolvedFieldEntry};
 use super::descriptors::*;
 use super::frame::*;
@@ -93,15 +95,13 @@ impl Vm {
     pub(crate) fn execute_opcode(
         &mut self,
         frame: &mut Frame,
-        code: &[u8],
-        cp: &[ConstantPoolEntry],
-        cache: &CpCache,
-        class_name: &str,
-        caller_class_id: Option<ClassId>,
-        bootstrap_methods: &[BootstrapMethod],
-        _exception_table: &[ExceptionTableEntry],
+        method: &Method,
         opcode: u8,
     ) -> Result<Option<JValue>, String> {
+            let code = &method.code.as_ref().expect("frame runs bytecode").bytes[..];
+            let cp: &[ConstantPoolEntry] = &method.cp;
+            let cache = &method.cache;
+            let caller_class_id = method.class_id;
             match opcode {
                 // ---- Constants ----
                 0x00 => {} // nop
@@ -680,92 +680,70 @@ impl Vm {
                 // ---- Field access ----
                 0xb2 => { // getstatic
                     let idx = read_u16(code, &mut frame.pc);
-                    // Fast path: check cpCache for resolved field.
-                    let cached_val = {
-                        let cb = cache.borrow();
-                        if let Some(Some(CpCacheEntry::Field(e))) = cb.get(idx as usize) {
-                            let v = self.static_fields.get(&e.owner_class)
-                                .and_then(|m| m.get(&e.field_name))
-                                .cloned()
-                                .unwrap_or_else(|| default_value_for_descriptor(&e.field_descriptor));
-                            Some(v)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(v) = cached_val {
-                        frame.stack.push(v);
-                    } else {
-                        // Slow path: resolve, push, then populate cache.
-                        let v = self.resolve_static_field(cp, idx)?;
-                        frame.stack.push(v.clone());
-                        // Populate cache with the resolved field owner.
-                        let (cn, fn_, fd) = resolve_fieldref_ref(cp, idx);
-                        let owner = self.find_static_field_owner_class(cn, fn_)
-                            .unwrap_or_else(|| cn.to_owned());
-                        cache.borrow_mut()[idx as usize] = Some(CpCacheEntry::Field(
-                            ResolvedFieldEntry {
-                                owner_class: owner,
-                                field_name: fn_.to_owned(),
-                                field_descriptor: fd.to_owned(),
-                            }
-                        ));
-                    }
+                    let target = self.resolve_cached_field_target(
+                        caller_class_id,
+                        cp,
+                        cache,
+                        idx,
+                    )?;
+                    self.require_field_staticness(&target, true, "getstatic")?;
+                    self.ensure_initialized(&target.owner_initialized, &target.owner_class)?;
+                    let v = self.read_static_field_target(&target);
+                    frame.stack.push(v);
                 }
                 0xb3 => { // putstatic
                     let idx = read_u16(code, &mut frame.pc);
                     let val = frame.stack.pop().unwrap_or(JValue::Void);
-                    // Fast path: check cpCache.
-                    let cached = {
-                        let cb = cache.borrow();
-                        match cb.get(idx as usize) {
-                            Some(Some(CpCacheEntry::Field(e))) => Some((
-                                e.owner_class.clone(), e.field_name.clone(),
-                            )),
-                            _ => None,
-                        }
-                    };
-                    if let Some((owner, field)) = cached {
-                        self.static_fields.entry(owner).or_default().insert(field, val);
-                    } else {
-                        // Slow path.
-                        let (cls, fld, fd) = resolve_fieldref_ref(cp, idx);
-                        self.ensure_class_init(cls)?;
-                        self.static_fields.entry(cls.to_owned()).or_default().insert(fld.to_owned(), val);
-                        // Populate cache.
-                        cache.borrow_mut()[idx as usize] = Some(CpCacheEntry::Field(
-                            ResolvedFieldEntry {
-                                owner_class: cls.to_owned(),
-                                field_name: fld.to_owned(),
-                                field_descriptor: fd.to_owned(),
-                            }
-                        ));
-                    }
+                    let target = self.resolve_cached_field_target(
+                        caller_class_id,
+                        cp,
+                        cache,
+                        idx,
+                    )?;
+                    self.require_field_staticness(&target, true, "putstatic")?;
+                    self.ensure_initialized(&target.owner_initialized, &target.owner_class)?;
+                    self.write_static_field_target(&target, val);
                 }
                 0xb4 => { // getfield
                     let idx = read_u16(code, &mut frame.pc);
-                    let (_, gf_field_name, _) = resolve_fieldref_ref(cp, idx);
+                    let target = self.resolve_cached_field_target(
+                        caller_class_id,
+                        cp,
+                        cache,
+                        idx,
+                    )?;
+                    self.require_field_staticness(&target, false, "getfield")?;
                     let obj_ref = frame.stack.pop()
-                        .ok_or_else(|| format!("getfield {gf_field_name}: empty stack in {class_name}"))?;
+                        .ok_or_else(|| format!("getfield {}: empty stack in {}", target.name, method.signature()))?;
                     if matches!(obj_ref, JValue::Void) {
                         return Err(format!(
-                            "getfield {gf_field_name}: expected Ref on stack, got Void in {class_name}"
+                            "getfield {}: expected Ref on stack, got Void in {}",
+                            target.name,
+                            method.signature()
                         ));
                     }
-                    let v = self.resolve_instance_field(cp, idx, &obj_ref)?;
+                    let v = self.read_instance_field_target(&target, &obj_ref)?;
                     frame.stack.push(v);
                 }
                 0xb5 => { // putfield
                     let idx = read_u16(code, &mut frame.pc);
+                    let target = self.resolve_cached_field_target(
+                        caller_class_id,
+                        cp,
+                        cache,
+                        idx,
+                    )?;
+                    self.require_field_staticness(&target, false, "putfield")?;
                     let val = frame.stack.pop().unwrap_or(JValue::Void);
                     let obj_ref = frame.stack.pop().unwrap_or(JValue::Void);
                     if matches!(obj_ref, JValue::Void) {
-                        let (_, pf_field_name, _) = resolve_fieldref_ref(cp, idx);
                         return Err(format!(
-                            "putfield {pf_field_name}: expected Ref on stack, got Void in {class_name}"
+                            "putfield {}: expected Ref on stack, got Void in {}",
+                            target.name,
+                            method.signature()
                         ));
                     }
-                    self.set_instance_field(cp, idx, &obj_ref, val)?;
+                    self.write_instance_field_target(&target, &obj_ref, val)?;
                 }
 
                 // ---- Method invocation ----
@@ -774,39 +752,37 @@ impl Vm {
                 //   (b) execute native inline and push the result onto frame.stack.
                 0xb6 => { // invokevirtual
                     let idx = read_u16(code, &mut frame.pc);
-                    self.dispatch_virtual(cp, idx, frame).map_err(|e| {
-                        if e.starts_with("NullPointerException") { format!("{e} in {class_name}") } else { e }
+                    self.dispatch_virtual(method, idx, frame, "invokevirtual").map_err(|e| {
+                        if e.starts_with("NullPointerException") { format!("{e} in {}", method.signature()) } else { e }
                     })?;
                 }
                 0xb7 => { // invokespecial
                     let idx = read_u16(code, &mut frame.pc);
-                    self.dispatch_special(cp, idx, frame).map_err(|e| {
-                        if e.starts_with("NullPointerException") { format!("{e} in {class_name}") } else { e }
+                    self.dispatch_special(method, idx, frame).map_err(|e| {
+                        if e.starts_with("NullPointerException") { format!("{e} in {}", method.signature()) } else { e }
                     })?;
                 }
                 0xb8 => { // invokestatic
                     let idx = read_u16(code, &mut frame.pc);
-                    self.dispatch_static(cp, cache, idx, caller_class_id, frame)?;
+                    self.dispatch_static(method, idx, frame)?;
                 }
                 0xb9 => { // invokeinterface
                     let idx = read_u16(code, &mut frame.pc);
                     frame.pc += 2; // count + 0
-                    self.dispatch_interface(cp, idx, frame).map_err(|e| {
-                        if e.starts_with("NullPointerException") { format!("{e} in {class_name}") } else { e }
+                    self.dispatch_virtual(method, idx, frame, "invokeinterface").map_err(|e| {
+                        if e.starts_with("NullPointerException") { format!("{e} in {}", method.signature()) } else { e }
                     })?;
                 }
                 0xba => { // invokedynamic
                     let idx = read_u16(code, &mut frame.pc);
                     frame.pc += 2; // reserved bytes
-                    let result = self.dispatch_invokedynamic(cp, idx, frame, class_name, bootstrap_methods)?;
+                    let result = self.dispatch_invokedynamic(cp, idx, frame, &method.bootstrap_methods)?;
                     if !matches!(result, JValue::Void) { frame.stack.push(result); }
                 }
 
                 // ---- Object creation ----
                 0xbb => { // new
                     let idx = read_u16(code, &mut frame.pc);
-                    let caller_class_id = caller_class_id
-                        .ok_or_else(|| format!("java/lang/NoClassDefFoundError: missing caller for {class_name}"))?;
                     let new_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
                     let new_class = self.class_record(new_class_id)
                         .map(|record| record.internal_name.clone())
@@ -858,8 +834,6 @@ impl Vm {
                 }
                 0xbd => { // anewarray
                     let idx = read_u16(code, &mut frame.pc);
-                    let caller_class_id = caller_class_id
-                        .ok_or_else(|| format!("java/lang/NoClassDefFoundError: missing caller for {class_name}"))?;
                     let elem_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
                     let array_class_id = self.resolve_array_class_for_component(
                         caller_class_id,
@@ -880,8 +854,6 @@ impl Vm {
                     let idx = read_u16(code, &mut frame.pc);
                     let dimensions = code[frame.pc] as usize;
                     frame.pc += 1;
-                    let caller_class_id = caller_class_id
-                        .ok_or_else(|| format!("java/lang/NoClassDefFoundError: missing caller for {class_name}"))?;
                     let array_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
                     let mut dim_sizes = Vec::with_capacity(dimensions);
                     for _ in 0..dimensions {
@@ -913,8 +885,6 @@ impl Vm {
                 // ---- instanceof / checkcast ----
                 0xc0 => { // checkcast — per JVMS §6.5.checkcast
                     let idx = read_u16(code, &mut frame.pc);
-                    let caller_class_id = caller_class_id
-                        .ok_or_else(|| format!("java/lang/NoClassDefFoundError: missing caller for {class_name}"))?;
                     let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
                     let target_class = self.class_record(target_class_id)
                         .map(|record| record.internal_name.clone())
@@ -938,8 +908,6 @@ impl Vm {
                 }
                 0xc1 => { // instanceof
                     let idx = read_u16(code, &mut frame.pc);
-                    let caller_class_id = caller_class_id
-                        .ok_or_else(|| format!("java/lang/NoClassDefFoundError: missing caller for {class_name}"))?;
                     let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
                     let target_class = self.class_record(target_class_id)
                         .map(|record| record.internal_name.clone())
@@ -975,7 +943,7 @@ impl Vm {
                             let msg = format!(
                                 "{} at {}:pc{}",
                                 self.format_exception_ref(&r),
-                                class_name,
+                                method.signature(),
                                 frame.pc.saturating_sub(1)
                             );
                             (msg, Some(r))
@@ -985,7 +953,7 @@ impl Vm {
                             (
                                 format!(
                                     "Exception: java/lang/NullPointerException at {}:pc{}",
-                                    class_name,
+                                    method.signature(),
                                     frame.pc.saturating_sub(1)
                                 ),
                                 Some(npe),
@@ -994,7 +962,7 @@ impl Vm {
                         _ => (
                             format!(
                                 "Exception: java/lang/RuntimeException at {}:pc{}",
-                                class_name,
+                                method.signature(),
                                 frame.pc.saturating_sub(1)
                             ),
                             None,
@@ -1048,7 +1016,7 @@ impl Vm {
         &mut self,
         frame: &mut Frame,
         cp: &[ConstantPoolEntry],
-        caller_class_id: Option<ClassId>,
+        caller_class_id: ClassId,
         idx: u16,
     ) -> Result<(), String> {
         match &cp[idx as usize] {
@@ -1065,8 +1033,6 @@ impl Vm {
                 frame.stack.push(JValue::Ref(Some(obj)));
             }
             ConstantPoolEntry::Class { .. } => {
-                let caller_class_id = caller_class_id
-                    .ok_or_else(|| "java/lang/NoClassDefFoundError: missing caller for ldc Class".to_owned())?;
                 let class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
                 let obj = self.class_object_for_id(class_id)
                     .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid ldc Class mirror".to_owned())?;
@@ -1080,147 +1046,120 @@ impl Vm {
         Ok(())
     }
 
-    fn resolve_static_field(
-        &mut self,
-        cp: &[ConstantPoolEntry],
-        idx: u16,
-    ) -> Result<JValue, String> {
-        let (class_name, field_name, descriptor) = resolve_fieldref_ref(cp, idx);
-        // Run <clinit> if not yet done (initialises static fields via putstatic).
-        self.ensure_class_init(class_name)?;
-        // Search this class and its super-class chain for the static field (JVMS §5.4.3.2).
-        if let Some(v) = self.resolve_static_field_in_hierarchy(class_name, field_name) {
-            return Ok(v);
-        }
-        // Well-known JDK static fields that cannot be initialised via <clinit>
-        // because the JDK classes are not in the bundle.
-        match (class_name, field_name) {
-            ("java/lang/System", "out") => {
-                if let Some(v) = self.static_fields.get("java/lang/System").and_then(|m| m.get("out")) {
-                    return Ok(v.clone());
+    fn read_static_field_target(&mut self, target: &ResolvedFieldTarget) -> JValue {
+        // Transitional Phase 4 bridge: static storage is still name-keyed until
+        // Phase 5, but bytecode resolution now chooses the declaring ClassId.
+        if let Some(v) = self.static_fields
+            .get(&target.owner_class)
+            .and_then(|fields| fields.get(&target.name))
+            .cloned()
+        {
+            if target.owner_class == "java/lang/System" && target.name == "in" {
+                if let Some(r) = v.as_ref() {
+                    self.system_stdin = Some(r.clone());
                 }
+            }
+            return v;
+        }
+
+        match (target.owner_class.as_str(), target.name.as_str()) {
+            ("java/lang/System", "out") => {
                 let v = JValue::Ref(Some(JObject::new_print_stream(false)));
-                self.static_fields.entry(class_name.to_owned()).or_default().insert(field_name.to_owned(), v.clone());
-                Ok(v)
+                self.write_static_field_target(target, v.clone());
+                v
             }
             ("java/lang/System", "err") => {
-                if let Some(v) = self.static_fields.get("java/lang/System").and_then(|m| m.get("err")) {
-                    return Ok(v.clone());
-                }
                 let v = JValue::Ref(Some(JObject::new_print_stream(true)));
-                self.static_fields.entry(class_name.to_owned()).or_default().insert(field_name.to_owned(), v.clone());
-                Ok(v)
+                self.write_static_field_target(target, v.clone());
+                v
             }
             ("java/lang/System", "in") => {
-                if let Some(v) = self.static_fields.get("java/lang/System").and_then(|m| m.get("in")) {
-                    if let Some(r) = v.as_ref() {
-                        self.system_stdin = Some(r.clone());
-                    }
-                    return Ok(v.clone());
-                }
                 let stdin = JObject::new_process_pipe_input_stream();
                 let v = JValue::Ref(Some(stdin.clone()));
                 self.system_stdin = Some(stdin);
-                self.static_fields.entry(class_name.to_owned()).or_default().insert(field_name.to_owned(), v.clone());
-                Ok(v)
+                self.write_static_field_target(target, v.clone());
+                v
             }
-            _ => Ok(default_value_for_descriptor(descriptor)),
+            _ => default_value_for_descriptor(&target.descriptor),
         }
     }
 
-    /// Walk the class hierarchy to find a static field value.
-    fn resolve_static_field_in_hierarchy(&mut self, class_name: &str, field_name: &str) -> Option<JValue> {
-        // Check this class first.
-        if let Some(v) = self.static_fields.get(class_name).and_then(|m| m.get(field_name)) {
-            return Some(v.clone());
+    fn write_static_field_target(&mut self, target: &ResolvedFieldTarget, value: JValue) {
+        // Transitional Phase 4 bridge: replace with ClassId-keyed static state in Phase 5.
+        // Update in place when the field exists, so a write copies no names.
+        if let Some(slot) = self
+            .static_fields
+            .get_mut(&target.owner_class)
+            .and_then(|fields| fields.get_mut(&target.name))
+        {
+            *slot = value;
+            return;
         }
-        // Check super class and interfaces.
-        self.ensure_class_ready(class_name);
-        let (super_name, iface_names) = if let Some(class) = self.get_class(class_name) {
-            let sup = if class.super_class != 0 {
-                Some(class.constant_pool.class_name(class.super_class).to_owned())
-            } else {
-                None
-            };
-            let ifaces: Vec<String> = class.interfaces.iter()
-                .map(|&idx| class.constant_pool.class_name(idx).to_owned())
-                .collect();
-            (sup, ifaces)
-        } else {
-            (None, vec![])
-        };
-        if let Some(super_name) = super_name {
-            if let Some(v) = self.resolve_static_field_in_hierarchy(&super_name, field_name) {
-                return Some(v);
-            }
-        }
-        for iface_name in iface_names {
-            if let Some(v) = self.resolve_static_field_in_hierarchy(&iface_name, field_name) {
-                return Some(v);
-            }
-        }
-        None
+        self.static_fields
+            .entry(target.owner_class.clone())
+            .or_default()
+            .insert(target.name.clone(), value);
     }
 
-    /// Walk the class hierarchy to find which class owns a static field.
-    fn find_static_field_owner_class(&mut self, class_name: &str, field_name: &str) -> Option<String> {
-        if self.static_fields.get(class_name).and_then(|m| m.get(field_name)).is_some() {
-            return Some(class_name.to_owned());
-        }
-        self.ensure_class_ready(class_name);
-        let (super_name, iface_names) = if let Some(class) = self.get_class(class_name) {
-            let sup = if class.super_class != 0 {
-                Some(class.constant_pool.class_name(class.super_class).to_owned())
-            } else {
-                None
-            };
-            let ifaces: Vec<String> = class.interfaces.iter()
-                .map(|&idx| class.constant_pool.class_name(idx).to_owned())
-                .collect();
-            (sup, ifaces)
-        } else {
-            (None, vec![])
-        };
-        if let Some(s) = super_name {
-            if let Some(owner) = self.find_static_field_owner_class(&s, field_name) {
-                return Some(owner);
-            }
-        }
-        for iface in iface_names {
-            if let Some(owner) = self.find_static_field_owner_class(&iface, field_name) {
-                return Some(owner);
-            }
-        }
-        None
-    }
-
-    fn resolve_instance_field(
+    fn resolve_cached_field_target(
         &mut self,
+        caller_class_id: ClassId,
         cp: &[ConstantPoolEntry],
+        cache: &CpCache,
         idx: u16,
+    ) -> Result<ResolvedFieldEntry, String> {
+        if let Some(Some(CpCacheEntry::Field(entry))) = cache.borrow().get(idx as usize) {
+            return Ok(Rc::clone(entry));
+        }
+
+        let target: ResolvedFieldEntry = Rc::new(self.resolve_field_reference(caller_class_id, cp, idx)?);
+        cache.borrow_mut()[idx as usize] = Some(CpCacheEntry::Field(Rc::clone(&target)));
+        Ok(target)
+    }
+
+    fn require_field_staticness(
+        &mut self,
+        target: &ResolvedFieldTarget,
+        expected_static: bool,
+        opcode: &str,
+    ) -> Result<(), String> {
+        if (target.access_flags & ACC_STATIC != 0) == expected_static {
+            return Ok(());
+        }
+        let detail = format!(
+            "{opcode} {}.{}:{}",
+            target.owner_class, target.name, target.descriptor
+        );
+        self.throw_incompatible_class_change_error(&detail);
+        Err(format!("java/lang/IncompatibleClassChangeError: {detail}"))
+    }
+
+    fn read_instance_field_target(
+        &mut self,
+        target: &ResolvedFieldTarget,
         obj_ref: &JValue,
     ) -> Result<JValue, String> {
-        let (_, field_name, field_desc) = resolve_fieldref_ref(cp, idx);
         match obj_ref.as_ref() {
             Some(r) => {
-                let default = default_value_for_descriptor(field_desc);
-                Ok(r.borrow().fields.get(field_name).cloned().unwrap_or(default))
+                let default = default_value_for_descriptor(&target.descriptor);
+                Ok(r.borrow().fields.get(&target.name).cloned().unwrap_or(default))
             }
-            None => Err(format!("NullPointerException: getfield {field_name}")),
+            None => Err(format!("NullPointerException: getfield {}", target.name)),
         }
     }
 
-    fn set_instance_field(
+    fn write_instance_field_target(
         &mut self,
-        cp: &[ConstantPoolEntry],
-        idx: u16,
+        target: &ResolvedFieldTarget,
         obj_ref: &JValue,
         val: JValue,
     ) -> Result<(), String> {
-        let (_, field_name, _) = resolve_fieldref_ref(cp, idx);
         match obj_ref.as_ref() {
-            Some(r) => { r.borrow_mut().fields.insert(field_name.to_owned(), val); Ok(()) }
-            None => Err(format!("NullPointerException: putfield {field_name}")),
+            Some(r) => {
+                r.borrow_mut().fields.insert(target.name.clone(), val);
+                Ok(())
+            }
+            None => Err(format!("NullPointerException: putfield {}", target.name)),
         }
     }
 

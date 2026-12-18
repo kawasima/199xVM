@@ -11,8 +11,8 @@ import { test, describe } from "node:test";
 import * as assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import initJvm, { run_static } from "../jvm-core/pkg/jvm_core.js";
-import { lex, parseAll, compile, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, buildMethodRegistry, buildClassInterfaces, disassemble, setMethodRegistry, setKnownClassOwners, setClassInterfaces, resetMethodRegistry } from "./javac.js";
-import type { MethodSig } from "./javac/method-registry.js";
+import { lex, parseAll, compile, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, buildMethodRegistry, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInfo, resetMethodRegistry } from "./javac.js";
+import type { KnownClassInfo, MethodSig } from "./javac/method-registry.js";
 
 // Pre-load shim method registry so compiler tests work without bundle.bin being
 // explicitly set up (mirrors index.html loadClassBundle).
@@ -20,7 +20,7 @@ import type { MethodSig } from "./javac/method-registry.js";
 // Note: bundle.bin must exist before running tests — run `make shim` first.
 // If it is missing, all suites fail immediately with a clear message rather than
 // failing silently on individual "unknown method" errors later.
-let _shimRegistryCache: { reg: Record<string, MethodSig>; ifaces: Record<string, string[]>; owners: string[] } | null = null;
+let _shimRegistryCache: { reg: Record<string, MethodSig>; info: ReturnType<typeof buildClassInfo>; owners: string[] } | null = null;
 // Keep the raw bytes so ensureRuntimeReady() can reuse them for shimBundle without re-reading.
 let _shimBundleBytes: Uint8Array | null = null;
 
@@ -28,7 +28,7 @@ function reloadShimRegistry(): void {
   if (_shimRegistryCache) {
     setKnownClassOwners(_shimRegistryCache.owners);
     setMethodRegistry(_shimRegistryCache.reg);
-    setClassInterfaces(_shimRegistryCache.ifaces);
+    setClassInfo(_shimRegistryCache.info);
   }
 }
 
@@ -39,7 +39,7 @@ function reloadShimRegistry(): void {
     const metas = parseBundleMeta(_shimBundleBytes);
     _shimRegistryCache = {
       reg: buildMethodRegistry(metas),
-      ifaces: buildClassInterfaces(metas),
+      info: buildClassInfo(metas),
       owners: metas.map((meta) => meta.name),
     };
     reloadShimRegistry();
@@ -53,14 +53,19 @@ function reloadShimRegistry(): void {
 
 // Minimal Raoh method registry for tests that reference Raoh classes.
 // In production these are built dynamically from loaded JARs via buildMethodRegistry().
-const RAOH_TEST_CLASS_INTERFACES: Record<string, string[]> = {
-  "net/unit8/raoh/builtin/StringDecoder": ["net/unit8/raoh/Decoder"],
-  "net/unit8/raoh/builtin/IntDecoder": ["net/unit8/raoh/Decoder"],
-  "net/unit8/raoh/builtin/DecimalDecoder": ["net/unit8/raoh/Decoder"],
-  "net/unit8/raoh/FieldDecoder": ["net/unit8/raoh/Decoder"],
-  "net/unit8/raoh/Ok": ["net/unit8/raoh/Result"],
-  "net/unit8/raoh/Err": ["net/unit8/raoh/Result"],
-};
+const RAOH_TEST_CLASS_INFO: Record<string, KnownClassInfo> = Object.fromEntries(
+  ([
+    ["net/unit8/raoh/builtin/StringDecoder", "net/unit8/raoh/Decoder"],
+    ["net/unit8/raoh/builtin/IntDecoder", "net/unit8/raoh/Decoder"],
+    ["net/unit8/raoh/builtin/DecimalDecoder", "net/unit8/raoh/Decoder"],
+    ["net/unit8/raoh/FieldDecoder", "net/unit8/raoh/Decoder"],
+    ["net/unit8/raoh/Ok", "net/unit8/raoh/Result"],
+    ["net/unit8/raoh/Err", "net/unit8/raoh/Result"],
+  ] as const).map(([cls, iface]) => [
+    cls,
+    { isInterface: false, superClass: "java/lang/Object", interfaces: [iface], fields: {} },
+  ]),
+);
 
 const RAOH_TEST_REGISTRY: Record<string, MethodSig> = {
   "net/unit8/raoh/ObjectDecoders.string()": { owner: "net/unit8/raoh/ObjectDecoders", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [], isStatic: true },
@@ -1545,7 +1550,7 @@ describe("Code generator", () => {
 
   test("wildcard import resolves unqualified static call to imported class", () => {
     setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInterfaces(RAOH_TEST_CLASS_INTERFACES);
+    setClassInfo(RAOH_TEST_CLASS_INFO);
     try {
       const bytes = compile(`
         import net.unit8.raoh.ObjectDecoders.*;
@@ -1564,7 +1569,7 @@ describe("Code generator", () => {
 
   test("import static wildcard resolves same as import wildcard", () => {
     setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInterfaces(RAOH_TEST_CLASS_INTERFACES);
+    setClassInfo(RAOH_TEST_CLASS_INFO);
     try {
       const bytes = compile(`
         import static net.unit8.raoh.ObjectDecoders.*;
@@ -1584,21 +1589,19 @@ describe("Code generator", () => {
 
   test("unimported class does not fall back to java/lang/ package", () => {
     // DateTimeFormatter is in java.time.format, not java.lang.
-    // Without an explicit import, resolveClassName should return the bare name
-    // rather than silently emitting java/lang/DateTimeFormatter.
-    const bytes = compile(`
-      public class UnimportedClass {
-        public static String run() {
-          return DateTimeFormatter.ofPattern("yyyy");
+    // Without an explicit import, resolveClassName keeps the bare name instead
+    // of guessing java/lang/DateTimeFormatter, and the call does not resolve.
+    assert.throws(
+      () => compile(`
+        public class UnimportedClass {
+          public static String run() {
+            return DateTimeFormatter.ofPattern("yyyy");
+          }
         }
-      }
-    `);
-    assertValidClassFile(bytes);
-    const text = new TextDecoder().decode(bytes);
-    assert.ok(!text.includes("java/lang/DateTimeFormatter"),
-      "must NOT emit java/lang/DateTimeFormatter for unimported class");
-    assert.ok(!text.includes("java/lang/DateTimeForm"),
-      "no java/lang/ prefix on DateTimeFormatter");
+      `),
+      (e: Error) => /Cannot find symbol: method DateTimeFormatter\.ofPattern/.test(e.message)
+        && !e.message.includes("java.lang.DateTimeFormatter"),
+    );
   });
 
   test("implicit java.lang simple names resolve from loaded shim owners", async () => {
@@ -2832,6 +2835,361 @@ describe("Runtime (WASM)", () => {
     assert.equal(result, "ok");
   });
 
+  test("assignment to another object's field uses the declared field descriptor", async () => {
+    const result = await runSnippet(`public class FieldOfOther {
+      static class Box { long n; Object o; }
+      static class Node { Node next; int v; Node(int v) { this.v = v; } }
+      public static String run() {
+        Box b = new Box();
+        b.n = 5;
+        b.o = "s";
+        Node a = new Node(1);
+        a.next = new Node(2);
+        a.next.v += 40;
+        return "" + b.n + b.o + a.next.v;
+      }
+    }`, "FieldOfOther");
+    assert.equal(result, "5s42");
+  });
+
+  test("super(...) uses the superclass constructor's declared descriptor", async () => {
+    const result = await runSnippet(`public class SuperCtorDesc {
+      static class A { Object o; A(Object o) { this.o = o; } }
+      static class B extends A { B(String s) { super(s); } }
+      public static String run() { return "" + new B("x").o; }
+    }`, "SuperCtorDesc");
+    assert.equal(result, "x");
+  });
+
+  test("unresolved constructor with arguments is a compile error", () => {
+    assert.throws(
+      () => compile(`public class NoCtor {
+        static class A { }
+        public static String run() { return "" + new A("x"); }
+      }`),
+      /Cannot find symbol: constructor/,
+    );
+  });
+
+  test("static field through an instance expression uses getstatic", async () => {
+    const result = await runSnippet(`public class StaticViaInstance {
+      static int count = 3;
+      static class Cfg { static int LIMIT = 5; }
+      void bump() { this.count += 2; StaticViaInstance.count = StaticViaInstance.count * 10; }
+      public static String run() {
+        new StaticViaInstance().bump();
+        Cfg c = new Cfg();
+        return count + ":" + c.LIMIT;
+      }
+    }`, "StaticViaInstance");
+    assert.equal(result, "50:5");
+  });
+
+  test("variable-arity calls collect trailing arguments into an array", async () => {
+    const result = await runSnippet(`import java.util.*;
+    public class VarargsCall {
+      public static String run() {
+        List<Integer> many = List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        String joined = String.join("-", "a", "b", "c");
+        String none = String.join("-");
+        List<String> listed = Arrays.asList("x", "y");
+        return many.size() + ":" + joined + ":" + none.length() + ":" + listed.get(1);
+      }
+    }`, "VarargsCall");
+    assert.equal(result, "12:a-b-c:0:y");
+  });
+
+  test("a bridge method does not hide the method it forwards to", async () => {
+    // CompletableFuture declares thenApply returning CompletableFuture and a
+    // bridge with the same parameters returning CompletionStage.
+    const result = await runSnippet(`import java.util.concurrent.CompletableFuture;
+    public class BridgeReturn {
+      public static String run() {
+        CompletableFuture<String> f = CompletableFuture.completedFuture("a").thenApply(x -> x + "b");
+        return "v=" + f.join();
+      }
+    }`, "BridgeReturn");
+    assert.equal(result, "v=ab");
+  });
+
+  test("an instance method missing from the receiver's type is a compile error", () => {
+    assert.throws(() => compile(`public class NoSuchInstanceMethod {
+      public static String run() {
+        Object o = "s";
+        return o.length() + "";
+      }
+    }`), /Cannot find symbol: method java\.lang\.Object\.length\(\)/);
+  });
+
+  test("a class value is assignable to the interfaces it implements", async () => {
+    const result = await runSnippet(`import java.util.*;
+    public class InterfaceAssign {
+      interface Shape { int sides(); }
+      static class Square implements Shape { public int sides() { return 4; } }
+      public static String run() {
+        List<String> list = new ArrayList<>();
+        list.add("a");
+        Map<String, Integer> map = new HashMap<>();
+        map.put("k", 1);
+        CharSequence cs = "abc";
+        Collection<String> coll = list;
+        Shape shape = new Square();
+        return list.size() + ":" + map.size() + ":" + cs.length() + ":" + coll.size() + ":" + shape.sides();
+      }
+    }`, "InterfaceAssign");
+    assert.equal(result, "1:1:3:1:4");
+  });
+
+  test("overloads resolve by widening, then boxing, then the most specific method", async () => {
+    const result = await runSnippet(`public class OverloadPhases {
+      static String f(long x) { return "long"; }
+      static String f(Object x) { return "Object"; }
+      static String g(Integer x) { return "Integer"; }
+      static String h(Object o) { return "Object"; }
+      static String h(String s) { return "String"; }
+      static String k(double d) { return "d" + d; }
+      public static String run() throws Exception {
+        int x = 16;
+        Integer boxed = 5;
+        Thread.sleep(1);
+        return Math.sqrt(x) + ":" + Math.pow(2, 10) + ":" + Math.max(1, 2L) + ":" + f(1) + ":" + g(3)
+          + ":" + h("s") + ":" + h(null) + ":" + k(boxed) + ":" + Math.abs(boxed);
+      }
+    }`, "OverloadPhases");
+    assert.equal(result, "4.0:1024.0:2:long:Integer:String:String:d5.0:5");
+  });
+
+  test("assignments widen, box and unbox into locals, fields and arrays", async () => {
+    const result = await runSnippet(`public class AssignmentConversions {
+      static long count = 1;
+      long total = 2;
+      static Object boxedReturn() { return 1; }
+      static long widenedReturn() { return 3; }
+      public static String run() {
+        long[] values = { 1, 2 };
+        AssignmentConversions a = new AssignmentConversions();
+        count = 5;
+        a.total = 7;
+        Integer boxed = 5;
+        int unboxed = boxed;
+        long widened = boxed;
+        double[] ds = { 1, 2.5f };
+        return (count + a.total + values[0] + values[1]) + ":" + boxedReturn() + ":" + widenedReturn()
+          + ":" + unboxed + ":" + widened + ":" + ds[0];
+      }
+    }`, "AssignmentConversions");
+    assert.equal(result, "15:1:3:5:5:1.0");
+  });
+
+  test("enum constructors and checked exceptions resolve overloads by argument type", async () => {
+    const result = await runSnippet(`enum Level {
+      LOW(1), HIGH("high");
+      final String label;
+      Level(int n) { label = "n" + n; }
+      Level(String s) { label = s; }
+    }
+    public class OverloadedDecls {
+      static String read(String s) throws java.io.IOException { return s; }
+      static String read(int n) { return "n" + n; }
+      public static String run() {
+        Level low = Level.LOW;
+        Level high = Level.HIGH;
+        return low.label + ":" + high.label + ":" + read(2);
+      }
+    }`, "OverloadedDecls");
+    assert.equal(result, "n1:high:n2");
+  });
+
+  test("an ambiguous call is a compile error", () => {
+    assert.throws(() => compile(`public class AmbiguousCall {
+      static String f(Integer a, Object b) { return "a"; }
+      static String f(Object a, Integer b) { return "b"; }
+      public static String run() { return f(1, 2); }
+    }`), /Ambiguous method call/);
+  });
+
+  test("a constructor is not inherited", () => {
+    assert.throws(() => compile(`public class NoInheritedCtor {
+      static class Base { Base(String s) {} }
+      static class Derived extends Base { Derived() { super("x"); } }
+      public static String run() { new Derived("y"); return ""; }
+    }`), /Cannot find symbol: constructor/);
+  });
+
+  test("a method reference's result is unboxed or boxed to the functional interface's return type", async () => {
+    const result = await runSnippet(`import java.util.function.*;
+    public class MethodRefReturn {
+      public static String run() {
+        ToIntFunction<String> parse = Integer::valueOf;
+        Function<String, Integer> len = String::length;
+        return (parse.applyAsInt("41") + 1) + ":" + len.apply("abc");
+      }
+    }`, "MethodRefReturn");
+    assert.equal(result, "42:3");
+  });
+
+  test("MethodHandle.invoke passes the call site's argument types", async () => {
+    const result = await runSnippet(`import java.lang.invoke.*;
+    public class PolymorphicInvoke {
+      public static String run() throws Throwable {
+        MethodHandle concat = MethodHandles.lookup()
+          .findVirtual(String.class, "concat", MethodType.methodType(String.class, String.class));
+        String joined = (String) concat.invoke("a", "b");
+        return joined + ":" + concat.invokeExact("c", "d");
+      }
+    }`, "PolymorphicInvoke");
+    assert.equal(result, "ab:cd");
+  });
+
+  test("type arguments give method results, fields and loop variables their types", async () => {
+    const result = await runSnippet(`import java.util.*;
+    record Pt(String name, int x) {}
+    public class GenericMembers {
+      static class Box<T> { T value; Box(T v) { value = v; } T get() { return value; } }
+      public static String run() {
+        List<Pt> ps = new ArrayList<>();
+        ps.add(new Pt("a", 1));
+        ps.add(new Pt("bb", 2));
+        StringBuilder sb = new StringBuilder();
+        sb.append(ps.get(0).name()).append(ps.get(1).x);
+        for (Pt p : ps) sb.append(p.name().length());
+        for (var p : ps) sb.append(p.x());
+        Map<String, List<Integer>> m = new HashMap<>();
+        m.put("k", new ArrayList<>());
+        m.get("k").add(7);
+        long wide = m.get("k").get(0);
+        Box<String> box = new Box<>("hey");
+        return sb + ":" + (m.get("k").get(0) + 1) + ":" + wide + ":" + box.value.toUpperCase() + box.get().length();
+      }
+    }`, "GenericMembers");
+    assert.equal(result, "a21212:8:7:HEY3");
+  });
+
+  test("lambda parameters and generic method results are typed by inference", async () => {
+    const result = await runSnippet(`import java.util.*;
+    import java.util.function.*;
+    import java.util.stream.*;
+    record Item(String name, int n) {}
+    public class InferredLambdas {
+      static <T extends Comparable<T>> T max(List<T> xs) {
+        T best = xs.get(0);
+        for (T x : xs) if (x.compareTo(best) > 0) best = x;
+        return best;
+      }
+      public static String run() {
+        List<Item> items = List.of(new Item("a", 1), new Item("bb", 2), new Item("ccc", 3));
+        List<String> names = items.stream().map(i -> i.name()).collect(Collectors.toList());
+        String joined = items.stream().map(Item::name).collect(Collectors.joining(","));
+        int total = items.stream().mapToInt(i -> i.n()).sum();
+        Optional<Item> big = items.stream().filter(i -> i.n() > 1).findFirst();
+        Function<Integer, Integer> inc = x -> x + 1;
+        UnaryOperator<String> up = s -> s.toUpperCase();
+        return names.get(2).length() + ":" + joined + ":" + total + ":" + big.get().name()
+          + ":" + inc.apply(4) + up.apply("q") + ":" + (max(List.of(3, 9, 4)) + 1);
+      }
+    }`, "InferredLambdas");
+    assert.equal(result, "3:a,bb,ccc:6:bb:5Q:10");
+  });
+
+  test("overriding a generic or covariant supertype method gets a bridge method", async () => {
+    const result = await runSnippet(`import java.util.*;
+    import java.util.function.*;
+    public class Bridges {
+      static class S implements Supplier<String> { public String get() { return "sup"; } }
+      static class C implements Comparable<C> {
+        int v;
+        C(int v) { this.v = v; }
+        public int compareTo(C o) { return Integer.compare(v, o.v); }
+      }
+      static abstract class Base<T> { abstract String show(T t); String call(T t) { return show(t); } }
+      static class Impl extends Base<Integer> { String show(Integer i) { return "i" + (i + 1); } }
+      static class Two implements Iterator<String> {
+        int n = 0;
+        public boolean hasNext() { return n < 2; }
+        public String next() { return "n" + n++; }
+      }
+      public static String run() {
+        Supplier<String> s = new S();
+        List<C> cs = new ArrayList<>(List.of(new C(3), new C(1), new C(2)));
+        Collections.sort(cs);
+        StringBuilder sb = new StringBuilder(s.get());
+        for (C c : cs) sb.append(c.v);
+        sb.append(new Impl().call(4));
+        Iterator<String> it = new Two();
+        while (it.hasNext()) sb.append(it.next());
+        return sb.toString();
+      }
+    }`, "Bridges");
+    assert.equal(result, "sup123i5n0n1");
+  });
+
+  test("a lambda only matches functional interfaces its shape fits", async () => {
+    const result = await runSnippet(`import java.util.concurrent.*;
+    public class LambdaShapes {
+      <T> String submit(Callable<T> c) throws Exception { return "call:" + c.call(); }
+      String submit(Runnable r) { r.run(); return "run"; }
+      public static String run() throws Exception {
+        LambdaShapes ex = new LambdaShapes();
+        StringBuilder sb = new StringBuilder();
+        return ex.submit(() -> 42) + ":" + ex.submit(() -> { sb.append("!"); }) + ":" + ex.submit(() -> sb.append("?")) + sb;
+      }
+    }`, "LambdaShapes");
+    assert.equal(result, "call:42:run:call:!?!?");
+  });
+
+  test("++ and -- update locals, fields, array elements and boxed values", async () => {
+    const result = await runSnippet(`public class IncDec {
+      int n = 0;
+      static long sl = 10;
+      Integer boxed = 5;
+      byte by = 127;
+      static long add(long a, int b, double c) { return a + b + (long) c; }
+      public static String run() {
+        IncDec b = new IncDec();
+        int[] arr = { 1, 2 };
+        long[] la = { 7L };
+        double d = 0.5;
+        char c = 'a';
+        String r = "" + b.n++ + b.n + ++b.n + sl++ + sl + --sl + b.boxed++ + b.boxed + arr[1]++ + arr[1]
+          + ++la[0] + d++ + d + c++ + c + b.by++ + b.by;
+        int i = 3;
+        return r + ":" + i++ + i + ++i + i-- + ":" + add(5L, 2, 1.5);
+      }
+    }`, "IncDec");
+    assert.equal(result, "012101110562380.51.5ab127-128:3455:8");
+  });
+
+  test("var takes the initializer's type and an explicit type is kept", async () => {
+    const result = await runSnippet(`import java.util.*;
+    public class VarTypes {
+      public static String run() {
+        var k = 3;
+        k += 2;
+        Object o = "s";
+        o = 5;
+        var list = new ArrayList<String>();
+        list.add("x");
+        long[] longs = { 1L, 2L };
+        long sum = 0;
+        for (var v : longs) sum += v;
+        return k + ":" + o + ":" + list.get(0).toUpperCase() + ":" + sum;
+      }
+    }`, "VarTypes");
+    assert.equal(result, "5:5:X:3");
+  });
+
+  test("boolean arrays use byte array opcodes", async () => {
+    const result = await runSnippet(`public class BooleanArrayOps {
+      public static String run() {
+        boolean[] flags = { true, false };
+        boolean[] more = new boolean[2];
+        more[1] = !flags[1];
+        return flags[0] + ":" + more[1] + ":" + more[0];
+      }
+    }`, "BooleanArrayOps");
+    assert.equal(result, "true:true:false");
+  });
+
   test("bitwise/shift and compound assignments execute", async () => {
     const result = await runSnippet(`public class RuntimeBitwiseOps {
       public static String run() {
@@ -3915,7 +4273,7 @@ public class CompactCtorTest {
 
   test("RaohDomainMap compiles chain trim().toLowerCase().email().map() with invokevirtual", () => {
     setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInterfaces(RAOH_TEST_CLASS_INTERFACES);
+    setClassInfo(RAOH_TEST_CLASS_INFO);
     try {
       const src = `import net.unit8.raoh.Result;
 import static net.unit8.raoh.ObjectDecoders.*;
@@ -3941,9 +4299,9 @@ public class RaohDomainMap {
     } finally { resetMethodRegistry(); reloadShimRegistry(); }
   });
 
-  test("Decoder.decode emits invokeinterface not invokevirtual", () => {
+  test("decode uses the receiver's static type: invokevirtual on a class, invokeinterface on Decoder", () => {
     setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInterfaces(RAOH_TEST_CLASS_INTERFACES);
+    setClassInfo(RAOH_TEST_CLASS_INFO);
     try {
       const bytes = compile(`import net.unit8.raoh.*;
 import static net.unit8.raoh.ObjectDecoders.*;
@@ -3951,13 +4309,17 @@ import static net.unit8.raoh.ObjectDecoders.*;
 public class DecoderInvokeTest {
     public static String run() {
         var dec = string();
-        Result ok = dec.decode("hello");
-        return ok.toString();
+        Result a = dec.decode("hello");
+        Decoder iface = string();
+        Result b = iface.decode("hello");
+        return "ok";
     }
 }`);
       const output = disassemble(bytes);
-      // The call to decode on a Decoder (interface) must use invokeinterface
-      assert.ok(output.includes("invokeinterface"), "must emit invokeinterface for Decoder.decode, got: " + output);
+      // StringDecoder is a class, so javac emits invokevirtual on it; through a
+      // Decoder-typed variable the same call is an interface call.
+      assert.match(output, /invokevirtual\s+#\d+ \/\/ net\.unit8\.raoh\.builtin\.StringDecoder\.decode/);
+      assert.match(output, /invokeinterface\s+#\d+ \/\/ InterfaceMethod net\.unit8\.raoh\.Decoder\.decode/);
     } finally { resetMethodRegistry(); reloadShimRegistry(); }
   });
 

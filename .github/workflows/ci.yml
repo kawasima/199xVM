@@ -48,6 +48,9 @@ jobs:
       - name: Build web compiler
         run: docker compose run --rm node make javac
 
+      - name: Build test classes
+        run: docker compose run --rm java make test-bundle
+
       - name: Run Rust unit tests
         run: docker compose run --rm rust cargo test --package jvm-core --lib
 

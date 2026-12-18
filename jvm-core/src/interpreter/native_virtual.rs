@@ -1385,25 +1385,16 @@ impl super::Vm {
                 }
 
                 let result = if (modifiers & 0x0008) != 0 {
-                    if let Some(class_id) = owner_class_id {
-                        if let Some(info) = self.resolve_method_exec_info_for_class_id(class_id, &name, &desc) {
-                            if info.has_code {
-                                let frame = self.build_static_frame_from_exec_info(
-                                    &info,
-                                    &name,
-                                    &desc,
-                                    call_args,
-                                    true,
-                                );
-                                self.run_trampoline(&mut vec![frame])
-                            } else {
-                                self.invoke_static(&owner, &name, &desc, call_args)
-                            }
-                        } else {
-                            self.invoke_static(&owner, &name, &desc, call_args)
-                        }
-                    } else {
-                        self.invoke_static(&owner, &name, &desc, call_args)
+                    // The Method mirror names its declaring class by ClassId,
+                    // which may not be the class stored under its name.
+                    let method = owner_class_id
+                        .and_then(|class_id| self.find_method_owner_by_class_id(class_id, &name, &desc));
+                    match method {
+                        Some(method) => self
+                            .ensure_initialized(&method.class_initialized, &method.class_name)
+                            .and_then(|()| self.invoke_method(&method, None, call_args, true))
+                            .and_then(|invoked| self.complete_invocation(invoked)),
+                        None => self.invoke_static(&owner, &name, &desc, call_args),
                     }
                 } else {
                     match recv {
@@ -2060,6 +2051,7 @@ impl super::Vm {
                     class_name: src.class_name.clone(),
                     fields,
                     native,
+                    class_id: src.class_id,
                 }));
                 Some(JValue::Ref(Some(cloned)))
             }

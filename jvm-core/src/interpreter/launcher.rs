@@ -1,5 +1,8 @@
+use std::rc::Rc;
+
 use crate::heap::{JObject, JValue};
 
+use super::method::{Invoked, Method};
 use super::{StdioMode, ThreadState, Vm, TIME_SLICE};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +21,10 @@ pub enum ProcessState {
 pub struct JvmProcess {
     vm: Vm,
     exit: Option<ProcessExit>,
+    /// `main` and its arguments until the first `pump` starts it. Starting it
+    /// initializes the main class, whose `<clinit>` may read input the host
+    /// writes after launching.
+    main: Option<(Rc<Method>, Vec<JValue>)>,
 }
 
 fn parse_system_exit(message: &str) -> Option<i32> {
@@ -52,46 +59,36 @@ impl JvmProcess {
         let args_array = JObject::new_array("[Ljava/lang/String;", arg_values);
         let main_args = vec![JValue::Ref(Some(args_array))];
 
-        let exit = match vm.build_static_frame(
-            main_class,
-            "main",
-            "([Ljava/lang/String;)V",
-            main_args.clone(),
-            true,
-        )? {
-            Some(frame) => {
-                vm.scheduler.current_thread_mut().call_stack.push(frame);
-                None
-            }
-            None => {
-                if vm
-                    .native_static(main_class, "main", "([Ljava/lang/String;)V", &main_args)
-                    .is_some()
-                {
-                    if let Some(err) = vm.pending_exception_err() {
-                        Some(ProcessExit {
-                            exit_code: 1,
-                            uncaught_exception: Some(err),
-                        })
-                    } else {
-                        Some(ProcessExit {
-                            exit_code: 0,
-                            uncaught_exception: None,
-                        })
-                    }
-                } else {
-                    return Err(format!(
-                        "Method not found: {main_class}.main([Ljava/lang/String;)V"
-                    ));
-                }
-            }
-        };
+        let main = vm
+            .find_method_by_name(main_class, "main", "([Ljava/lang/String;)V")
+            .ok_or_else(|| format!("Method not found: {main_class}.main([Ljava/lang/String;)V"))?;
+        Ok(Self { vm, exit: None, main: Some((main, main_args)) })
+    }
 
-        if exit.is_some() {
-            vm.flush_printstreams();
+    /// Initialize the main class and call `main` on the main thread. A `main`
+    /// implemented natively finishes the process here.
+    fn start_main(&mut self, main: Rc<Method>, args: Vec<JValue>) {
+        let started = self
+            .vm
+            .ensure_initialized(&main.class_initialized, &main.class_name)
+            .and_then(|()| self.vm.invoke_method(&main, None, args, true));
+        match started {
+            Ok(Invoked::Frame(frame)) => self.vm.scheduler.current_thread_mut().call_stack.push(frame),
+            Ok(Invoked::Returned(_)) => self.finish(ProcessExit { exit_code: 0, uncaught_exception: None }),
+            Err(e) => {
+                let exit = self.exit_for_main_thread_error(e);
+                self.finish(exit);
+            }
         }
+    }
 
-        Ok(Self { vm, exit })
+    /// How the process ends when the main thread fails with `e`.
+    fn exit_for_main_thread_error(&mut self, e: String) -> ProcessExit {
+        let err = self.vm.pending_exception_err().unwrap_or(e);
+        match parse_system_exit(&err) {
+            Some(code) => ProcessExit { exit_code: code, uncaught_exception: None },
+            None => ProcessExit { exit_code: 1, uncaught_exception: Some(err) },
+        }
     }
 
     pub fn pump(&mut self, max_rounds: usize) -> ProcessState {
@@ -100,6 +97,12 @@ impl JvmProcess {
         }
         if max_rounds == 0 {
             return ProcessState::Running;
+        }
+        if let Some((main, args)) = self.main.take() {
+            self.start_main(main, args);
+            if self.exit.is_some() {
+                return ProcessState::Exited;
+            }
         }
 
         let mut rounds = 0usize;
@@ -131,18 +134,8 @@ impl JvmProcess {
                         Err(e) => {
                             self.vm.scheduler.current_thread_mut().state = ThreadState::Terminated;
                             if current_id == 0 {
-                                let err = self.vm.pending_exception_err().unwrap_or(e);
-                                if let Some(code) = parse_system_exit(&err) {
-                                    self.finish(ProcessExit {
-                                        exit_code: code,
-                                        uncaught_exception: None,
-                                    });
-                                    return ProcessState::Exited;
-                                }
-                                self.finish(ProcessExit {
-                                    exit_code: 1,
-                                    uncaught_exception: Some(err),
-                                });
+                                let exit = self.exit_for_main_thread_error(e);
+                                self.finish(exit);
                                 return ProcessState::Exited;
                             }
                         }

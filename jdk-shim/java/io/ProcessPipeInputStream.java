@@ -63,6 +63,34 @@ public final class ProcessPipeInputStream extends InputStream {
         }
     }
 
+    /**
+     * Blocks until at least one byte is available, then returns the bytes that
+     * are available without blocking, as reading a pipe does.
+     */
+    @Override
+    public int read(byte[] b, int off, int len) throws IOException {
+        java.util.Objects.checkFromIndexSize(off, len, b.length);
+        if (len == 0) {
+            return 0;
+        }
+        synchronized (this) {
+            int first = read();
+            if (first == -1) {
+                return -1;
+            }
+            b[off] = (byte) first;
+            int n = 1;
+            while (n < len && available0() > 0) {
+                int value = read0();
+                if (value < 0) {
+                    break;
+                }
+                b[off + n++] = (byte) value;
+            }
+            return n;
+        }
+    }
+
     @Override
     public int available() throws IOException {
         synchronized (this) {

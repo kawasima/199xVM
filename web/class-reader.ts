@@ -4,6 +4,7 @@
 // bundle, eliminating the need for a hand-maintained lookup table.
 
 import type { Type } from "./javac/ast.js";
+import type { KnownClassInfo } from "./javac/method-registry.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -16,18 +17,22 @@ export interface ClassMeta {
   interfaces: string[];
   fields: FieldMeta[];
   methods: MethodMeta[];
+  /** Signature attribute (JVMS 4.7.9): type parameters and generic supertypes. */
+  signature?: string;
 }
 
 export interface FieldMeta {
   name: string;
   descriptor: string;
   accessFlags: number;
+  signature?: string;
 }
 
 export interface MethodMeta {
   name: string;
   descriptor: string;     // "(ILjava/lang/Object;)Ljava/lang/Object;"
   accessFlags: number;
+  signature?: string;
 }
 
 export interface MethodSig {
@@ -107,6 +112,19 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     interfaces.push(resolveClass(u16()));
   }
 
+  /** Read an attribute table, returning the Signature attribute's value if present. */
+  function readSignature(): string | undefined {
+    let signature: string | undefined;
+    const attrCount = u16();
+    for (let a = 0; a < attrCount; a++) {
+      const attrName = cp[u16()];
+      const len = u32();
+      if (attrName === "Signature" && len === 2) signature = cp[u16()] ?? undefined;
+      else skip(len);
+    }
+    return signature;
+  }
+
   // Fields
   const fieldCount = u16();
   const fields: FieldMeta[] = [];
@@ -116,9 +134,8 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     const fDescIdx = u16();
     const fName = cp[fNameIdx] ?? "";
     const fDesc = cp[fDescIdx] ?? "";
-    fields.push({ name: fName, descriptor: fDesc, accessFlags: fFlags });
-    const attrCount = u16();
-    for (let a = 0; a < attrCount; a++) { skip(2); skip(u32()); }
+    const fSignature = readSignature();
+    fields.push({ name: fName, descriptor: fDesc, accessFlags: fFlags, ...(fSignature ? { signature: fSignature } : {}) });
   }
 
   // Methods
@@ -130,10 +147,10 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     const mDescIdx = u16();
     const mName = cp[mNameIdx] ?? "";
     const mDesc = cp[mDescIdx] ?? "";
-    methods.push({ name: mName, descriptor: mDesc, accessFlags: mFlags });
-    const attrCount = u16();
-    for (let a = 0; a < attrCount; a++) { skip(2); skip(u32()); }
+    const mSignature = readSignature();
+    methods.push({ name: mName, descriptor: mDesc, accessFlags: mFlags, ...(mSignature ? { signature: mSignature } : {}) });
   }
+  const classSignature = readSignature();
 
   return {
     name: thisClassName,
@@ -142,6 +159,7 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     interfaces,
     fields,
     methods,
+    ...(classSignature ? { signature: classSignature } : {}),
   };
 }
 
@@ -239,13 +257,25 @@ function parseOneDescriptor(desc: string, start: number): [Type, number] {
 // Method registry builder
 // ---------------------------------------------------------------------------
 
-/** Build a class→interfaces map from loaded class metadata. */
-export function buildClassInterfaces(classes: ClassMeta[]): Record<string, string[]> {
-  const result: Record<string, string[]> = {};
+/** Build a class → {interface flag, supertypes, fields} map from loaded class metadata. */
+export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassInfo> {
+  const result: Record<string, KnownClassInfo> = {};
   for (const cls of classes) {
-    if (cls.interfaces.length > 0) {
-      result[cls.name] = cls.interfaces;
+    const fields: KnownClassInfo["fields"] = {};
+    for (const f of cls.fields) {
+      fields[f.name] = {
+        descriptor: f.descriptor,
+        isStatic: (f.accessFlags & 0x0008) !== 0,
+        ...(f.signature ? { signature: f.signature } : {}),
+      };
     }
+    result[cls.name] = {
+      isInterface: (cls.accessFlags & 0x0200) !== 0,
+      ...(cls.superClass ? { superClass: cls.superClass } : {}),
+      interfaces: cls.interfaces,
+      fields,
+      ...(cls.signature ? { signature: cls.signature } : {}),
+    };
   }
   return result;
 }
@@ -255,6 +285,10 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
   for (const cls of classes) {
     const isInterface = (cls.accessFlags & 0x0200) !== 0;
     for (const m of cls.methods) {
+      // Bridge and synthetic methods are not source-level members (JLS 13.1);
+      // a bridge shares its parameter types with the method it forwards to and
+      // would otherwise replace it under the same key.
+      if ((m.accessFlags & (0x0040 | 0x1000)) !== 0) continue;
       // Extract the raw argument descriptors from "(args)ret"
       const lparen = m.descriptor.indexOf("(");
       const rparen = m.descriptor.indexOf(")");
@@ -267,13 +301,23 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
       const ret = descriptorToType(retDesc);
 
       const isStatic = (m.accessFlags & 0x0008) !== 0;
+      const isPrivate = (m.accessFlags & 0x0002) !== 0;
       const isAbstract = (m.accessFlags & 0x0400) !== 0;
+      const isVarargs = (m.accessFlags & 0x0080) !== 0;
+      // JVMS 2.9.3: a native varargs method taking Object[] in MethodHandle or VarHandle.
+      const isSignaturePolymorphic = isVarargs && (m.accessFlags & 0x0100) !== 0
+        && (cls.name === "java/lang/invoke/MethodHandle" || cls.name === "java/lang/invoke/VarHandle")
+        && m.descriptor.startsWith("([Ljava/lang/Object;)");
       registry[key] = {
         owner: cls.name,
         returnType: ret,
         paramTypes: params,
         ...(isInterface ? { isInterface: true } : {}),
         ...(isStatic ? { isStatic: true } : {}),
+        ...(isPrivate ? { isPrivate: true } : {}),
+        ...(isVarargs ? { isVarargs: true } : {}),
+        ...(isSignaturePolymorphic ? { isSignaturePolymorphic: true } : {}),
+        ...(m.signature ? { signature: m.signature } : {}),
         isAbstract,
       };
     }

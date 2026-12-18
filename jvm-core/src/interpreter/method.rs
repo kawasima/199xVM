@@ -1,0 +1,482 @@
+//! Methods of loaded classes and how the VM invokes them.
+//!
+//! Resolution (JVMS 5.4.3.3, 5.4.3.4) and selection (JVMS 5.4.6) both end in
+//! an `Rc<Method>`. The cpCache, the method lookup cache and every frame share
+//! that one value, so calling a method never copies its code or names.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use crate::class_file::{Attribute, BootstrapMethod, ConstantPoolEntry, ExceptionTableEntry};
+use crate::heap::{JObject, JRef, JValue};
+
+use super::class_identity::ClassId;
+use super::cp_cache::CpCache;
+use super::frame::Frame;
+use super::trampoline::FrameInfo;
+use super::{MethodLookup, MethodLookupMode, Vm, ACC_ABSTRACT, ACC_PRIVATE, ACC_STATIC};
+
+const ACC_SYNCHRONIZED: u16 = 0x0020;
+const ACC_VARARGS: u16 = 0x0080;
+const ACC_NATIVE: u16 = 0x0100;
+
+/// The classes that may declare signature polymorphic methods (JVMS 2.9.3).
+const SIGNATURE_POLYMORPHIC_OWNERS: [&str; 2] = ["java/lang/invoke/MethodHandle", "java/lang/invoke/VarHandle"];
+
+/// What a signature polymorphic invocation runs: the arguments packed into an
+/// array, as `MethodHandle.invokeWithArguments` takes them.
+const SIGNATURE_POLYMORPHIC_IMPL: (&str, &str) = ("invokeWithArguments", "([Ljava/lang/Object;)Ljava/lang/Object;");
+
+/// A method declared by a loaded class. The VM builds the methods of a class
+/// once, the first time any of them is looked up.
+pub(crate) struct Method {
+    pub class_id: ClassId,
+    pub class_name: String,
+    pub name: String,
+    pub descriptor: String,
+    pub access_flags: u16,
+    /// Parameter descriptors, one per argument.
+    pub param_types: Vec<String>,
+    /// Operand stack slots the arguments take; long and double take two.
+    pub arg_slots: usize,
+    pub returns_value: bool,
+    /// The `Code` attribute; `None` for native and abstract methods.
+    pub code: Option<MethodCode>,
+    pub cp: Rc<Vec<ConstantPoolEntry>>,
+    pub cache: CpCache,
+    pub bootstrap_methods: Rc<[BootstrapMethod]>,
+    /// Set once the declaring class is initialized, so a cached invokestatic
+    /// skips the check (see [`Vm::ensure_initialized`]).
+    pub class_initialized: Cell<bool>,
+}
+
+pub(crate) struct MethodCode {
+    pub max_locals: usize,
+    pub bytes: Vec<u8>,
+    pub exception_table: Vec<ExceptionTableEntry>,
+}
+
+/// The parts of a `Method` that follow from its descriptor.
+struct MethodShape {
+    descriptor: String,
+    param_types: Vec<String>,
+    arg_slots: usize,
+    returns_value: bool,
+}
+
+impl Method {
+    fn shape(descriptor: &str) -> MethodShape {
+        let (param_types, return_type) = Vm::parse_method_descriptor_tokens(descriptor);
+        let arg_slots = param_types.iter().map(|t| if t == "J" || t == "D" { 2 } else { 1 }).sum();
+        MethodShape { descriptor: descriptor.to_owned(), param_types, arg_slots, returns_value: return_type != "V" }
+    }
+
+    pub fn is_static(&self) -> bool {
+        self.access_flags & ACC_STATIC != 0
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.access_flags & ACC_PRIVATE != 0
+    }
+
+    pub fn is_abstract(&self) -> bool {
+        self.access_flags & ACC_ABSTRACT != 0
+    }
+
+    /// A signature polymorphic method (JVMS 2.9.3), as declared or as resolved
+    /// for one call site's descriptor.
+    pub fn is_signature_polymorphic(&self) -> bool {
+        self.access_flags & (ACC_NATIVE | ACC_VARARGS) == ACC_NATIVE | ACC_VARARGS
+            && SIGNATURE_POLYMORPHIC_OWNERS.contains(&self.class_name.as_str())
+    }
+
+    /// `Class.name(descriptor)`, as stack traces print a method.
+    pub fn signature(&self) -> String {
+        format!("{}.{}{}", self.class_name, self.name, self.descriptor)
+    }
+}
+
+/// What invoking a method produced.
+pub(crate) enum Invoked {
+    /// A bytecode method: the frame for the trampoline to run.
+    Frame(FrameInfo),
+    /// A native method: the value it returned.
+    Returned(JValue),
+}
+
+impl Vm {
+    /// The methods declared by `class_id`, in class file order.
+    pub(super) fn declared_methods(&mut self, class_id: ClassId) -> Rc<[Rc<Method>]> {
+        if let Some(methods) = self.method_tables.get(&class_id) {
+            return Rc::clone(methods);
+        }
+        self.ensure_class_ready_by_id(class_id);
+        let Some(class) = self.get_class_by_id(class_id) else {
+            return Rc::from([]);
+        };
+        let cp = &class.constant_pool;
+        let class_name = cp.class_name(class.this_class).to_owned();
+        let bootstrap_methods: Rc<[BootstrapMethod]> = class
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                Attribute::BootstrapMethods(bms) => Some(Rc::from(bms.as_slice())),
+                _ => None,
+            })
+            .unwrap_or_else(|| Rc::from([]));
+        let methods: Rc<[Rc<Method>]> = class
+            .methods
+            .iter()
+            .map(|m| {
+                let MethodShape { descriptor, param_types, arg_slots, returns_value } =
+                    Method::shape(cp.utf8(m.descriptor_index));
+                Rc::new(Method {
+                    class_id,
+                    descriptor,
+                    param_types,
+                    arg_slots,
+                    returns_value,
+                    class_name: class_name.clone(),
+                    name: cp.utf8(m.name_index).to_owned(),
+                    access_flags: m.access_flags,
+                    code: m.code().map(|code| MethodCode {
+                        max_locals: code.max_locals as usize,
+                        bytes: code.code.clone(),
+                        exception_table: code.exception_table.clone(),
+                    }),
+                    cp: Rc::clone(&cp.entries),
+                    cache: Rc::clone(&cp.cache),
+                    bootstrap_methods: Rc::clone(&bootstrap_methods),
+                    class_initialized: Cell::new(false),
+                })
+            })
+            .collect();
+        self.method_tables.insert(class_id, Rc::clone(&methods));
+        methods
+    }
+
+    /// The method `name descriptor` that `class_id` itself declares.
+    pub(super) fn declared_method(
+        &mut self,
+        class_id: ClassId,
+        name: &str,
+        descriptor: &str,
+    ) -> Option<Rc<Method>> {
+        self.declared_methods(class_id)
+            .iter()
+            .find(|m| m.name == name && m.descriptor == descriptor)
+            .cloned()
+    }
+
+    /// Method resolution from the class stored under `class_name`, for callers
+    /// that only know names: native code, lambdas and entry points.
+    pub(super) fn find_method_by_name(
+        &mut self,
+        class_name: &str,
+        name: &str,
+        descriptor: &str,
+    ) -> Option<Rc<Method>> {
+        self.ensure_class_ready(class_name);
+        let class_id = self.class_id_for_name(class_name)?;
+        self.find_method_owner_by_class_id(class_id, name, descriptor)
+    }
+
+    /// Method lookup step for signature polymorphic methods (JVMS 5.4.3.3): if
+    /// `class_id` declares exactly one method `name` and it is signature
+    /// polymorphic, it resolves for any `descriptor`. The result carries the
+    /// call site's descriptor, which says how to pass arguments and the result.
+    pub(super) fn signature_polymorphic_method(
+        &mut self,
+        class_id: ClassId,
+        name: &str,
+        descriptor: &str,
+    ) -> Option<Rc<Method>> {
+        let methods = self.declared_methods(class_id);
+        let mut named = methods.iter().filter(|m| m.name == name);
+        let declared = named.next()?;
+        if named.next().is_some()
+            || !declared.is_signature_polymorphic()
+            || declared.param_types != ["[Ljava/lang/Object;"]
+        {
+            return None;
+        }
+        let MethodShape { descriptor, param_types, arg_slots, returns_value } = Method::shape(descriptor);
+        Some(Rc::new(Method {
+            class_id,
+            class_name: declared.class_name.clone(),
+            name: declared.name.clone(),
+            descriptor,
+            access_flags: declared.access_flags,
+            param_types,
+            arg_slots,
+            returns_value,
+            code: None,
+            cp: Rc::clone(&declared.cp),
+            cache: Rc::clone(&declared.cache),
+            bootstrap_methods: Rc::clone(&declared.bootstrap_methods),
+            class_initialized: Cell::new(false),
+        }))
+    }
+
+    /// Invoke a signature polymorphic `method`: box the arguments as its call
+    /// site typed them, pass them as one array to the Java implementation, and
+    /// convert the result to the call site's return type.
+    fn invoke_signature_polymorphic(
+        &mut self,
+        method: &Rc<Method>,
+        receiver: Option<JRef>,
+        args: Vec<JValue>,
+        push_return: bool,
+    ) -> Result<Invoked, String> {
+        let (impl_name, impl_desc) = SIGNATURE_POLYMORPHIC_IMPL;
+        let target = self
+            .find_method_owner_by_class_id(method.class_id, impl_name, impl_desc)
+            .ok_or_else(|| format!("Native stub not found for: {}", method.signature()))?;
+        let mut boxed = Vec::with_capacity(args.len());
+        for (arg, ty) in args.into_iter().zip(&method.param_types) {
+            boxed.push(self.box_value(ty, arg)?);
+        }
+        let packed = JValue::Ref(Some(JObject::new_array("[Ljava/lang/Object;", boxed)));
+        Ok(match self.invoke_method(&target, receiver, vec![packed], push_return)? {
+            Invoked::Frame(mut frame) => {
+                frame.return_adapt = Some((method.descriptor.clone(), target.descriptor.clone()));
+                Invoked::Frame(frame)
+            }
+            Invoked::Returned(value) => {
+                Invoked::Returned(self.adapt_return(&method.descriptor, &target.descriptor, value)?)
+            }
+        })
+    }
+
+    /// Method selection (JVMS 5.4.6) of `resolved` for a receiver whose class
+    /// is `receiver_class_id`.
+    pub(super) fn select_method(
+        &mut self,
+        receiver_class_id: ClassId,
+        resolved: &Rc<Method>,
+    ) -> Result<Rc<Method>, String> {
+        // A private method is not selected; a signature polymorphic one is
+        // final and was resolved for its call site.
+        if resolved.is_private() || resolved.is_signature_polymorphic() {
+            return Ok(Rc::clone(resolved));
+        }
+        let mut start = receiver_class_id;
+        loop {
+            let lookup = self.lookup_method(start, &resolved.name, &resolved.descriptor, MethodLookupMode::Select);
+            let found = match &*lookup {
+                MethodLookup::Found(method) => Rc::clone(method),
+                _ => return self.selection_failure(&lookup, resolved),
+            };
+            // A method that does not override the resolved one (a package-private
+            // method from another run-time package) is passed over (JVMS 5.4.6).
+            if self.method_overrides(&found, resolved) {
+                return Ok(found);
+            }
+            match self.superclass_id(found.class_id) {
+                Some(superclass) => start = superclass,
+                None => return Err(self.vm_error("java/lang/AbstractMethodError", resolved.signature())),
+            }
+        }
+    }
+
+    fn selection_failure(&mut self, lookup: &MethodLookup, resolved: &Rc<Method>) -> Result<Rc<Method>, String> {
+        match lookup {
+            MethodLookup::Found(method) => Ok(Rc::clone(method)),
+            MethodLookup::Conflict(candidates) => {
+                let owners: Vec<&str> = candidates.iter().map(|c| c.class_name.as_str()).collect();
+                let detail = format!(
+                    "conflicting default methods: {}{} in {}",
+                    resolved.name,
+                    resolved.descriptor,
+                    owners.join(", ")
+                );
+                Err(self.vm_error("java/lang/IncompatibleClassChangeError", detail))
+            }
+            MethodLookup::NotFound => {
+                Err(self.vm_error("java/lang/AbstractMethodError", resolved.signature()))
+            }
+        }
+    }
+
+    /// The class to select instance methods from for `obj`.
+    pub(super) fn receiver_class_id(&mut self, obj: &JRef) -> Option<ClassId> {
+        if let Some(class_id) = obj.borrow().class_id {
+            return Some(class_id);
+        }
+        let receiver = obj.borrow();
+        // Arrays have the methods of Object (JLS 10.7).
+        let class_name = if receiver.class_name.starts_with('[') {
+            "java/lang/Object"
+        } else {
+            receiver.class_name.as_str()
+        };
+        self.ensure_class_ready(class_name);
+        self.class_id_for_name(class_name)
+    }
+
+    /// Invoke `method`, which resolution or selection has already chosen:
+    /// abstract methods throw `AbstractMethodError`, native methods run their
+    /// stub, and bytecode methods get a frame.
+    pub(super) fn invoke_method(
+        &mut self,
+        method: &Rc<Method>,
+        receiver: Option<JRef>,
+        args: Vec<JValue>,
+        push_return: bool,
+    ) -> Result<Invoked, String> {
+        if method.is_abstract() {
+            return Err(self.vm_error("java/lang/AbstractMethodError", method.signature()));
+        }
+        if method.is_signature_polymorphic() {
+            return self.invoke_signature_polymorphic(method, receiver, args, push_return);
+        }
+        if method.code.is_some() {
+            let frame = self.new_frame(Rc::clone(method), receiver, args, push_return);
+            return Ok(Invoked::Frame(frame));
+        }
+        let returned = match &receiver {
+            None => self.native_static(&method.class_name, &method.name, &method.descriptor, &args),
+            Some(this) => {
+                self.native_virtual(this, &method.class_name, &method.name, &method.descriptor, &args)
+            }
+        };
+        if let Some(err) = self.pending_exception_err() {
+            return Err(err);
+        }
+        returned
+            .map(Invoked::Returned)
+            .ok_or_else(|| format!("Native stub not found for: {}", method.signature()))
+    }
+
+    /// Run an invocation to completion. A frame runs on its own trampoline,
+    /// for callers outside the bytecode loop.
+    pub(super) fn complete_invocation(&mut self, invoked: Invoked) -> Result<JValue, String> {
+        match invoked {
+            Invoked::Returned(value) => Ok(value),
+            Invoked::Frame(frame) => {
+                let method = Rc::clone(&frame.method);
+                self.run_trampoline(&mut vec![frame])
+                    .map_err(|e| format!("{e}\n  at {}", method.signature()))
+            }
+        }
+    }
+
+    /// A frame for bytecode `method` with `receiver` (instance methods) and
+    /// `args` in its locals.
+    pub(super) fn new_frame(
+        &mut self,
+        method: Rc<Method>,
+        receiver: Option<JRef>,
+        args: Vec<JValue>,
+        push_return: bool,
+    ) -> FrameInfo {
+        let max_locals = method.code.as_ref().map_or(0, |code| code.max_locals);
+        let first_arg_slot = usize::from(receiver.is_some());
+        let mut locals = vec![JValue::Void; max_locals.max(first_arg_slot + method.arg_slots)];
+        if let Some(this) = &receiver {
+            locals[0] = JValue::Ref(Some(Rc::clone(this)));
+        }
+        let mut slot = first_arg_slot;
+        for (arg, ty) in args.into_iter().zip(&method.param_types) {
+            locals[slot] = self.adapt_value_for_descriptor(ty, arg);
+            slot += if ty == "J" || ty == "D" { 2 } else { 1 };
+        }
+        let synchronized_monitor = (method.access_flags & ACC_SYNCHRONIZED != 0).then(|| {
+            let monitor = match &receiver {
+                Some(this) => Rc::clone(this),
+                None => self.class_object(method.class_name.clone()),
+            };
+            self.monitor_enter(&monitor);
+            monitor
+        });
+        FrameInfo {
+            method,
+            frame: Frame { locals, stack: Vec::new(), pc: 0 },
+            push_return,
+            concat_state: None,
+            return_adapt: None,
+            synchronized_monitor,
+        }
+    }
+
+    /// Initialize `class_name` unless `initialized` records that it already
+    /// is. The record is only set when no `<clinit>` is running: until then the
+    /// class may still fail and must then throw `NoClassDefFoundError`.
+    pub(super) fn ensure_initialized(
+        &mut self,
+        initialized: &Cell<bool>,
+        class_name: &str,
+    ) -> Result<(), String> {
+        if initialized.get() {
+            return Ok(());
+        }
+        self.ensure_class_init(class_name)?;
+        if self.clinit_depth == 0 {
+            initialized.set(true);
+        }
+        Ok(())
+    }
+
+    /// Set a pending VM-created exception of `class` and return it as an error.
+    pub(super) fn vm_error(&mut self, class: &str, detail: String) -> String {
+        let exc = self.new_vm_exception_message(class, detail.clone());
+        *self.pending_exception_mut() = Some(exc);
+        format!("{class}: {detail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::class_file::parse;
+    use crate::heap::JValue;
+    use crate::interpreter::{Vm, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC};
+
+    /// `RedefineTarget.value()` with its `iconst_1; ireturn` turned into `iconst_2; ireturn`.
+    fn redefined_target(v1: &[u8]) -> Vec<u8> {
+        let mut v2 = v1.to_vec();
+        let at = v2.windows(2).position(|w| w == [0x04, 0xac]).expect("iconst_1; ireturn");
+        v2[at] = 0x05;
+        v2
+    }
+
+    /// SelectCaller calls SelectBase.value() on a SelectSub, whose override is
+    /// given `access_flags` here, as a separately compiled class file could have.
+    fn select_with_sub_flags(access_flags: u16) -> JValue {
+        let mut sub = parse(include_bytes!("../../../test-classes/SelectSub.class")).unwrap();
+        let value = sub
+            .methods
+            .iter_mut()
+            .find(|m| sub.constant_pool.utf8(m.name_index) == "value")
+            .unwrap();
+        value.access_flags = access_flags;
+        let mut vm = Vm::new();
+        crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap());
+        vm.load_class(sub);
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap());
+        vm.invoke_static("SelectCaller", "call", "()I", vec![]).unwrap()
+    }
+
+    #[test]
+    fn selection_passes_over_private_and_static_methods_of_a_subclass() {
+        assert!(matches!(select_with_sub_flags(ACC_PUBLIC), JValue::Int(2)));
+        assert!(matches!(select_with_sub_flags(ACC_PRIVATE), JValue::Int(1)));
+        assert!(matches!(select_with_sub_flags(ACC_PUBLIC | ACC_STATIC), JValue::Int(1)));
+    }
+
+    #[test]
+    fn redefining_a_class_drops_resolutions_made_against_it() {
+        let target = include_bytes!("../../../test-classes/RedefineTarget.class");
+        let caller = include_bytes!("../../../test-classes/RedefineCaller.class");
+        let mut vm = Vm::new();
+        crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_class(parse(target).unwrap());
+        vm.load_class(parse(caller).unwrap());
+        let call = |vm: &mut Vm| vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap();
+        assert!(matches!(call(&mut vm), JValue::Int(1)));
+
+        vm.load_class(parse(&redefined_target(target)).unwrap());
+        assert!(matches!(call(&mut vm), JValue::Int(2)));
+        assert!(matches!(vm.invoke_static("RedefineTarget", "value", "()I", vec![]).unwrap(), JValue::Int(2)));
+    }
+}

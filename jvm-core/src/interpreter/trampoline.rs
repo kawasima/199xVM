@@ -1,12 +1,10 @@
 use std::rc::Rc;
 
-use crate::class_file::{BootstrapMethod, ConstantPoolEntry, ExceptionTableEntry};
+use crate::class_file::ConstantPoolEntry;
 use crate::heap::{JObject, JRef, JValue};
 
-use super::cp_cache::CpCache;
-use super::class_identity::{ClassId, LoaderId};
-use super::descriptors::*;
 use super::frame::*;
+use super::method::{Invoked, Method};
 use super::Vm;
 
 // ---------------------------------------------------------------------------
@@ -15,15 +13,9 @@ use super::Vm;
 
 /// All data needed to execute or resume a method frame.
 pub(crate) struct FrameInfo {
-    pub class_id: Option<ClassId>,
+    /// The bytecode method this frame runs.
+    pub method: Rc<Method>,
     pub frame: Frame,
-    pub code: Vec<u8>,
-    pub cp: Rc<Vec<ConstantPoolEntry>>,
-    /// Per-constant-pool resolution cache (shared across all frames using the same cp).
-    pub cache: CpCache,
-    pub frame_owner: String,
-    pub bootstrap_methods: Vec<BootstrapMethod>,
-    pub exception_table: Vec<ExceptionTableEntry>,
     /// Whether to push the return value onto the caller's operand stack.
     pub push_return: bool,
     /// Pending concat recipe state (for StringConcatFactory toString() calls).
@@ -31,7 +23,7 @@ pub(crate) struct FrameInfo {
     /// For lambda SAM frames: (sam_descriptor, impl_descriptor) for return-type boxing.
     /// When present, the return value will be adapted (e.g., int → Integer) before
     /// being pushed onto the caller's stack.
-    pub lambda_return_adapt: Option<(String, String)>,
+    pub return_adapt: Option<(String, String)>,
     /// For ACC_SYNCHRONIZED methods: the monitor object to release on method exit.
     /// Instance methods use `this`, static methods use the class object.
     pub synchronized_monitor: Option<JRef>,
@@ -74,30 +66,24 @@ impl Vm {
             }
 
             let fi = call_stack.last_mut().unwrap();
-            if fi.frame.pc >= fi.code.len() {
-                // Fell off the end of the method body: this indicates invalid
-                // bytecode or an interpreter bug, so surface it as an error.
-                return Err(format!(
-                    "Execution fell off the end of method {}",
-                    fi.frame_owner
-                ));
-            }
-
+            let method = Rc::clone(&fi.method);
+            let code = &method.code.as_ref().expect("frame runs bytecode").bytes;
+            let Some(&opcode) = code.get(fi.frame.pc) else {
+                // Fell off the end of the method body: invalid bytecode or an
+                // interpreter bug, so surface it as an error.
+                return Err(format!("Execution fell off the end of method {}", method.signature()));
+            };
             let opcode_pc = fi.frame.pc;
-            let opcode = fi.code[fi.frame.pc];
             fi.frame.pc += 1;
 
-            let result = self.execute_opcode(
-                &mut fi.frame, &fi.code, &fi.cp, &fi.cache, &fi.frame_owner,
-                fi.class_id, &fi.bootstrap_methods, &fi.exception_table, opcode,
-            );
+            let result = self.execute_opcode(&mut fi.frame, &method, opcode);
 
             match result {
                 Ok(Some(ret)) => {
                     // Method returned a value — pop frame.
                     let popped = call_stack.pop().unwrap();
                     self.release_synchronized_monitor(&popped)?;
-                    let ret = self.adapt_lambda_return_if_needed(&popped, ret)?;
+                    let ret = self.adapt_return_if_needed(&popped, ret)?;
                     if call_stack.is_empty() {
                         return Ok(ret);
                     }
@@ -157,28 +143,24 @@ impl Vm {
             }
 
             let fi = call_stack.last_mut().unwrap();
-            if fi.frame.pc >= fi.code.len() {
-                return Err(format!(
-                    "Execution fell off the end of method {}",
-                    fi.frame_owner
-                ));
-            }
-
+            let method = Rc::clone(&fi.method);
+            let code = &method.code.as_ref().expect("frame runs bytecode").bytes;
+            let Some(&opcode) = code.get(fi.frame.pc) else {
+                // Fell off the end of the method body: invalid bytecode or an
+                // interpreter bug, so surface it as an error.
+                return Err(format!("Execution fell off the end of method {}", method.signature()));
+            };
             let opcode_pc = fi.frame.pc;
-            let opcode = fi.code[fi.frame.pc];
             fi.frame.pc += 1;
             steps += 1;
 
-            let result = self.execute_opcode(
-                &mut fi.frame, &fi.code, &fi.cp, &fi.cache, &fi.frame_owner,
-                fi.class_id, &fi.bootstrap_methods, &fi.exception_table, opcode,
-            );
+            let result = self.execute_opcode(&mut fi.frame, &method, opcode);
 
             match result {
                 Ok(Some(ret)) => {
                     let popped = call_stack.pop().unwrap();
                     self.release_synchronized_monitor(&popped)?;
-                    let ret = self.adapt_lambda_return_if_needed(&popped, ret)?;
+                    let ret = self.adapt_return_if_needed(&popped, ret)?;
                     if call_stack.is_empty() {
                         return Ok(Some(ret));
                     }
@@ -373,8 +355,10 @@ impl Vm {
             let pc = if first { initial_opcode_pc } else { fi.frame.pc.saturating_sub(1) };
             first = false;
 
+            let method = Rc::clone(&fi.method);
+            let exception_table = &method.code.as_ref().expect("frame runs bytecode").exception_table;
             if let Some((handler_pc, exc_obj)) = self.find_exception_handler(
-                &fi.frame, &fi.exception_table, &fi.cp, pc, err_msg,
+                &fi.frame, exception_table, &method.cp, pc, err_msg,
             ) {
                 fi.frame.stack.clear();
                 fi.frame.stack.push(exc_obj);
@@ -385,7 +369,7 @@ impl Vm {
                 trace.push_str(err_msg);
             }
             trace.push_str("\n  at ");
-            trace.push_str(&fi.frame_owner);
+            trace.push_str(&method.signature());
             let popped = call_stack.pop().unwrap();
             self.release_synchronized_monitor(&popped)?;
         }
@@ -400,18 +384,13 @@ impl Vm {
         Ok(())
     }
 
-    /// Apply lambda return-type adaptation (boxing) if the popped frame was a
-    /// lambda SAM frame with mismatched return types.
-    fn adapt_lambda_return_if_needed(
-        &mut self,
-        popped: &FrameInfo,
-        ret: JValue,
-    ) -> Result<JValue, String> {
-        let Some((ref sam_desc, ref impl_desc)) = popped.lambda_return_adapt else {
-            return Ok(ret);
-        };
-        // Delegate to the same adaptation logic used by invoke_virtual's SAM path.
-        self.adapt_lambda_return(sam_desc, impl_desc, ret)
+    /// Convert what the popped frame returned to its call site's return type,
+    /// when the frame runs a method other than the one the call site named.
+    fn adapt_return_if_needed(&mut self, popped: &FrameInfo, ret: JValue) -> Result<JValue, String> {
+        match &popped.return_adapt {
+            Some((call_site, callee)) => self.adapt_return(call_site, callee, ret),
+            None => Ok(ret),
+        }
     }
 
     /// Continue a StringConcatFactory recipe. May push new frames for toString().
@@ -487,26 +466,15 @@ impl Vm {
             match action {
                 Action::Continue => continue,
                 Action::NativeToString(r, cn) => {
-                    // Try bytecode frame first.
-                    let frame_opt = self.build_virtual_frame_inner(
-                        r.clone(), &cn, "toString",
-                        "()Ljava/lang/String;", vec![], true,
-                    )?;
-                    if let Some(frame_info) = frame_opt {
-                        call_stack.push(frame_info);
-                        return Ok(());
-                    }
-                    // Native toString.
-                    let s = if let Some(v) = self.native_virtual(
-                        &r, &cn, "toString", "()Ljava/lang/String;", &[],
-                    ) {
-                        if let JValue::Ref(Some(sr)) = v {
-                            sr.borrow().java_string_to_string_lossy().unwrap_or_default()
-                        } else {
-                            cn.clone()
+                    let s = match self.invoke_by_name(r, &cn, "toString", "()Ljava/lang/String;", vec![], true)? {
+                        Invoked::Frame(frame_info) => {
+                            call_stack.push(frame_info);
+                            return Ok(());
                         }
-                    } else {
-                        cn.clone()
+                        Invoked::Returned(JValue::Ref(Some(sr))) => {
+                            sr.borrow().java_string_to_string_lossy().unwrap_or_default()
+                        }
+                        Invoked::Returned(_) => cn.clone(),
                     };
                     let fi = call_stack.last_mut().unwrap();
                     let cs = fi.concat_state.as_mut().unwrap();
@@ -522,358 +490,6 @@ impl Vm {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Frame builders — resolve method, build locals, return FrameInfo.
-    // Returns None if the method is native (caller must handle).
-    // -----------------------------------------------------------------------
-
-    /// Resolve descriptor and apply varargs synthesis for a static call.
-    /// Returns `(resolved_descriptor, adjusted_args)`, or `None` if the method
-    /// cannot be found at all (no flags).
-    pub(crate) fn prepare_static_args(
-        &mut self,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-        args: Vec<JValue>,
-    ) -> Option<(String, Vec<JValue>)> {
-        let method_flags = self.find_method_flags(class_name, method_name, descriptor);
-        let resolved_descriptor = if method_flags.is_some() {
-            descriptor.to_owned()
-        } else {
-            self.find_method_real_descriptor(class_name, method_name, descriptor)
-                .unwrap_or_else(|| descriptor.to_owned())
-        };
-        let descriptor_r = resolved_descriptor.as_str();
-        let method_flags = if method_flags.is_none() {
-            self.find_method_flags(class_name, method_name, descriptor_r)
-        } else {
-            method_flags
-        };
-        if method_flags.is_none() {
-            return None;
-        }
-
-        let mut args = args;
-        let expected = count_args(descriptor_r);
-        if args.len() < expected {
-            if method_flags.map(|f| f & 0x0080 != 0).unwrap_or(false) && expected - args.len() == 1 {
-                args.push(JValue::Ref(Some(JObject::new_array("[Ljava/lang/Object;", vec![]))));
-            }
-        }
-        Some((resolved_descriptor, args))
-    }
-
-    /// Build a FrameInfo for a static invocation. Returns None if native.
-    /// Caller should use `prepare_static_args` first to normalize descriptor/args.
-    pub(crate) fn build_static_frame(
-        &mut self,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-        args: Vec<JValue>,
-        push_return: bool,
-    ) -> Result<Option<FrameInfo>, String> {
-        let info = self.resolve_method_exec_info(class_name, method_name, descriptor)
-            .ok_or_else(|| format!("Method not found: {class_name}.{method_name}{descriptor}"))?;
-        if !info.has_code { return Ok(None); }
-
-        let (param_tokens, _) = Self::parse_method_descriptor_tokens(descriptor);
-        let req: usize = param_tokens.iter().map(|t| if t == "J" || t == "D" { 2 } else { 1 }).sum();
-        let mut locals = vec![JValue::Void; info.max_locals.max(req)];
-        let mut li = 0usize;
-        for (a, t) in args.into_iter().zip(param_tokens.iter()) {
-            if li >= locals.len() { break; }
-            locals[li] = self.adapt_value_for_descriptor(t, a);
-            li += if t == "J" || t == "D" { 2 } else { 1 };
-        }
-
-        let fo = format!("{}.{method_name}{}", info.class_name, info.descriptor);
-        // ACC_SYNCHRONIZED on static method: lock the class object
-        let synchronized_monitor = if info.access_flags & 0x0020 != 0 {
-            let class_obj = self.class_object(&info.class_name);
-            self.monitor_enter(&class_obj);
-            Some(class_obj)
-        } else {
-            None
-        };
-        Ok(Some(FrameInfo {
-            class_id: info.class_id,
-            frame: Frame { locals, stack: Vec::new(), pc: 0 },
-            code: info.code, cp: info.cp, cache: info.cache, frame_owner: fo,
-            bootstrap_methods: info.bootstrap_methods, exception_table: info.exception_table,
-            push_return, concat_state: None, lambda_return_adapt: None,
-            synchronized_monitor,
-        }))
-    }
-
-    /// Inner helper for building a virtual frame (no lambda handling).
-    /// Returns None if the method is native, a lambda, or not found in bytecode.
-    pub(crate) fn build_virtual_frame_inner(
-        &mut self,
-        this: JRef,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-        args: Vec<JValue>,
-        push_return: bool,
-    ) -> Result<Option<FrameInfo>, String> {
-        // Pure Rust lambda closures are handled inline — not via frames.
-        let is_bytecode_lambda;
-        {
-            let borrow = this.borrow();
-            if matches!(borrow.native, crate::heap::NativePayload::Lambda(_)) {
-                return Ok(None);
-            }
-            is_bytecode_lambda = matches!(borrow.native, crate::heap::NativePayload::BytecodeLambda { .. });
-        }
-
-        let runtime_class = this.borrow().class_name.clone();
-        let receiver_class_id = if is_bytecode_lambda {
-            None
-        } else {
-            self.custom_loader_class_id_for_object(&this)
-        };
-        if let Some(class_id) = receiver_class_id {
-            if let Some(frame) = self.try_custom_loader_instance_frame(
-                class_id,
-                Rc::clone(&this),
-                method_name,
-                descriptor,
-                &args,
-                push_return,
-            )? {
-                return Ok(Some(frame));
-            }
-        }
-        // For bytecode lambdas, resolve on the interface class (class_name) so that
-        // default methods are found.  For normal objects, use the runtime class.
-        let resolve_class = if is_bytecode_lambda {
-            class_name.to_owned()
-        } else if self.classes.contains_key(&runtime_class) {
-            runtime_class.clone()
-        } else {
-            class_name.to_owned()
-        };
-
-        let resolved = if self.method_exists(&resolve_class, method_name, descriptor) {
-            descriptor.to_owned()
-        } else {
-            self.find_method_real_descriptor(&resolve_class, method_name, descriptor)
-                .unwrap_or_else(|| descriptor.to_owned())
-        };
-        let desc = resolved.as_str();
-
-        if !self.method_exists(&resolve_class, method_name, desc) {
-            return Ok(None);
-        }
-
-        let info = self.resolve_method_exec_info(&resolve_class, method_name, desc).unwrap();
-
-        if info.access_flags & 0x0400 != 0 {
-            // For bytecode lambdas, abstract methods (the SAM) should be handled
-            // by invoke_virtual's SAM dispatch, not as an error.
-            if is_bytecode_lambda {
-                return Ok(None);
-            }
-            let ms = format!("{}.{method_name}{}", info.class_name, info.descriptor);
-            let exc = self.new_vm_exception_message("java/lang/AbstractMethodError", ms.clone());
-            *self.pending_exception_mut() = Some(exc);
-            return Err(format!("java/lang/AbstractMethodError: {ms}"));
-        }
-
-        if !info.has_code { return Ok(None); }
-
-        let (param_tokens, _) = Self::parse_method_descriptor_tokens(desc);
-        let req = 1 + param_tokens.iter().map(|t| if t == "J" || t == "D" { 2 } else { 1 }).sum::<usize>();
-        let total = info.max_locals.max(req);
-        let mut locals = vec![JValue::Void; total];
-        locals[0] = JValue::Ref(Some(this));
-        let mut li = 1usize;
-        for (a, t) in args.into_iter().zip(param_tokens.iter()) {
-            if li >= locals.len() { break; }
-            locals[li] = self.adapt_value_for_descriptor(t, a);
-            li += if t == "J" || t == "D" { 2 } else { 1 };
-        }
-
-        let fo = format!("{}.{method_name}{}", info.class_name, info.descriptor);
-        let synchronized_monitor = self.acquire_instance_synchronized_monitor(info.access_flags, &locals);
-        Ok(Some(FrameInfo {
-            class_id: info.class_id,
-            frame: Frame { locals, stack: Vec::new(), pc: 0 },
-            code: info.code, cp: info.cp, cache: info.cache, frame_owner: fo,
-            bootstrap_methods: info.bootstrap_methods, exception_table: info.exception_table,
-            push_return, concat_state: None, lambda_return_adapt: None,
-            synchronized_monitor,
-        }))
-    }
-
-    /// Inner helper for building an invokespecial frame.
-    pub(crate) fn build_special_frame_inner(
-        &mut self,
-        this: JRef,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-        args: Vec<JValue>,
-        push_return: bool,
-    ) -> Result<Option<FrameInfo>, String> {
-        if let Some(class_id) = self.custom_loader_class_id_for_object(&this) {
-            if let Some(frame) = self.try_custom_loader_instance_frame(
-                class_id,
-                Rc::clone(&this),
-                method_name,
-                descriptor,
-                &args,
-                push_return,
-            )? {
-                return Ok(Some(frame));
-            }
-        }
-
-        let resolved = if self.method_exists(class_name, method_name, descriptor) {
-            descriptor.to_owned()
-        } else {
-            self.find_method_real_descriptor(class_name, method_name, descriptor)
-                .unwrap_or_else(|| descriptor.to_owned())
-        };
-        let desc = resolved.as_str();
-
-        if !self.method_exists(class_name, method_name, desc) {
-            return Ok(None);
-        }
-
-        let info = self.resolve_method_exec_info(class_name, method_name, desc).unwrap();
-
-        if info.access_flags & 0x0400 != 0 {
-            let ms = format!("{}.{method_name}{}", info.class_name, info.descriptor);
-            let exc = self.new_vm_exception_message("java/lang/AbstractMethodError", ms.clone());
-            *self.pending_exception_mut() = Some(exc);
-            return Err(format!("java/lang/AbstractMethodError: {ms}"));
-        }
-
-        if !info.has_code { return Ok(None); }
-
-        let (param_tokens, _) = Self::parse_method_descriptor_tokens(desc);
-        let req = 1 + param_tokens.iter().map(|t| if t == "J" || t == "D" { 2 } else { 1 }).sum::<usize>();
-        let total = info.max_locals.max(req);
-        let mut locals = vec![JValue::Void; total];
-        locals[0] = JValue::Ref(Some(this));
-        let mut li = 1usize;
-        for (a, t) in args.into_iter().zip(param_tokens.iter()) {
-            if li >= locals.len() { break; }
-            locals[li] = self.adapt_value_for_descriptor(t, a);
-            li += if t == "J" || t == "D" { 2 } else { 1 };
-        }
-
-        let fo = format!("{}.{method_name}{}", info.class_name, info.descriptor);
-        let synchronized_monitor = self.acquire_instance_synchronized_monitor(info.access_flags, &locals);
-        Ok(Some(FrameInfo {
-            class_id: info.class_id,
-            frame: Frame { locals, stack: Vec::new(), pc: 0 },
-            code: info.code, cp: info.cp, cache: info.cache, frame_owner: fo,
-            bootstrap_methods: info.bootstrap_methods, exception_table: info.exception_table,
-            push_return, concat_state: None, lambda_return_adapt: None,
-            synchronized_monitor,
-        }))
-    }
-
-    /// Acquire a monitor for an ACC_SYNCHRONIZED instance method (locals[0] = `this`).
-    fn acquire_instance_synchronized_monitor(&mut self, access_flags: u16, locals: &[JValue]) -> Option<JRef> {
-        if access_flags & 0x0020 != 0 {
-            if let JValue::Ref(Some(ref this_ref)) = locals[0] {
-                let m = this_ref.clone();
-                self.monitor_enter(&m);
-                return Some(m);
-            }
-        }
-        None
-    }
-
-    fn build_instance_frame_from_exec_info(
-        &mut self,
-        this: JRef,
-        info: &super::MethodExecInfo,
-        method_name: &str,
-        call_descriptor: &str,
-        args: Vec<JValue>,
-        push_return: bool,
-    ) -> FrameInfo {
-        let (param_tokens, _) = Self::parse_method_descriptor_tokens(call_descriptor);
-        let req = 1 + param_tokens.iter().map(|t| if t == "J" || t == "D" { 2 } else { 1 }).sum::<usize>();
-        let total = info.max_locals.max(req);
-        let mut locals = vec![JValue::Void; total];
-        locals[0] = JValue::Ref(Some(this));
-        let mut li = 1usize;
-        for (a, t) in args.into_iter().zip(param_tokens.iter()) {
-            if li >= locals.len() { break; }
-            locals[li] = self.adapt_value_for_descriptor(t, a);
-            li += if t == "J" || t == "D" { 2 } else { 1 };
-        }
-
-        let fo = format!("{}.{method_name}{}", info.class_name, info.descriptor);
-        let synchronized_monitor = self.acquire_instance_synchronized_monitor(info.access_flags, &locals);
-        FrameInfo {
-            class_id: info.class_id,
-            frame: Frame { locals, stack: Vec::new(), pc: 0 },
-            code: info.code.clone(),
-            cp: Rc::clone(&info.cp),
-            cache: Rc::clone(&info.cache),
-            frame_owner: fo,
-            bootstrap_methods: info.bootstrap_methods.clone(),
-            exception_table: info.exception_table.clone(),
-            push_return,
-            concat_state: None,
-            lambda_return_adapt: None,
-            synchronized_monitor,
-        }
-    }
-
-    fn try_custom_loader_instance_frame(
-        &mut self,
-        class_id: ClassId,
-        this: JRef,
-        method_name: &str,
-        call_descriptor: &str,
-        args: &[JValue],
-        push_return: bool,
-    ) -> Result<Option<FrameInfo>, String> {
-        let Some(info) = self.resolve_method_exec_info_for_class_id(
-            class_id,
-            method_name,
-            call_descriptor,
-        ) else {
-            return Ok(None);
-        };
-        if info.access_flags & 0x0400 != 0 {
-            let ms = format!("{}.{method_name}{}", info.class_name, info.descriptor);
-            let exc = self.new_vm_exception_message("java/lang/AbstractMethodError", ms.clone());
-            *self.pending_exception_mut() = Some(exc);
-            return Err(format!("java/lang/AbstractMethodError: {ms}"));
-        }
-        if !info.has_code {
-            return Ok(None);
-        }
-        Ok(Some(self.build_instance_frame_from_exec_info(
-            this,
-            &info,
-            method_name,
-            call_descriptor,
-            args.to_vec(),
-            push_return,
-        )))
-    }
-
-    fn custom_loader_class_id_for_object(&self, obj: &JRef) -> Option<ClassId> {
-        self.class_id_for_object(obj).filter(|class_id| {
-            self.class_record(*class_id)
-                .map(|record| {
-                    record.defining_loader != LoaderId::BOOTSTRAP
-                        && record.defining_loader != LoaderId::SYSTEM
-                })
-                .unwrap_or(false)
-        })
-    }
 }
 
 fn feed_concat_return(fi: &mut FrameInfo, ret: &JValue) {

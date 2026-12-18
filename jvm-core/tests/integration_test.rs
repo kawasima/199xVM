@@ -566,7 +566,7 @@ fn loader_linkage_error_survives_symbolic_resolution() {
 }
 
 #[test]
-#[ignore = "Phase 0 regression target for cpCache owner isolation"]
+#[ignore = "Phase 5 regression target for ClassId-scoped static field storage"]
 fn cp_cache_keeps_loader_distinct_member_owners_isolated() {
     let result = run_jar_test(
         "CpCacheOwnerIsolationTest",
@@ -577,16 +577,138 @@ fn cp_cache_keeps_loader_distinct_member_owners_isolated() {
 }
 
 #[test]
+fn invokespecial_uses_resolved_declaring_owner_for_custom_loader_classes() {
+    let result = run_jar_test(
+        "InvokespecialResolvedOwnerTest",
+        "run",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "base");
+}
+
+#[test]
+fn selection_prefers_subinterface_default_over_superclass_interface_default() {
+    let result = run_jar_test("MemberSelectionTest", "superclassInterfaceOrder", "()Ljava/lang/String;");
+    assert_eq!(result, "J");
+}
+
+#[test]
+fn selection_does_not_run_reabstracted_default_method() {
+    let result = run_jar_test("MemberSelectionTest", "reabstractedDefault", "()Ljava/lang/String;");
+    assert_eq!(result, "java.lang.AbstractMethodError");
+}
+
+#[test]
+fn selection_rejects_conflicting_default_methods() {
+    let result = run_jar_test("MemberSelectionTest", "conflictingDefaults", "()Ljava/lang/String;");
+    assert_eq!(result, "java.lang.IncompatibleClassChangeError");
+}
+
+#[test]
+fn invokespecial_to_native_super_method_does_not_reselect_from_receiver() {
+    let result = run_jar_test("MemberSelectionTest", "superCallToNative", "()Ljava/lang/String;");
+    assert_eq!(result, "ok");
+}
+
+#[test]
+fn invokeinterface_on_static_method_throws_icce() {
+    let result = run_jar_test("MemberSelectionTest", "invokeinterfaceOnStatic", "()Ljava/lang/String;");
+    assert_eq!(result, "java.lang.IncompatibleClassChangeError");
+}
+
+#[test]
+fn invokespecial_on_static_method_throws_icce() {
+    let result = run_jar_test("MemberSelectionTest", "invokespecialOnStatic", "()Ljava/lang/String;");
+    assert_eq!(result, "java.lang.IncompatibleClassChangeError");
+}
+
+#[test]
+fn missing_superinterface_does_not_leave_exception_pending() {
+    let result = run_jar_test("MemberSelectionTest", "missingSuperinterface", "()Ljava/lang/String;");
+    assert_eq!(result, "okok4");
+}
+
+#[test]
 fn failed_symbolic_class_resolution_repeats_same_error_family() {
     let result = run_jar_test(
         "RepeatedResolutionFailureTest",
+        "missingClass",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "NoClassDefFoundError");
+}
+
+#[test]
+fn failed_symbolic_field_resolution_repeats_same_error_family() {
+    let result = run_jar_test(
+        "RepeatedResolutionFailureTest",
+        "missingField",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "NoSuchFieldError");
+}
+
+#[test]
+fn failed_symbolic_method_resolution_repeats_same_error_family() {
+    let result = run_jar_test(
+        "RepeatedResolutionFailureTest",
+        "missingMethod",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "NoSuchMethodError");
+}
+
+#[test]
+fn failed_symbolic_interface_method_resolution_repeats_same_error_family() {
+    let result = run_jar_test(
+        "RepeatedResolutionFailureTest",
+        "missingInterfaceMethod",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "NoSuchMethodError");
+}
+
+#[test]
+fn member_reference_kind_mismatch_throws_icce() {
+    let result = run_jar_test(
+        "MemberReferenceKindMismatchTest",
         "run",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "IncompatibleClassChangeError|IncompatibleClassChangeError");
+}
+
+#[test]
+fn field_access_kind_mismatch_throws_icce() {
+    let result = run_jar_test(
+        "MemberReferenceKindMismatchTest",
+        "fieldAccessKindMismatch",
         "()Ljava/lang/String;",
     );
     assert_eq!(
         result,
-        "NoClassDefFoundError"
+        "IncompatibleClassChangeError|IncompatibleClassChangeError|IncompatibleClassChangeError|IncompatibleClassChangeError"
     );
+}
+
+#[test]
+fn instance_field_resolution_uses_caller_loader() {
+    let result = run_jar_test(
+        "MemberReferenceKindMismatchTest",
+        "instanceFieldResolutionUsesCallerLoader",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "none|IncompatibleClassChangeError");
+}
+
+#[test]
+fn missing_instance_field_throws_no_such_field_error() {
+    let result = run_jar_test(
+        "MemberReferenceKindMismatchTest",
+        "missingInstanceField",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "NoSuchFieldError");
 }
 
 #[test]
@@ -655,8 +777,20 @@ fn clinit_erroneous_state_throws_ncdfe_on_second_access() {
     assert_eq!(result, "EIIE,NCDFE");
 }
 
+#[test]
+fn clinit_failure_after_static_read_during_init_throws_ncdfe() {
+    // A getstatic that ran while <clinit> was in progress must not remember
+    // the owner as initialized once that <clinit> fails.
+    let result = run_jar_test(
+        "ClinitReadDuringInitTest",
+        "run",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "EIIE,NCDFE");
+}
+
 // ---------------------------------------------------------------------------
-// JVMS §6.5: invokeinterface dispatches to interface default method
+// JVMS §5.4.3.4 / §6.5: interface method resolution and dispatch
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -667,6 +801,16 @@ fn interface_default_method_dispatch() {
         "()Ljava/lang/String;",
     );
     assert_eq!(result, "I am Thing");
+}
+
+#[test]
+fn interface_method_resolution_ignores_private_and_static_superinterface_methods() {
+    let result = run_jar_test(
+        "InterfaceMethodResolutionChoiceTest",
+        "run",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "ignored-static|ignored-private");
 }
 
 #[test]
@@ -942,7 +1086,7 @@ fn clojure_bootstrap_shims() {
 #[test]
 fn method_handle_shims() {
     let result = run_jar_test("MethodHandleShimTest", "run", "()Ljava/lang/String;");
-    assert_eq!(result, "canAccess|()V|(I[Ljava/lang/Object;)Ljava/lang/String;|(Ljava/lang/Object;J)I");
+    assert_eq!(result, "canAccess|()V|(I[Ljava/lang/Object;)Ljava/lang/String;|(Ljava/lang/Object;J)I|ab|y|cd");
 }
 
 #[test]
@@ -1148,6 +1292,28 @@ fn launcher_process_pipe_roundtrip() {
     let exit = process.exit().expect("process exit");
     assert_eq!(exit.exit_code, 0);
     assert_eq!(exit.uncaught_exception, None);
+}
+
+/// The main class is initialized once the process runs, so its `<clinit>` can
+/// read input written after launching.
+#[test]
+fn launcher_main_class_initializer_reads_stdin_written_after_launch() {
+    let jar_data = framed_jars(&[test_jar()]);
+    let mut process = jvm_core::launch_classpath_main_native(
+        shim_bundle(),
+        &jar_data,
+        "ProcessLauncherClinitStdinMain",
+        &[],
+        jvm_core::StdioMode::Pipe,
+        jvm_core::StdioMode::Pipe,
+        jvm_core::StdioMode::Pipe,
+    )
+    .expect("launch classpath main");
+    process.write_stdin(b"hello\n");
+
+    let exit = pump_process_to_exit(&mut process, 128, 64);
+    assert_eq!(exit.uncaught_exception, None);
+    assert_eq!(String::from_utf8(process.take_stdout()).unwrap(), "first=hello");
 }
 
 #[test]
