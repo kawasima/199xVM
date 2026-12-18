@@ -2921,6 +2921,126 @@ describe("Runtime (WASM)", () => {
     }`), /Cannot find symbol: method java\.lang\.Object\.length\(\)/);
   });
 
+  test("a class value is assignable to the interfaces it implements", async () => {
+    const result = await runSnippet(`import java.util.*;
+    public class InterfaceAssign {
+      interface Shape { int sides(); }
+      static class Square implements Shape { public int sides() { return 4; } }
+      public static String run() {
+        List<String> list = new ArrayList<>();
+        list.add("a");
+        Map<String, Integer> map = new HashMap<>();
+        map.put("k", 1);
+        CharSequence cs = "abc";
+        Collection<String> coll = list;
+        Shape shape = new Square();
+        return list.size() + ":" + map.size() + ":" + cs.length() + ":" + coll.size() + ":" + shape.sides();
+      }
+    }`, "InterfaceAssign");
+    assert.equal(result, "1:1:3:1:4");
+  });
+
+  test("overloads resolve by widening, then boxing, then the most specific method", async () => {
+    const result = await runSnippet(`public class OverloadPhases {
+      static String f(long x) { return "long"; }
+      static String f(Object x) { return "Object"; }
+      static String g(Integer x) { return "Integer"; }
+      static String h(Object o) { return "Object"; }
+      static String h(String s) { return "String"; }
+      static String k(double d) { return "d" + d; }
+      public static String run() throws Exception {
+        int x = 16;
+        Integer boxed = 5;
+        Thread.sleep(1);
+        return Math.sqrt(x) + ":" + Math.pow(2, 10) + ":" + Math.max(1, 2L) + ":" + f(1) + ":" + g(3)
+          + ":" + h("s") + ":" + h(null) + ":" + k(boxed) + ":" + Math.abs(boxed);
+      }
+    }`, "OverloadPhases");
+    assert.equal(result, "4.0:1024.0:2:long:Integer:String:String:d5.0:5");
+  });
+
+  test("assignments widen, box and unbox into locals, fields and arrays", async () => {
+    const result = await runSnippet(`public class AssignmentConversions {
+      static long count = 1;
+      long total = 2;
+      static Object boxedReturn() { return 1; }
+      static long widenedReturn() { return 3; }
+      public static String run() {
+        long[] values = { 1, 2 };
+        AssignmentConversions a = new AssignmentConversions();
+        count = 5;
+        a.total = 7;
+        Integer boxed = 5;
+        int unboxed = boxed;
+        long widened = boxed;
+        double[] ds = { 1, 2.5f };
+        return (count + a.total + values[0] + values[1]) + ":" + boxedReturn() + ":" + widenedReturn()
+          + ":" + unboxed + ":" + widened + ":" + ds[0];
+      }
+    }`, "AssignmentConversions");
+    assert.equal(result, "15:1:3:5:5:1.0");
+  });
+
+  test("enum constructors and checked exceptions resolve overloads by argument type", async () => {
+    const result = await runSnippet(`enum Level {
+      LOW(1), HIGH("high");
+      final String label;
+      Level(int n) { label = "n" + n; }
+      Level(String s) { label = s; }
+    }
+    public class OverloadedDecls {
+      static String read(String s) throws java.io.IOException { return s; }
+      static String read(int n) { return "n" + n; }
+      public static String run() {
+        Level low = Level.LOW;
+        Level high = Level.HIGH;
+        return low.label + ":" + high.label + ":" + read(2);
+      }
+    }`, "OverloadedDecls");
+    assert.equal(result, "n1:high:n2");
+  });
+
+  test("an ambiguous call is a compile error", () => {
+    assert.throws(() => compile(`public class AmbiguousCall {
+      static String f(Integer a, Object b) { return "a"; }
+      static String f(Object a, Integer b) { return "b"; }
+      public static String run() { return f(1, 2); }
+    }`), /Ambiguous method call/);
+  });
+
+  test("a constructor is not inherited", () => {
+    assert.throws(() => compile(`public class NoInheritedCtor {
+      static class Base { Base(String s) {} }
+      static class Derived extends Base { Derived() { super("x"); } }
+      public static String run() { new Derived("y"); return ""; }
+    }`), /Cannot find symbol: constructor/);
+  });
+
+  test("a method reference's result is unboxed or boxed to the functional interface's return type", async () => {
+    const result = await runSnippet(`import java.util.function.*;
+    public class MethodRefReturn {
+      public static String run() {
+        ToIntFunction<String> parse = Integer::valueOf;
+        Function<String, Integer> len = String::length;
+        return (parse.applyAsInt("41") + 1) + ":" + len.apply("abc");
+      }
+    }`, "MethodRefReturn");
+    assert.equal(result, "42:3");
+  });
+
+  test("MethodHandle.invoke passes the call site's argument types", async () => {
+    const result = await runSnippet(`import java.lang.invoke.*;
+    public class PolymorphicInvoke {
+      public static String run() throws Throwable {
+        MethodHandle concat = MethodHandles.lookup()
+          .findVirtual(String.class, "concat", MethodType.methodType(String.class, String.class));
+        String joined = (String) concat.invoke("a", "b");
+        return joined + ":" + concat.invokeExact("c", "d");
+      }
+    }`, "PolymorphicInvoke");
+    assert.equal(result, "ab:cd");
+  });
+
   test("boolean arrays use byte array opcodes", async () => {
     const result = await runSnippet(`public class BooleanArrayOps {
       public static String run() {

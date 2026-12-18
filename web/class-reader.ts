@@ -281,6 +281,10 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
       const isStatic = (m.accessFlags & 0x0008) !== 0;
       const isAbstract = (m.accessFlags & 0x0400) !== 0;
       const isVarargs = (m.accessFlags & 0x0080) !== 0;
+      // JVMS 2.9.3: a native varargs method taking Object[] in MethodHandle or VarHandle.
+      const isSignaturePolymorphic = isVarargs && (m.accessFlags & 0x0100) !== 0
+        && (cls.name === "java/lang/invoke/MethodHandle" || cls.name === "java/lang/invoke/VarHandle")
+        && m.descriptor.startsWith("([Ljava/lang/Object;)");
       registry[key] = {
         owner: cls.name,
         returnType: ret,
@@ -288,6 +292,7 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
         ...(isInterface ? { isInterface: true } : {}),
         ...(isStatic ? { isStatic: true } : {}),
         ...(isVarargs ? { isVarargs: true } : {}),
+        ...(isSignaturePolymorphic ? { isSignaturePolymorphic: true } : {}),
         isAbstract,
       };
     }

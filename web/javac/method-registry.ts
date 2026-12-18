@@ -18,6 +18,8 @@ export interface MethodSig {
   isAbstract?: boolean;
   /** ACC_VARARGS: the last parameter is an array that a call may fill from trailing arguments. */
   isVarargs?: boolean;
+  /** Signature polymorphic (JVMS 2.9.3): a call passes its own argument types. */
+  isSignaturePolymorphic?: boolean;
 }
 
 // VM-specific methods that are not in jdk-shim/bundle.bin.
@@ -128,65 +130,9 @@ const OBJECT_PUBLIC_INSTANCE_METHODS = new Set([
   "wait(JI)",
 ]);
 
-/** Look up a method in knownMethods, falling back to name-only match if exact arg types don't match. */
-export function lookupKnownMethod(owner: string, method: string, argDescs: string): MethodSig | undefined {
-  const exact = knownMethods[`${owner}.${method}(${argDescs})`];
-  if (exact) return exact;
-  // Fallback: choose compatible overload by arity and primitive/ref compatibility.
-  const group = methodIndex.get(`${owner}.${method}`);
-  if (!group) return undefined;
-  const wantedArgs = splitDescriptorArgs(argDescs);
-  for (const entry of group) {
-    const keyArgs = entryArgs(entry.key);
-    if (keyArgs.length !== wantedArgs.length) continue;
-    if (keyArgs.every((a, i) => argAccepts(a, wantedArgs[i]))) return entry.sig;
-  }
-  return undefined;
-}
-
-/**
- * Find a variable-arity method (JLS 15.12.2.4) whose fixed parameters accept
- * the leading arguments and whose array element type accepts the rest.
- */
-export function lookupKnownVarargsMethod(owner: string, method: string, argDescs: string, wantStatic: boolean): MethodSig | undefined {
-  const group = methodIndex.get(`${owner}.${method}`);
-  if (!group) return undefined;
-  const wantedArgs = splitDescriptorArgs(argDescs);
-  for (const entry of group) {
-    if (!entry.sig.isVarargs || !!entry.sig.isStatic !== wantStatic) continue;
-    const keyArgs = entryArgs(entry.key);
-    const fixed = keyArgs.length - 1;
-    if (wantedArgs.length < fixed) continue;
-    const elem = keyArgs[fixed].slice(1);
-    const accepted = wantedArgs.every((b, i) => argAccepts(i < fixed ? keyArgs[i] : elem, b));
-    if (accepted) return entry.sig;
-  }
-  return undefined;
-}
-
-function entryArgs(key: string): string[] {
-  return splitDescriptorArgs(key.slice(key.indexOf("(") + 1, key.indexOf(")")));
-}
-
-/** Loose method invocation compatibility of an argument descriptor with a parameter descriptor. */
-function argAccepts(param: string, arg: string): boolean {
-  if (param === arg) return true;
-  const paramRef = param.startsWith("L") || param.startsWith("[");
-  const argRef = arg.startsWith("L") || arg.startsWith("[");
-  if (paramRef && argRef) return true;
-  // Boxing: a primitive argument fits a class-typed parameter (int → Object), never an array.
-  return param.startsWith("L") && !argRef;
-}
-
-export function findKnownMethodByArity(owner: string, method: string, arity: number, wantStatic: boolean): MethodSig | undefined {
-  const group = methodIndex.get(`${owner}.${method}`);
-  if (!group) return undefined;
-  for (const entry of group) {
-    const isStatic = entry.sig.isStatic ?? false;
-    if (isStatic !== wantStatic) continue;
-    if (entry.sig.paramTypes.length === arity) return entry.sig;
-  }
-  return undefined;
+/** Methods named `method` that `owner` itself declares, as loaded from class files. */
+export function knownMethodsOf(owner: string, method: string): MethodSig[] {
+  return (methodIndex.get(`${owner}.${method}`) ?? []).map(entry => entry.sig);
 }
 
 export function findKnownFunctionalInterface(owner: string): FunctionalSig | undefined {
