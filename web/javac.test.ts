@@ -2832,6 +2832,56 @@ describe("Runtime (WASM)", () => {
     assert.equal(result, "ok");
   });
 
+  test("assignment to another object's field uses the declared field descriptor", async () => {
+    const result = await runSnippet(`public class FieldOfOther {
+      static class Box { long n; Object o; }
+      static class Node { Node next; int v; Node(int v) { this.v = v; } }
+      public static String run() {
+        Box b = new Box();
+        b.n = 5;
+        b.o = "s";
+        Node a = new Node(1);
+        a.next = new Node(2);
+        a.next.v += 40;
+        return "" + b.n + b.o + a.next.v;
+      }
+    }`, "FieldOfOther");
+    assert.equal(result, "5s42");
+  });
+
+  test("super(...) uses the superclass constructor's declared descriptor", async () => {
+    const result = await runSnippet(`public class SuperCtorDesc {
+      static class A { Object o; A(Object o) { this.o = o; } }
+      static class B extends A { B(String s) { super(s); } }
+      public static String run() { return "" + new B("x").o; }
+    }`, "SuperCtorDesc");
+    assert.equal(result, "x");
+  });
+
+  test("unresolved constructor with arguments is a compile error", () => {
+    assert.throws(
+      () => compile(`public class NoCtor {
+        static class A { }
+        public static String run() { return "" + new A("x"); }
+      }`),
+      /Cannot find symbol: constructor/,
+    );
+  });
+
+  test("static field through an instance expression uses getstatic", async () => {
+    const result = await runSnippet(`public class StaticViaInstance {
+      static int count = 3;
+      static class Cfg { static int LIMIT = 5; }
+      void bump() { this.count += 2; StaticViaInstance.count = StaticViaInstance.count * 10; }
+      public static String run() {
+        new StaticViaInstance().bump();
+        Cfg c = new Cfg();
+        return count + ":" + c.LIMIT;
+      }
+    }`, "StaticViaInstance");
+    assert.equal(result, "50:5");
+  });
+
   test("bitwise/shift and compound assignments execute", async () => {
     const result = await runSnippet(`public class RuntimeBitwiseOps {
       public static String run() {

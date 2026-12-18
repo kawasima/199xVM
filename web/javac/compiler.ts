@@ -681,6 +681,50 @@ function lookupField(ctx: CompileContext, owner: string, name: string): Resolved
   return visit(owner);
 }
 
+/** If `expr` names a class (`Foo` in `Foo.x`), return its internal name. */
+function staticClassRefOf(ctx: CompileContext, expr: Expr): string | undefined {
+  if (expr.kind !== "ident" || findLocal(ctx, expr.name)) return undefined;
+  const resolved = resolveClassName(ctx, expr.name);
+  const isClassRef = /^[A-Z]/.test(expr.name) || ctx.importMap.has(expr.name) || resolved !== expr.name;
+  return isClassRef ? resolved : undefined;
+}
+
+/** The class a field access `object.field` is resolved against, and the field it finds. */
+function resolveFieldAccessTarget(
+  ctx: CompileContext,
+  object: Expr,
+  field: string,
+): { owner: string; classRef: boolean; field: ResolvedField } {
+  const classRef = staticClassRefOf(ctx, object);
+  let owner: string;
+  if (classRef) {
+    owner = classRef;
+  } else {
+    const objType = inferType(ctx, object);
+    owner = typeof objType === "object" && "className" in objType ? resolveClassName(ctx, objType.className)
+      : objType === "String" ? "java/lang/String"
+      : ctx.className;
+  }
+  return { owner, classRef: !!classRef, field: requireField(ctx, owner, field) };
+}
+
+/**
+ * Descriptor of the constructor `owner.<init>` for `args`. A constructor that
+ * does not resolve is only accepted without arguments (the default constructor).
+ */
+function constructorCandidate(
+  ctx: CompileContext,
+  owner: string,
+  args: Expr[],
+): ResolvedMethodCandidate | undefined {
+  const resolved = resolveMethodCandidate(ctx, owner, "<init>", args, false);
+  if (!resolved && args.length > 0) {
+    const argTypes = args.map(a => typeToDescriptor(inferType(ctx, a))).join("");
+    throw new Error(`Cannot find symbol: constructor ${owner.replace(/\//g, ".")}(${argTypes})`);
+  }
+  return resolved;
+}
+
 function cannotResolveStaticMethod(ctx: CompileContext, owner: string, method: string, args: Expr[]): Error {
   const argTypes = args.map(a => typeToDescriptor(inferType(ctx, a))).join("");
   return new Error(`Cannot find symbol: method ${owner.replace(/\//g, ".")}.${method}(${argTypes})`);
@@ -1293,16 +1337,14 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
       emitter.emit(0x59); // dup
 
       // Resolve constructor first so lambda/method-ref args receive target type context.
-      const resolvedCtor = resolveMethodCandidate(ctx, internalName, "<init>", expr.args, false);
+      const resolvedCtor = constructorCandidate(ctx, internalName, expr.args);
       let desc: string;
       if (resolvedCtor) {
         expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolvedCtor.paramTypes[i] ?? { className: "java/lang/Object" }));
         const sigArgDescs = resolvedCtor.paramTypes.map(typeToDescriptor).join("");
         desc = "(" + sigArgDescs + ")V";
       } else {
-        const argTypes = expr.args.map(a => typeToDescriptor(inferType(ctx, a)));
-        for (const arg of expr.args) compileExpr(ctx, emitter, arg);
-        desc = "(" + argTypes.join("") + ")V";
+        desc = "()V";
       }
 
       const mRef = ctx.cp.addMethodref(internalName, "<init>", desc);
@@ -1471,9 +1513,9 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
     case "superCall": {
       // invokespecial SuperClass.<init>(args)V
       emitter.emitAload(0); // this
-      const argTypes = expr.args.map(a => typeToDescriptor(inferType(ctx, a)));
-      for (const arg of expr.args) compileExpr(ctx, emitter, arg);
-      const desc = "(" + argTypes.join("") + ")V";
+      const superCtor = constructorCandidate(ctx, ctx.superClass, expr.args);
+      expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, superCtor?.paramTypes[i]));
+      const desc = "(" + (superCtor?.paramTypes ?? []).map(typeToDescriptor).join("") + ")V";
       const mRef = ctx.cp.addMethodref(ctx.superClass, "<init>", desc);
       emitter.emitInvokespecial(mRef, expr.args.length, false);
       break;
@@ -1933,19 +1975,13 @@ function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr &
 
 function compileFieldAccess(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr & { kind: "fieldAccess" }): void {
   // Check if the object is a class name (static field access)
-  if (expr.object.kind === "ident") {
-    const name = expr.object.name;
-    const resolved = resolveClassName(ctx, name);
-    // It's a static access if: not a local variable AND (starts uppercase OR is in importMap OR resolved differs)
-    const isLocal = !!findLocal(ctx, name);
-    const isClassRef = !isLocal && (/^[A-Z]/.test(name) || ctx.importMap.has(name) || resolved !== name);
-    if (isClassRef) {
-      const desc = typeToDescriptor(requireField(ctx, resolved, expr.field).type);
-      const fieldRef = ctx.cp.addFieldref(resolved, expr.field, desc);
-      emitter.emit(0xb2); // getstatic
-      emitter.emitU16(fieldRef);
-      return;
-    }
+  const classRef = staticClassRefOf(ctx, expr.object);
+  if (classRef) {
+    const desc = typeToDescriptor(requireField(ctx, classRef, expr.field).type);
+    const fieldRef = ctx.cp.addFieldref(classRef, expr.field, desc);
+    emitter.emit(0xb2); // getstatic
+    emitter.emitU16(fieldRef);
+    return;
   }
 
   // Chained field access for fully-qualified static: net.unit8.raoh.Path.ROOT
@@ -1961,7 +1997,11 @@ function compileFieldAccess(ctx: CompileContext, emitter: BytecodeEmitter, expr:
       return null;
     }
     const chain = collapseChain(expr.object);
-    if (chain) {
+    // Only a chain that starts with a package name is a qualified class name;
+    // `a.next.v` with a local or field `a` is an ordinary field access.
+    const rootName = chain?.className.split(/[./]/)[0];
+    const rootIsValue = !!rootName && (!!findLocal(ctx, rootName) || ctx.fieldMap.has(rootName));
+    if (chain && !rootIsValue) {
       const ownerClass = (chain.field ? chain.className + "/" + chain.field : chain.className).replace(/\./g, "/");
       const desc = typeToDescriptor(requireField(ctx, ownerClass, expr.field).type);
       const fieldRef = ctx.cp.addFieldref(ownerClass, expr.field, desc);
@@ -1981,13 +2021,17 @@ function compileFieldAccess(ctx: CompileContext, emitter: BytecodeEmitter, expr:
     }
   }
 
-  // Instance field
+  // Field through an expression. A static field read this way still
+  // evaluates the expression (for side effects) and then uses getstatic.
+  const target = resolveFieldAccessTarget(ctx, expr.object, expr.field);
   compileExpr(ctx, emitter, expr.object);
-  const objType = inferType(ctx, expr.object);
-  const ownerClass = typeof objType === "object" && "className" in objType ? resolveClassName(ctx, objType.className) : ctx.className;
-  const fieldType = typeToDescriptor(requireField(ctx, ownerClass, expr.field).type);
-  const fieldRef = ctx.cp.addFieldref(ownerClass, expr.field, fieldType);
-  emitter.emit(0xb4); // getfield
+  const fieldRef = ctx.cp.addFieldref(target.owner, expr.field, typeToDescriptor(target.field.type));
+  if (target.field.isStatic) {
+    emitter.emit(0x57); // pop
+    emitter.emit(0xb2); // getstatic
+  } else {
+    emitter.emit(0xb4); // getfield
+  }
   emitter.emitU16(fieldRef);
 }
 
@@ -2796,16 +2840,18 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
           }
         }
       } else if (stmt.target.kind === "fieldAccess") {
-        compileExpr(ctx, emitter, stmt.target.object);
-        const targetType = inferType(ctx, stmt.target);
-        ensureAssignable(ctx, targetType, inferType(ctx, stmt.value), `field '${stmt.target.field}'`);
+        const target = resolveFieldAccessTarget(ctx, stmt.target.object, stmt.target.field);
+        const targetType = target.field.type;
+        const valType = inferType(ctx, stmt.value);
+        ensureAssignable(ctx, targetType, valType, `field '${stmt.target.field}'`);
+        if (!target.classRef) {
+          compileExpr(ctx, emitter, stmt.target.object);
+          if (target.field.isStatic) emitter.emit(0x57); // pop
+        }
         compileExpr(ctx, emitter, stmt.value, targetType);
-        const objType = inferType(ctx, stmt.target.object);
-        const ownerClass = typeof objType === "object" && "className" in objType ? objType.className : ctx.className;
-        const fld = ctx.fieldMap.get(stmt.target.field);
-        const fieldType = fld ? typeToDescriptor(fld.type) : typeToDescriptor(inferType(ctx, stmt.value));
-        const fieldRef = ctx.cp.addFieldref(ownerClass, stmt.target.field, fieldType);
-        emitter.emit(0xb5); // putfield
+        emitWideningConversion(emitter, valType, targetType);
+        const fieldRef = ctx.cp.addFieldref(target.owner, stmt.target.field, typeToDescriptor(targetType));
+        emitter.emit(target.field.isStatic ? 0xb3 : 0xb5); // putstatic / putfield
         emitter.emitU16(fieldRef);
       } else if (stmt.target.kind === "arrayAccess") {
         compileExpr(ctx, emitter, stmt.target.array);
@@ -2859,11 +2905,28 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
             throw new Error(`compound assignment target not found: '${stmt.target.name}'`);
           }
         }
+      } else if (stmt.target.kind === "fieldAccess" && resolveFieldAccessTarget(ctx, stmt.target.object, stmt.target.field).field.isStatic) {
+        const target = resolveFieldAccessTarget(ctx, stmt.target.object, stmt.target.field);
+        const targetType = target.field.type;
+        const fieldRef = ctx.cp.addFieldref(target.owner, stmt.target.field, typeToDescriptor(targetType));
+        if (!target.classRef) {
+          compileExpr(ctx, emitter, stmt.target.object);
+          emitter.emit(0x57); // pop
+        }
+        emitter.emit(0xb2); // getstatic
+        emitter.emitU16(fieldRef);
+        const leftName = tempName("$ca_left_");
+        const leftSlot = addLocal(ctx, leftName, targetType, true);
+        if (emitter.maxLocals <= leftSlot) emitter.maxLocals = leftSlot + 1;
+        emitStoreLocalByType(emitter, leftSlot, targetType);
+        emitBinaryIntoTarget({ kind: "ident", name: leftName }, targetType, `field '${stmt.target.field}'`);
+        emitter.emit(0xb3); // putstatic
+        emitter.emitU16(fieldRef);
       } else if (stmt.target.kind === "fieldAccess") {
-        const targetType = inferType(ctx, stmt.target);
+        const target = resolveFieldAccessTarget(ctx, stmt.target.object, stmt.target.field);
+        const targetType = target.field.type;
         const objType = inferType(ctx, stmt.target.object);
-        const ownerClass = typeof objType === "object" && "className" in objType ? objType.className : ctx.className;
-        const fieldRef = ctx.cp.addFieldref(ownerClass, stmt.target.field, typeToDescriptor(targetType));
+        const fieldRef = ctx.cp.addFieldref(target.owner, stmt.target.field, typeToDescriptor(targetType));
         // Evaluate receiver once
         compileExpr(ctx, emitter, stmt.target.object);
         const objSlot = addLocal(ctx, tempName("$ca_obj_"), objType, true);
