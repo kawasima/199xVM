@@ -225,7 +225,8 @@ impl super::Vm {
 
     /// Whether `this` is a class loader: its class is ClassLoader or extends it.
     fn is_classloader(&mut self, this: &JRef) -> bool {
-        match (self.object_class_id(this), self.system_class_id("java/lang/ClassLoader")) {
+        let classloader = self.core_class_id("java/lang/ClassLoader").ok();
+        match (self.object_class_id(this), classloader) {
             (Some(class_id), Some(classloader)) => self.is_subtype_of(class_id, classloader),
             _ => false,
         }

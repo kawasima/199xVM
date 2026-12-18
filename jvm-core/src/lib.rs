@@ -25,8 +25,11 @@ use interpreter::Vm;
 ///
 /// # Arguments
 ///
-/// * `class_data` — concatenated raw `.class` bytes (each class preceded by a
+/// * `shim_bundle` — the JDK shim classes, which the bootstrap loader
+///   defines, as concatenated raw `.class` bytes (each class preceded by a
 ///   4-byte big-endian length).
+/// * `class_bundle` — the application classes, which the system loader
+///   defines, in the same format.
 /// * `main_class` — internal class name of the entry point (e.g.
 ///   `"net/unit8/raoh/Decoders"`).
 /// * `method_name` — static method to invoke (e.g. `"run"`).
@@ -36,6 +39,7 @@ use interpreter::Vm;
 /// `"ERROR: "`.
 #[wasm_bindgen]
 pub fn run_static(
+    shim_bundle: &[u8],
     class_bundle: &[u8],
     main_class: &str,
     method_name: &str,
@@ -44,7 +48,7 @@ pub fn run_static(
     #[cfg(feature = "console_error_panic_hook")]
     console_error_panic_hook::set_once();
 
-    run_static_native(class_bundle, main_class, method_name, descriptor)
+    run_static_native(shim_bundle, class_bundle, main_class, method_name, descriptor)
 }
 
 /// Load a shim bundle + application JARs and invoke a static method.
@@ -94,12 +98,14 @@ pub fn parse_class(class_bytes: &[u8]) -> String {
 /// Load classes from a bundle and invoke a static method.
 /// Same logic as `run_static` but without `wasm_bindgen`.
 pub fn run_static_native(
+    shim_bundle: &[u8],
     class_bundle: &[u8],
     main_class: &str,
     method_name: &str,
     descriptor: &str,
 ) -> String {
     let mut vm = Vm::new();
+    load_boot_bundle(&mut vm, shim_bundle);
     load_bundle(&mut vm, class_bundle);
     invoke_and_collect(&mut vm, main_class, method_name, descriptor)
 }
@@ -113,7 +119,7 @@ pub fn run_with_jars_native(
     descriptor: &str,
 ) -> String {
     let mut vm = Vm::new();
-    load_bundle(&mut vm, shim_bundle);
+    load_boot_bundle(&mut vm, shim_bundle);
     if let Err(e) = load_jars(&mut vm, jar_data) {
         return format!("ERROR: {e}");
     }
@@ -349,12 +355,25 @@ fn invoke_and_collect(
     out
 }
 
-/// Load classes from bundle bytes into a VM using lazy parsing.
+/// Register the classes of a bundle as the system (application) class
+/// loader's, using lazy parsing.
 ///
 /// Each class's raw bytes are registered under its internal class name.
 /// The class is not parsed until it is first accessed during execution,
 /// matching standard ClassLoader lazy-loading semantics.
 pub fn load_bundle(vm: &mut Vm, class_bundle: &[u8]) {
+    for_each_bundle_class(class_bundle, |name, bytes| vm.load_lazy(name, bytes));
+}
+
+/// Register the classes of a bundle as the bootstrap class loader's: the
+/// JDK shim, whose classes are the Java SE platform.
+pub fn load_boot_bundle(vm: &mut Vm, shim_bundle: &[u8]) {
+    for_each_bundle_class(shim_bundle, |name, bytes| vm.load_boot_lazy(name, bytes));
+}
+
+/// Call `register` with the name and bytes of each class in a bundle: each
+/// class is a 4-byte big-endian length followed by its class file.
+fn for_each_bundle_class(class_bundle: &[u8], mut register: impl FnMut(String, Vec<u8>)) {
     let mut pos = 0usize;
     while pos + 4 <= class_bundle.len() {
         let len = u32::from_be_bytes([
@@ -369,16 +388,11 @@ pub fn load_bundle(vm: &mut Vm, class_bundle: &[u8]) {
         }
         let class_bytes = &class_bundle[pos..pos + len];
         pos += len;
-        match parse_class_name(class_bytes) {
-            Some(name) => vm.load_lazy(name, class_bytes.to_vec()),
-            None => match parse(class_bytes) {
-                Ok(class_file) => {
-                    if let Err(err) = vm.load_class(class_file) {
-                        eprintln!("Warning: skipping class: {err}");
-                    }
-                }
-                Err(err) => eprintln!("Warning: skipping class with unreadable name: {err}"),
-            },
+        let name = parse_class_name(class_bytes)
+            .or_else(|| parse(class_bytes).ok().map(|cf| cf.constant_pool.class_name(cf.this_class).to_owned()));
+        match name {
+            Some(name) => register(name, class_bytes.to_vec()),
+            None => eprintln!("Warning: skipping class with unreadable name"),
         }
     }
 }

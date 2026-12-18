@@ -15,7 +15,7 @@ impl Vm {
         descriptor: &str,
         args: Vec<JValue>,
     ) -> Result<JValue, String> {
-        let Some(method) = self.find_method_by_name(class_name, method_name, descriptor) else {
+        let Some(method) = self.find_method_by_name(class_name, method_name, descriptor)? else {
             return self.undeclared_native_static(class_name, method_name, descriptor, &args);
         };
         self.ensure_initialized(&method.class_initialized, method.class_id)?;
@@ -33,7 +33,7 @@ impl Vm {
         args: Vec<JValue>,
     ) -> Result<JValue, String> {
         let method = self
-            .find_method_by_name(class_name, method_name, descriptor)
+            .find_method_by_name(class_name, method_name, descriptor)?
             .ok_or_else(|| format!("Special method not found: {class_name}.{method_name}{descriptor}"))?;
         let invoked = self.invoke_method(&method, Some(this), args, true)?;
         self.complete_invocation(invoked)
@@ -65,7 +65,7 @@ impl Vm {
     ) -> Result<Invoked, String> {
         let class_id = match self.receiver_class_id(&this) {
             Some(class_id) => Some(class_id),
-            None => self.system_class_id(class_name),
+            None => Some(self.core_class_id(class_name)?),
         };
         let lookup = class_id.map(|class_id| self.lookup_method(class_id, method_name, descriptor, MethodLookupMode::Select));
         match lookup.as_deref() {
@@ -172,7 +172,7 @@ impl Vm {
         self.scheduler = super::Scheduler::new();
         self.monitors.clear();
 
-        let Some(method) = self.find_method_by_name(class_name, method_name, descriptor) else {
+        let Some(method) = self.find_method_by_name(class_name, method_name, descriptor)? else {
             return self.undeclared_native_static(class_name, method_name, descriptor, &args);
         };
         self.ensure_initialized(&method.class_initialized, method.class_id)?;

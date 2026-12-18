@@ -270,10 +270,13 @@ impl super::Vm {
                     "setOut0" => "out",
                     _ => "err",
                 };
-                if let Some(system) = self.system_class_id("java/lang/System") {
-                    self.set_static_field(system, field, _args.first().cloned().unwrap_or(JValue::Ref(None)));
+                match self.core_class_id("java/lang/System") {
+                    Ok(system) => {
+                        self.set_static_field(system, field, _args.first().cloned().unwrap_or(JValue::Ref(None)));
+                        Some(JValue::Void)
+                    }
+                    Err(_) => Some(JValue::Void),
                 }
-                Some(JValue::Void)
             }
             ("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;") => {
                 let cl = self.get_or_create_system_classloader();

@@ -171,16 +171,17 @@ impl Vm {
             .cloned()
     }
 
-    /// Method resolution from the class the system loader finds as
-    /// `class_name`, for the VM's own calls and its entry points.
+    /// Method resolution from the class an entry point names, loaded as the
+    /// system loader does: `Err` when the class cannot be loaded, `None`
+    /// when it has no such method.
     pub(super) fn find_method_by_name(
         &mut self,
         class_name: &str,
         name: &str,
         descriptor: &str,
-    ) -> Option<Rc<Method>> {
-        let class_id = self.system_class_id(class_name)?;
-        self.find_method_owner_by_class_id(class_id, name, descriptor)
+    ) -> Result<Option<Rc<Method>>, String> {
+        let class_id = self.entry_class_id(class_name)?;
+        Ok(self.find_method_owner_by_class_id(class_id, name, descriptor))
     }
 
     /// Method lookup step for signature polymorphic methods (JVMS 5.4.3.3): if
@@ -444,7 +445,7 @@ mod tests {
             .unwrap();
         value.access_flags = access_flags;
         let mut vm = Vm::new();
-        crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        crate::load_boot_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
         vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap()).unwrap();
         vm.load_class(sub).unwrap();
         vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap()).unwrap();
@@ -463,7 +464,7 @@ mod tests {
         let target = include_bytes!("../../../test-classes/RedefineTarget.class");
         let caller = include_bytes!("../../../test-classes/RedefineCaller.class");
         let mut vm = Vm::new();
-        crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        crate::load_boot_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
         vm.load_class(parse(target).unwrap()).unwrap();
         vm.load_class(parse(caller).unwrap()).unwrap();
         let call = |vm: &mut Vm| vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap();
@@ -478,7 +479,7 @@ mod tests {
     fn redefinition_keeps_the_class_hierarchy() {
         let sub = || parse(include_bytes!("../../../test-classes/SelectSub.class")).unwrap();
         let mut vm = Vm::new();
-        crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        crate::load_boot_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
         vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap()).unwrap();
         vm.load_class(sub()).unwrap();
         vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap()).unwrap();

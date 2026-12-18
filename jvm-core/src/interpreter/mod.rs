@@ -148,7 +148,7 @@ mod tests {
         let count = vm.load_jar(&build_misnamed_jar()).expect("load_jar failed");
         assert_eq!(count, 1, "expected one class in misnamed jar");
         assert!(matches!(lazy_class(&vm, "wrong/Path"), Some(LazyClass::PendingJarEntry(_))));
-        assert!(vm.class("JarTestEntry").is_none(), "must not recover by internal name");
+        assert!(vm.class("JarTestEntry").unwrap().is_none(), "must not recover by internal name");
 
         parse_system_class(&mut vm, "wrong/Path");
 
@@ -186,7 +186,7 @@ mod tests {
                 "packaged miss must not parse or rewrite pending entry: {class_name}"
             );
         }
-        assert!(vm.class("missing/Type").is_none(), "missing class must remain unresolved");
+        assert!(vm.class("missing/Type").unwrap().is_none(), "missing class must remain unresolved");
     }
 
 }
@@ -936,8 +936,9 @@ impl Vm {
 
         // The thread runs Thread.runThread(), which runs run() and handles
         // what the VM handles around it in the JDK.
+        let thread = self.core_class_id("java/lang/Thread")?;
         let body = self
-            .find_method_by_name("java/lang/Thread", "runThread", "()V")
+            .find_method_owner_by_class_id(thread, "runThread", "()V")
             .ok_or_else(|| "java/lang/NoSuchMethodError: java.lang.Thread.runThread()V".to_owned())?;
         let id = self.scheduler.spawn(Some(Rc::clone(&thread_obj)));
         match self.invoke_method(&body, Some(thread_obj), vec![], false)? {
@@ -1134,8 +1135,15 @@ impl Vm {
         }
     }
 
+    /// Register class bytes the system (application) class loader defines.
     pub fn load_lazy(&mut self, name: String, bytes: Vec<u8>) {
         self.load_lazy_with_loader(LoaderId::SYSTEM, name, bytes);
+    }
+
+    /// Register class bytes the bootstrap class loader defines: the Java SE
+    /// platform classes, whose `getClassLoader()` is null.
+    pub fn load_boot_lazy(&mut self, name: String, bytes: Vec<u8>) {
+        self.load_lazy_with_loader(LoaderId::BOOTSTRAP, name, bytes);
     }
 
     pub(crate) fn load_lazy_with_loader(
@@ -1560,16 +1568,20 @@ impl Vm {
         self.class_object_for_id(class_id).expect("every ClassId has a class record")
     }
 
-    /// The class of `obj`. An object the VM made by naming one of its own
-    /// classes (a String, an exception it throws) carries no ClassId: its
-    /// class is the one the system loader finds under that name, recorded on
-    /// the object the first time it is asked for.
+    /// The class of `obj`. An object the VM made by naming one of the
+    /// platform classes (a String, an exception it throws) carries no
+    /// ClassId: its class is the one the bootstrap loader finds under that
+    /// name, recorded on the object the first time it is asked for. If the
+    /// bootstrap loader has no such class, the object has none.
     pub(in crate::interpreter) fn object_class_id(&mut self, obj: &JRef) -> Option<ClassId> {
         if let Some(class_id) = obj.borrow().class_id {
             return Some(class_id);
         }
         let class_name = obj.borrow().class_name.clone();
-        let class_id = self.system_class_id(&class_name)?;
+        let saved = self.pending_exception_mut().take();
+        let class_id = self.core_class_id(&class_name);
+        *self.pending_exception_mut() = saved;
+        let class_id = class_id.ok()?;
         obj.borrow_mut().class_id = Some(class_id);
         Some(class_id)
     }
@@ -1653,9 +1665,14 @@ impl Vm {
                 None => return Ok(None),
             }
         } else if initiating_loader.is_builtin() {
-            let defined = [initiating_loader, LoaderId::SYSTEM, LoaderId::BOOTSTRAP]
-                .into_iter()
-                .find_map(|loader| self.class_id_for_defined(loader, internal_name));
+            // The system loader delegates to the bootstrap loader first; the
+            // bootstrap loader finds only its own classes.
+            let search: &[LoaderId] = if initiating_loader == LoaderId::BOOTSTRAP {
+                &[LoaderId::BOOTSTRAP]
+            } else {
+                &[LoaderId::BOOTSTRAP, initiating_loader]
+            };
+            let defined = search.iter().find_map(|&loader| self.class_id_for_defined(loader, internal_name));
             let Some(class_id) = defined else {
                 return Ok(None);
             };
@@ -1730,28 +1747,26 @@ impl Vm {
         self.load_class_initiated_by(LoaderId::SYSTEM, internal_name)
     }
 
-    /// The class the system class loader finds as `internal_name`: how the VM
-    /// names the classes it uses itself (Object, Error, Thread, the classes
-    /// of the objects it makes). A class that cannot be loaded is `None`,
-    /// and the exception its loading raised is discarded.
-    pub(in crate::interpreter) fn system_class_id(&mut self, internal_name: &str) -> Option<ClassId> {
-        if let Some(class_id) = self.class_id_for_initiating(LoaderId::SYSTEM, internal_name) {
-            return Some(class_id);
+    /// The class an entry point names (a main class, a class the embedder
+    /// calls), loaded as the system class loader does. A class that cannot
+    /// be found throws `NoClassDefFoundError`, and one that fails to load
+    /// throws its own error.
+    pub(crate) fn entry_class_id(&mut self, internal_name: &str) -> Result<ClassId, String> {
+        match self.load_system_class(internal_name)? {
+            Some(class_id) => Ok(class_id),
+            None => Err(self.vm_error("java/lang/NoClassDefFoundError", internal_name.to_owned())),
         }
-        let saved = self.pending_exception_mut().take();
-        let loaded = self.load_system_class(internal_name);
-        *self.pending_exception_mut() = saved;
-        loaded.ok().flatten()
     }
 
     /// A class of the Java SE platform that the VM itself uses, such as
-    /// `java/lang/Number`. A class that cannot be found throws
+    /// `java/lang/Number`, which the bootstrap loader defines. A class that
+    /// cannot be found throws
     /// `NoClassDefFoundError`, and one that fails to load throws its error.
     pub(in crate::interpreter) fn core_class_id(&mut self, internal_name: &str) -> Result<ClassId, String> {
-        if let Some(class_id) = self.class_id_for_initiating(LoaderId::SYSTEM, internal_name) {
+        if let Some(class_id) = self.class_id_for_initiating(LoaderId::BOOTSTRAP, internal_name) {
             return Ok(class_id);
         }
-        match self.load_system_class(internal_name)? {
+        match self.load_class_initiated_by(LoaderId::BOOTSTRAP, internal_name)? {
             Some(class_id) => Ok(class_id),
             None => Err(self.vm_error("java/lang/NoClassDefFoundError", internal_name.to_owned())),
         }
@@ -1795,11 +1810,8 @@ impl Vm {
             // JLS 10.8: an array class extends Object and implements
             // Cloneable and Serializable.
             ClassKind::Array { .. } => ClassLinks {
-                superclass: self.system_class_id("java/lang/Object"),
-                interfaces: ["java/lang/Cloneable", "java/io/Serializable"]
-                    .into_iter()
-                    .filter_map(|name| self.system_class_id(name))
-                    .collect(),
+                superclass: Some(self.core_class_id("java/lang/Object")?),
+                interfaces: Rc::from([self.core_class_id("java/lang/Cloneable")?, self.core_class_id("java/io/Serializable")?]),
             },
             ClassKind::Class => {
                 if !self.linking.insert(class_id) {
@@ -1978,10 +1990,13 @@ impl Vm {
         Ok(obj)
     }
 
-    /// The class file of the class the system loader finds as `name`.
-    pub fn class(&mut self, name: &str) -> Option<&ClassFile> {
-        let class_id = self.system_class_id(name)?;
-        self.get_class_by_id(class_id)
+    /// The class file of the class the system loader finds as `name`:
+    /// `None` when there is no such class, `Err` when it fails to load.
+    pub fn class(&mut self, name: &str) -> Result<Option<&ClassFile>, String> {
+        match self.load_system_class(name)? {
+            Some(class_id) => Ok(self.get_class_by_id(class_id)),
+            None => Ok(None),
+        }
     }
 
     fn class_is_interface_by_id(&mut self, class_id: ClassId) -> bool {
@@ -2308,7 +2323,7 @@ impl Vm {
         method_name: &str,
         descriptor: &str,
     ) -> Option<Rc<Method>> {
-        let object_id = self.system_class_id("java/lang/Object")?;
+        let object_id = self.core_class_id("java/lang/Object").ok()?;
         let target = self.declared_method(object_id, method_name, descriptor)?;
         if Self::is_public_instance_method(target.access_flags) {
             Some(target)
@@ -2444,8 +2459,8 @@ impl Vm {
                 let JValue::Ref(Some(thrown)) = self.take_or_create_exception(exception_class_of(&e), &e) else {
                     unreachable!("take_or_create_exception returns an exception object")
                 };
-                let error_class = self.system_class_id("java/lang/Error");
-                let is_error = error_class.is_some_and(|error_class| self.object_is_instance_of(&thrown, error_class));
+                let error_class = self.core_class_id("java/lang/Error")?;
+                let is_error = self.object_is_instance_of(&thrown, error_class);
                 let error = if is_error {
                     thrown
                 } else {

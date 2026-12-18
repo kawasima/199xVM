@@ -272,11 +272,7 @@ function toBundle(classBytes: Uint8Array): Uint8Array {
 async function runSnippet(source: string, className: string): Promise<string> {
   await ensureRuntimeReady();
   const user = toBundle(compile(source));
-  const shim = shimBundle!;
-  const all = new Uint8Array(shim.length + user.length);
-  all.set(shim, 0);
-  all.set(user, shim.length);
-  return run_static(all, className, "run", "()Ljava/lang/String;");
+  return run_static(shimBundle!, user, className, "run", "()Ljava/lang/String;");
 }
 
 // ---------------------------------------------------------------------------

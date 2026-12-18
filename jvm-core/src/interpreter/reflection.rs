@@ -175,9 +175,7 @@ impl Vm {
 
     /// An array of class `element_class[]` holding `elements`.
     pub(super) fn reflect_array(&mut self, element_class: &str, elements: Vec<JRef>) -> Result<JRef, String> {
-        let element = self
-            .system_class_id(element_class)
-            .ok_or_else(|| self.vm_error("java/lang/NoClassDefFoundError", element_class.replace('/', ".")))?;
+        let element = self.core_class_id(element_class)?;
         let array_class = self.array_class_of(element);
         self.new_array_for_class_id(array_class, elements.into_iter().map(|e| JValue::Ref(Some(e))).collect())
     }

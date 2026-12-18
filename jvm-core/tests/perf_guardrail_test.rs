@@ -9,15 +9,8 @@ fn bench_bundle() -> &'static [u8] {
     include_bytes!("../../test-classes/bench-bundle.bin")
 }
 
-fn combined_bundle(shim: &[u8], app: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(shim.len() + app.len());
-    v.extend_from_slice(shim);
-    v.extend_from_slice(app);
-    v
-}
-
 fn run_bench_class(bundle: &[u8], class: &str) -> i32 {
-    let result = jvm_core::run_static_native(bundle, class, "run", "()I");
+    let result = jvm_core::run_static_native(shim_bundle(), bundle, class, "run", "()I");
     result
         .parse::<i32>()
         .unwrap_or_else(|e| panic!("unexpected bench result from {class}: {result:?} ({e})"))
@@ -43,7 +36,7 @@ fn assert_ratio(label: &str, numerator: Duration, denominator: Duration, max_rat
 
 #[test]
 fn utf16_perf_guardrails() {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     const ITERS: usize = 6;
 
     black_box(run_bench_class(&bundle, "BenchStringUtf16Ascii"));

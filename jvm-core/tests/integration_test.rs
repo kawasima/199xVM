@@ -50,7 +50,7 @@ fn pump_process_to_exit(
 
 fn run_jar_test(class: &str, method: &str, descriptor: &str) -> String {
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_bundle(&mut vm, shim_bundle());
+    jvm_core::load_boot_bundle(&mut vm, shim_bundle());
     vm.load_jar(test_jar()).expect("failed to load test JAR");
     let result = vm.invoke_static_threaded(class, method, descriptor, vec![]);
     vm.flush_printstreams();
@@ -284,6 +284,53 @@ fn access_controller_exception_wrapper_reaches_process_boundary() {
         .expect("expected uncaught PrivilegedActionException at process boundary");
     assert!(uncaught.contains("java/security/PrivilegedActionException"));
     assert!(uncaught.contains("java/io/IOException: boom"));
+}
+
+/// A JAR holding `phase9/Self.class`, a class that names itself as its
+/// superclass (see ClassCircularityTest).
+fn circular_main_jar() -> Vec<u8> {
+    use std::io::Write;
+    const SELF: [u8; 41] = [
+        0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x45, 0x00, 0x03, 0x01, 0x00, 0x0b, 0x70, 0x68, 0x61, 0x73, 0x65,
+        0x39, 0x2f, 0x53, 0x65, 0x6c, 0x66, 0x07, 0x00, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let mut jar = Vec::new();
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut jar));
+    writer.start_file("phase9/Self.class", zip::write::SimpleFileOptions::default()).unwrap();
+    writer.write_all(&SELF).unwrap();
+    writer.finish().unwrap();
+    jar
+}
+
+#[test]
+fn launcher_tells_a_main_class_that_fails_to_load_from_a_missing_main() {
+    let launch = |jars: &[&[u8]], main: &str| {
+        jvm_core::launch_classpath_main_native(
+            shim_bundle(),
+            &framed_jars(jars),
+            main,
+            &[],
+            jvm_core::StdioMode::Ignore,
+            jvm_core::StdioMode::Pipe,
+            jvm_core::StdioMode::Pipe,
+        )
+        .err()
+        .expect("launch fails")
+    };
+    assert_eq!(
+        launch(&[test_jar()], "NoSuchMain"),
+        "Error: Could not find or load main class NoSuchMain\nCaused by: java/lang/NoClassDefFoundError: NoSuchMain"
+    );
+    let circular = circular_main_jar();
+    assert_eq!(
+        launch(&[&circular], "phase9.Self"),
+        "Error: Could not find or load main class phase9.Self\nCaused by: java/lang/ClassCircularityError: phase9/Self"
+    );
+    assert_eq!(
+        launch(&[test_jar()], "ClassGetClassLoaderTest"),
+        "Method not found: ClassGetClassLoaderTest.main([Ljava/lang/String;)V"
+    );
 }
 
 #[test]
@@ -930,6 +977,13 @@ fn a_class_that_is_its_own_supertype_fails_with_class_circularity_error() {
 
 // Expected values from JDK 25.
 #[test]
+fn platform_classes_are_the_bootstrap_loaders() {
+    let result = run_jar_test("LoaderHierarchyTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "null,null,true,true,true,CNFE,CNFE,java.lang.Integer,LoaderHierarchyTest");
+}
+
+// Expected values from JDK 25.
+#[test]
 fn floating_point_text_follows_jdk_conversions() {
     let result = run_jar_test("FloatingPointTextTest", "run", "()Ljava/lang/String;");
     assert_eq!(
@@ -1370,7 +1424,7 @@ fn string_replace_char() {
 #[test]
 fn load_jar_and_run() {
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_bundle(&mut vm, shim_bundle());
+    jvm_core::load_boot_bundle(&mut vm, shim_bundle());
     let count = vm.load_jar(jar_loader_test_jar()).expect("load_jar failed");
     assert!(count > 0, "expected at least one class from JAR");
     let result = match vm.invoke_static_threaded(
@@ -1390,7 +1444,7 @@ fn load_jar_and_run() {
 #[test]
 fn load_jar_resource() {
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_bundle(&mut vm, shim_bundle());
+    jvm_core::load_boot_bundle(&mut vm, shim_bundle());
     vm.load_jar(jar_loader_test_jar()).expect("load_jar failed");
     assert!(vm.has_resource("resource.txt"), "resource.txt not found");
     assert!(!vm.resources.contains_key("resource.txt"),
@@ -1409,7 +1463,8 @@ fn jar_to_bundle_roundtrip() {
     let bundle = jvm_core::jar_to_bundle_native(jar_loader_test_jar());
     assert!(!bundle.is_empty(), "jar_to_bundle returned empty");
     let result = jvm_core::run_static_native(
-        &[shim_bundle(), &bundle].concat(),
+        shim_bundle(),
+        &bundle,
         "JarTestEntry",
         "run",
         "()Ljava/lang/String;",

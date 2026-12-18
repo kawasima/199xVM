@@ -45,7 +45,7 @@ impl JvmProcess {
         stderr: StdioMode,
     ) -> Result<Self, String> {
         let mut vm = Vm::new();
-        crate::load_bundle(&mut vm, shim_bundle);
+        crate::load_boot_bundle(&mut vm, shim_bundle);
         crate::load_jars(&mut vm, jar_data)
             .map_err(|e| format!("launchClasspathMain failed during classpath load: {e}"))?;
         vm.set_stdio_modes(stdin, stdout, stderr);
@@ -59,9 +59,13 @@ impl JvmProcess {
         let args_array = JObject::new_array("[Ljava/lang/String;", arg_values);
         let main_args = vec![JValue::Ref(Some(args_array))];
 
-        let main = vm
-            .find_method_by_name(main_class, "main", "([Ljava/lang/String;)V")
-            .ok_or_else(|| format!("Method not found: {main_class}.main([Ljava/lang/String;)V"))?;
+        // A main class that fails to load reports its error; one without
+        // `main` says so, as the java launcher does.
+        let main = match vm.find_method_by_name(main_class, "main", "([Ljava/lang/String;)V") {
+            Ok(Some(main)) => main,
+            Ok(None) => return Err(format!("Method not found: {main_class}.main([Ljava/lang/String;)V")),
+            Err(e) => return Err(format!("Error: Could not find or load main class {}\nCaused by: {e}", main_class.replace('/', "."))),
+        };
         Ok(Self { vm, exit: None, main: Some((main, main_args)) })
     }
 

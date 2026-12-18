@@ -1646,6 +1646,8 @@ public class JvmInterfaceDefault implements Describable {
     let shimBundleReady = false;
     let shimBundleLoadError = null;
     let jvmModule = null;
+    // Library classes (JARs), which the system loader defines; the shim is
+    // the bootstrap loader's, passed to run_static on its own.
     let classBundle = null;
     let shimBundleBytes = null;
     let clojureRuntimeJarsPromise = null;
@@ -1691,15 +1693,14 @@ public class JvmInterfaceDefault implements Describable {
         shimBundleBytes = new Uint8Array(await shimResp.arrayBuffer());
         shimBundleReady = true;
         shimBundleLoadError = null;
-        classBundle = shimBundleBytes;
-        const classMetas = parseBundleMeta(classBundle);
+        const classMetas = parseBundleMeta(shimBundleBytes);
         setKnownClassOwners(classMetas.map((meta) => meta.name));
         const registry = buildMethodRegistry(classMetas);
         setMethodRegistry(registry);
         setClassInfo(buildClassInfo(classMetas));
         const methodCount = Object.keys(registry).length;
         refreshRunReadiness();
-        log("info", `Shim bundle loaded: ${classBundle.byteLength}B — ${methodCount} methods from ${classMetas.length} classes`);
+        log("info", `Shim bundle loaded: ${shimBundleBytes.byteLength}B — ${methodCount} methods from ${classMetas.length} classes`);
       } catch (e) {
         shimBundleReady = false;
         shimBundleLoadError = e;
@@ -1981,7 +1982,7 @@ public class JvmInterfaceDefault implements Describable {
       console.log = (...args) => { captured.push(args.join(" ")); };
       console.error = (...args) => { captured.push("[err] " + args.join(" ")); };
       try {
-        const result = jvmModule.run_static(bundle, className, method, descriptor);
+        const result = jvmModule.run_static(shimBundleBytes, bundle, className, method, descriptor);
         // Flush captured console output to UI
         for (const line of captured) {
           if (line.startsWith("[err] ")) {
