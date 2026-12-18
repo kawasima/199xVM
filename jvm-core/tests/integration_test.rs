@@ -587,6 +587,30 @@ fn invokespecial_uses_resolved_declaring_owner_for_custom_loader_classes() {
 }
 
 #[test]
+fn selection_prefers_subinterface_default_over_superclass_interface_default() {
+    let result = run_jar_test("MemberSelectionTest", "superclassInterfaceOrder", "()Ljava/lang/String;");
+    assert_eq!(result, "J");
+}
+
+#[test]
+fn selection_does_not_run_reabstracted_default_method() {
+    let result = run_jar_test("MemberSelectionTest", "reabstractedDefault", "()Ljava/lang/String;");
+    assert_eq!(result, "java.lang.AbstractMethodError");
+}
+
+#[test]
+fn selection_rejects_conflicting_default_methods() {
+    let result = run_jar_test("MemberSelectionTest", "conflictingDefaults", "()Ljava/lang/String;");
+    assert_eq!(result, "java.lang.IncompatibleClassChangeError");
+}
+
+#[test]
+fn invokespecial_to_native_super_method_does_not_reselect_from_receiver() {
+    let result = run_jar_test("MemberSelectionTest", "superCallToNative", "()Ljava/lang/String;");
+    assert_eq!(result, "ok");
+}
+
+#[test]
 fn failed_symbolic_class_resolution_repeats_same_error_family() {
     let result = run_jar_test(
         "RepeatedResolutionFailureTest",

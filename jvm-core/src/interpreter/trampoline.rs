@@ -665,6 +665,11 @@ impl Vm {
         let desc = resolved.as_str();
 
         if !self.method_exists(&resolve_class, method_name, desc) {
+            if let Some(class_id) = self.class_id_for_name(&resolve_class) {
+                if let Some(err) = self.method_selection_conflict(class_id, method_name, desc) {
+                    return Err(err);
+                }
+            }
             return Ok(None);
         }
 
@@ -850,11 +855,11 @@ impl Vm {
         args: &[JValue],
         push_return: bool,
     ) -> Result<Option<FrameInfo>, String> {
-        let Some(info) = self.resolve_method_exec_info_for_class_id(
+        let Some(info) = self.select_method_exec_info_for_class_id(
             class_id,
             method_name,
             call_descriptor,
-        ) else {
+        )? else {
             return Ok(None);
         };
         if info.access_flags & 0x0400 != 0 {

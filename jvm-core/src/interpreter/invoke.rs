@@ -86,29 +86,44 @@ impl Vm {
         descriptor: &str,
         args: Vec<JValue>,
     ) -> Result<JValue, String> {
-        match self.build_special_frame_inner(this.clone(), None, class_name, method_name, descriptor, args.clone(), true)? {
+        // invokespecial runs `class_name`'s method, so look it up from that class,
+        // never from the receiver's runtime class.
+        let owner_class_id = self.class_id_for_name(class_name);
+        match self.build_special_frame_inner(this.clone(), owner_class_id, class_name, method_name, descriptor, args.clone(), true)? {
             Some(fi) => {
                 let frame_owner = fi.frame_owner.clone();
                 let mut call_stack = vec![fi];
                 self.run_trampoline(&mut call_stack)
                     .map_err(|e| format!("{e}\n  at {frame_owner}"))
             }
-            None => {
-                // Native fallback.
-                let resolved = if self.method_exists(class_name, method_name, descriptor) {
-                    descriptor.to_owned()
-                } else {
-                    self.find_method_real_descriptor(class_name, method_name, descriptor)
-                        .unwrap_or_else(|| descriptor.to_owned())
-                };
-                let desc = resolved.as_str();
-                if let Some(v) = self.native_virtual(&this, class_name, method_name, desc, &args) {
-                    if let Some(err) = self.pending_exception_err() { return Err(err); }
-                    return Ok(v);
-                }
-                Err(format!("Special method not found: {class_name}.{method_name}{desc}"))
-            }
+            None => self.invoke_special_native(this, class_name, method_name, descriptor, args),
         }
+    }
+
+    /// Run the native implementation that `class_name` provides for an
+    /// invokespecial target. It never re-selects from the receiver's runtime
+    /// class: invokespecial must run the resolved owner's method even when a
+    /// subclass overrides it.
+    pub(super) fn invoke_special_native(
+        &mut self,
+        this: JRef,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+        args: Vec<JValue>,
+    ) -> Result<JValue, String> {
+        let resolved = if self.method_exists(class_name, method_name, descriptor) {
+            descriptor.to_owned()
+        } else {
+            self.find_method_real_descriptor(class_name, method_name, descriptor)
+                .unwrap_or_else(|| descriptor.to_owned())
+        };
+        let desc = resolved.as_str();
+        if let Some(v) = self.native_virtual(&this, class_name, method_name, desc, &args) {
+            if let Some(err) = self.pending_exception_err() { return Err(err); }
+            return Ok(v);
+        }
+        Err(format!("Special method not found: {class_name}.{method_name}{desc}"))
     }
 
     /// Execute an instance method (virtual dispatch).
@@ -216,7 +231,9 @@ impl Vm {
                         return Err("Lambda invoke_virtual: missing receiver argument".to_owned());
                     }
                     let recv = full_args.remove(0);
+                    let direct = self.lambda_impl_is_direct(&impl_class, &impl_method, &impl_desc, ref_kind);
                     match recv {
+                        JValue::Ref(Some(r)) if direct => self.invoke_special(r, &impl_class, &impl_method, &impl_desc, full_args),
                         JValue::Ref(Some(r)) => self.invoke_virtual(r, &impl_class, &impl_method, &impl_desc, full_args),
                         _ => Err(format!("Lambda invoke_virtual: expected Ref for this, got {recv:?}")),
                     }
@@ -262,6 +279,22 @@ impl Vm {
                 Err(format!("Virtual method not found: {resolve_class}.{method_name}{desc} (runtime={runtime_class})"))
             }
         }
+    }
+
+    /// Whether a lambda's instance implementation method runs without virtual
+    /// selection: `REF_invokeSpecial`, or a private method (private methods are
+    /// not inherited, so the resolved method is the one that runs).
+    pub(in crate::interpreter) fn lambda_impl_is_direct(
+        &mut self,
+        impl_class: &str,
+        impl_method: &str,
+        impl_desc: &str,
+        ref_kind: u8,
+    ) -> bool {
+        ref_kind == 7
+            || self
+                .find_method_flags(impl_class, impl_method, impl_desc)
+                .is_some_and(|flags| flags & 0x0002 != 0)
     }
 
     pub(in crate::interpreter) fn adapt_lambda_return(

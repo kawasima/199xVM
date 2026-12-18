@@ -67,12 +67,29 @@ pub(super) struct ResolvedFieldTarget {
 }
 
 /// Loader-aware method resolution result for bytecode Methodref entries.
+#[derive(Clone)]
 pub(super) struct ResolvedMethodTarget {
     pub owner_class_id: ClassId,
     pub owner_class: String,
     pub name: String,
     pub descriptor: String,
     pub access_flags: u16,
+}
+
+/// Whether a method lookup implements resolution (JVMS 5.4.3.3) or
+/// selection (JVMS 5.4.6).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum MethodLookupMode {
+    Resolve,
+    Select,
+}
+
+#[derive(Clone)]
+pub(super) enum MethodLookup {
+    Found(ResolvedMethodTarget),
+    /// Two or more non-abstract maximally-specific superinterface methods.
+    Conflict(Vec<ResolvedMethodTarget>),
+    NotFound,
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -551,6 +568,11 @@ pub struct Vm {
     /// Loader-scoped bytecode storage for classes whose plain binary name is not
     /// enough to identify the defining class.
     pub(in crate::interpreter) classes_by_id: HashMap<ClassId, LazyClass>,
+    /// ClassId of the class whose bytes occupy `classes[name]`, so name-keyed
+    /// lookups keep the identity of the class they actually found.
+    class_ids_by_name: HashMap<String, ClassId>,
+    /// Positive method lookup results keyed by loader-scoped class identity.
+    method_lookup_cache: HashMap<(ClassId, String, String, MethodLookupMode), MethodLookup>,
     /// Loader-owned class identity records for defining and initiating loaders.
     class_identities: ClassIdentityRegistry,
     /// Java ClassLoader object identity to VM LoaderId side table.
@@ -614,6 +636,8 @@ impl Vm {
         Vm {
             classes: HashMap::new(),
             classes_by_id: HashMap::new(),
+            class_ids_by_name: HashMap::new(),
+            method_lookup_cache: HashMap::new(),
             class_identities: ClassIdentityRegistry::new(),
             classloader_ids: HashMap::new(),
             classloader_objects: HashMap::new(),
@@ -1105,7 +1129,10 @@ impl Vm {
         let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
         let class_id = self.register_defined_class(defining_loader, name.clone());
         self.record_initiating_loader(defining_loader, name.clone(), class_id);
+        // A redefinition can replace the bytes behind an existing ClassId.
+        self.method_lookup_cache.clear();
         self.classes_by_id.insert(class_id, LazyClass::Ready(class_file.clone()));
+        self.class_ids_by_name.insert(name.clone(), class_id);
         self.classes.insert(name, LazyClass::Ready(class_file));
     }
 
@@ -1127,7 +1154,10 @@ impl Vm {
         self.classes_by_id
             .entry(class_id)
             .or_insert_with(|| LazyClass::PendingBytes(bytes.clone()));
-        self.classes.entry(name).or_insert(LazyClass::PendingBytes(bytes));
+        if !self.classes.contains_key(&name) {
+            self.class_ids_by_name.insert(name.clone(), class_id);
+            self.classes.insert(name, LazyClass::PendingBytes(bytes));
+        }
         class_id
     }
 
@@ -1137,7 +1167,10 @@ impl Vm {
         self.classes_by_id
             .entry(class_id)
             .or_insert_with(|| LazyClass::PendingJarEntry(entry.clone()));
-        self.classes.entry(name).or_insert(LazyClass::PendingJarEntry(entry));
+        if !self.classes.contains_key(&name) {
+            self.class_ids_by_name.insert(name.clone(), class_id);
+            self.classes.insert(name, LazyClass::PendingJarEntry(entry));
+        }
     }
 
     /// Load classes and resources from a JAR (ZIP) byte array.
@@ -1996,32 +2029,109 @@ impl Vm {
         None
     }
 
+    /// Method resolution for a `Methodref` whose symbolic class is a class
+    /// (JVMS 5.4.3.3).
     pub(super) fn find_method_owner_by_class_id(
         &mut self,
         class_id: ClassId,
         method_name: &str,
         descriptor: &str,
     ) -> Option<ResolvedMethodTarget> {
-        if let Some(target) = self.declared_method_by_class_id(class_id, method_name, descriptor) {
-            return Some(target);
+        match self.lookup_method(class_id, method_name, descriptor, MethodLookupMode::Resolve) {
+            MethodLookup::Found(target) => Some(target),
+            MethodLookup::Conflict(_) | MethodLookup::NotFound => None,
         }
-        let class = self.get_class_by_id(class_id)?;
-        let cp = Rc::clone(&class.constant_pool.entries);
-        let super_class = class.super_class;
-
-        if super_class != 0 {
-            if let Ok(super_id) = self.resolve_symbolic_class(class_id, &cp, super_class) {
-                if let Some(target) =
-                    self.find_method_owner_by_class_id(super_id, method_name, descriptor)
-                {
-                    return Some(target);
-                }
-            }
-        }
-        let candidates = self.superinterface_method_candidates(class_id, method_name, descriptor);
-        self.choose_superinterface_method_candidate(candidates)
     }
 
+    /// Method selection for virtual, interface and special dispatch starting at
+    /// `class_id` (JVMS 5.4.6). `Conflict` means more than one maximally-specific
+    /// default method applies, which must raise `IncompatibleClassChangeError`.
+    pub(super) fn select_method_by_class_id(
+        &mut self,
+        class_id: ClassId,
+        method_name: &str,
+        descriptor: &str,
+    ) -> MethodLookup {
+        self.lookup_method(class_id, method_name, descriptor, MethodLookupMode::Select)
+    }
+
+    /// Shared lookup for resolution and selection:
+    ///
+    /// 1. the methods declared by C and then by each superclass of C;
+    /// 2. otherwise the maximally-specific superinterface methods of C, gathered
+    ///    from the superinterfaces of C and of all its superclasses.
+    ///
+    /// Step 2 only runs after the whole superclass chain has been searched, so a
+    /// default method inherited through a superclass's interface never hides a
+    /// more specific one declared by a subinterface that C implements.
+    fn lookup_method(
+        &mut self,
+        class_id: ClassId,
+        method_name: &str,
+        descriptor: &str,
+        mode: MethodLookupMode,
+    ) -> MethodLookup {
+        let cache_key = (class_id, method_name.to_owned(), descriptor.to_owned(), mode);
+        if let Some(cached) = self.method_lookup_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let result = self.lookup_method_uncached(class_id, method_name, descriptor, mode);
+        // Negative results are not cached: a superclass or superinterface that
+        // failed to resolve may be defined later.
+        if !matches!(result, MethodLookup::NotFound) {
+            self.method_lookup_cache.insert(cache_key, result.clone());
+        }
+        result
+    }
+
+    fn lookup_method_uncached(
+        &mut self,
+        class_id: ClassId,
+        method_name: &str,
+        descriptor: &str,
+        mode: MethodLookupMode,
+    ) -> MethodLookup {
+        let mut chain = Vec::new();
+        let mut current = Some(class_id);
+        while let Some(id) = current {
+            if chain.contains(&id) {
+                break;
+            }
+            if let Some(target) = self.declared_method_by_class_id(id, method_name, descriptor) {
+                return MethodLookup::Found(target);
+            }
+            chain.push(id);
+            current = self.superclass_id(id);
+        }
+
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        for id in chain {
+            for interface_id in self.direct_interface_ids(id) {
+                self.collect_interface_method_candidates(
+                    interface_id,
+                    method_name,
+                    descriptor,
+                    &mut seen,
+                    &mut candidates,
+                );
+            }
+        }
+        self.choose_superinterface_method_candidate(candidates, mode)
+    }
+
+    fn superclass_id(&mut self, class_id: ClassId) -> Option<ClassId> {
+        self.ensure_class_ready_by_id(class_id);
+        let class = self.get_class_by_id(class_id)?;
+        if class.super_class == 0 {
+            return None;
+        }
+        let super_class = class.super_class;
+        let cp = Rc::clone(&class.constant_pool.entries);
+        self.resolve_symbolic_class(class_id, &cp, super_class).ok()
+    }
+
+    /// Interface method resolution for an `InterfaceMethodref` (JVMS 5.4.3.4).
     fn find_interface_method_owner_by_class_id(
         &mut self,
         interface_id: ClassId,
@@ -2039,32 +2149,58 @@ impl Vm {
 
         let candidates =
             self.superinterface_method_candidates(interface_id, method_name, descriptor);
-        self.choose_superinterface_method_candidate(candidates)
+        match self.choose_superinterface_method_candidate(candidates, MethodLookupMode::Resolve) {
+            MethodLookup::Found(target) => Some(target),
+            MethodLookup::Conflict(_) | MethodLookup::NotFound => None,
+        }
     }
 
+    /// Choose among superinterface methods. Only maximally-specific candidates
+    /// (those not overridden by a candidate from a subinterface) are eligible.
+    ///
+    /// Exactly one non-abstract maximally-specific method is chosen in both
+    /// modes. Otherwise resolution may pick any maximally-specific method
+    /// (JVMS 5.4.3.3 step 3), so an abstract one is returned and dispatch raises
+    /// `AbstractMethodError`; selection reports two or more non-abstract
+    /// candidates as a conflict.
     fn choose_superinterface_method_candidate(
         &mut self,
         candidates: Vec<ResolvedMethodTarget>,
-    ) -> Option<ResolvedMethodTarget> {
-        let mut concrete_maximally_specific_index = None;
-        let mut concrete_maximally_specific_count = 0;
+        mode: MethodLookupMode,
+    ) -> MethodLookup {
+        let mut maximally_specific = Vec::new();
         for (index, candidate) in candidates.iter().enumerate() {
             let shadowed_by_subinterface = candidates.iter().any(|other| {
                 other.owner_class_id != candidate.owner_class_id
                     && self.interface_extends_by_id(other.owner_class_id, candidate.owner_class_id)
             });
-            if !shadowed_by_subinterface && candidate.access_flags & ACC_ABSTRACT == 0 {
-                concrete_maximally_specific_count += 1;
-                concrete_maximally_specific_index.get_or_insert(index);
+            if !shadowed_by_subinterface {
+                maximally_specific.push(index);
             }
         }
-        if concrete_maximally_specific_count == 1 {
-            if let Some(index) = concrete_maximally_specific_index {
-                return candidates.into_iter().nth(index);
+        let concrete: Vec<usize> = maximally_specific
+            .iter()
+            .copied()
+            .filter(|&index| candidates[index].access_flags & ACC_ABSTRACT == 0)
+            .collect();
+        let chosen = match concrete.len() {
+            1 => concrete[0],
+            0 => match maximally_specific.first() {
+                Some(&index) => index,
+                None => return MethodLookup::NotFound,
+            },
+            _ if mode == MethodLookupMode::Resolve => concrete[0],
+            _ => {
+                let mut candidates = candidates;
+                let conflicting = concrete
+                    .iter()
+                    .rev()
+                    .map(|&index| candidates.swap_remove(index))
+                    .collect();
+                return MethodLookup::Conflict(conflicting);
             }
-        }
-
-        candidates.into_iter().next()
+        };
+        MethodLookup::Found(candidates.into_iter().nth(chosen).expect("candidate index"))
     }
 
     fn declared_method_by_class_id(
@@ -2300,9 +2436,7 @@ impl Vm {
         let bootstrap_methods = class.attributes.iter().find_map(|a| {
             if let Attribute::BootstrapMethods(bms) = a { Some(bms.clone()) } else { None }
         }).unwrap_or_default();
-        let class_id = self
-            .class_id_for_defined(LoaderId::SYSTEM, &class_name_out)
-            .or_else(|| self.class_id_for_defined(LoaderId::BOOTSTRAP, &class_name_out));
+        let class_id = self.class_id_for_name(&owner);
         Some(MethodExecInfo {
             class_id,
             class_name: class_name_out,
@@ -2318,6 +2452,8 @@ impl Vm {
         })
     }
 
+    /// Exec info for the method that resolution (JVMS 5.4.3.3) finds from
+    /// `class_id`. Use for invokestatic and reflection on a known owner.
     pub(super) fn resolve_method_exec_info_for_class_id(
         &mut self,
         class_id: ClassId,
@@ -2325,6 +2461,35 @@ impl Vm {
         descriptor: &str,
     ) -> Option<MethodExecInfo> {
         let owner = self.find_method_owner_by_class_id(class_id, method_name, descriptor)?;
+        self.method_exec_info_for_target(owner, method_name, descriptor)
+    }
+
+    /// Exec info for the method that selection (JVMS 5.4.6) finds from
+    /// `class_id`. Conflicting default methods raise
+    /// `IncompatibleClassChangeError`.
+    pub(super) fn select_method_exec_info_for_class_id(
+        &mut self,
+        class_id: ClassId,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Result<Option<MethodExecInfo>, String> {
+        match self.select_method_by_class_id(class_id, method_name, descriptor) {
+            MethodLookup::Found(owner) => {
+                Ok(self.method_exec_info_for_target(owner, method_name, descriptor))
+            }
+            MethodLookup::Conflict(_) => Err(self
+                .method_selection_conflict(class_id, method_name, descriptor)
+                .expect("cached conflict")),
+            MethodLookup::NotFound => Ok(None),
+        }
+    }
+
+    fn method_exec_info_for_target(
+        &mut self,
+        owner: ResolvedMethodTarget,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<MethodExecInfo> {
         self.ensure_class_ready_by_id(owner.owner_class_id);
         let class = self.get_class_by_id(owner.owner_class_id)?;
         let method_idx = class.methods.iter().position(|m| {
@@ -2360,8 +2525,17 @@ impl Vm {
         })
     }
 
-    /// Find the name of the class that owns a given method (super-chain walk).
-    /// Returns the canonical class name, or `None` if not found.
+    /// ClassId of the class stored under `name` in the name-keyed class table.
+    /// Name-based dispatch paths use it so that they search the hierarchy of the
+    /// class they actually found, whichever loader defined it.
+    pub(in crate::interpreter) fn class_id_for_name(&self, name: &str) -> Option<ClassId> {
+        self.class_ids_by_name.get(name).copied()
+    }
+
+    /// Find the name of the class that owns a given method, using method
+    /// selection (JVMS 5.4.6) from the named class.
+    /// Returns `None` when no method applies or when maximally-specific default
+    /// methods conflict; [`Self::method_selection_conflict`] tells them apart.
     fn find_method_owner(
         &mut self,
         class_name: &str,
@@ -2369,30 +2543,34 @@ impl Vm {
         descriptor: &str,
     ) -> Option<String> {
         self.ensure_class_ready(class_name);
-        let class = self.get_class(class_name)?;
-        for m in &class.methods {
-            let n = class.constant_pool.utf8(m.name_index);
-            let d = class.constant_pool.utf8(m.descriptor_index);
-            if n == method_name && d == descriptor {
-                return Some(class.constant_pool.class_name(class.this_class).to_owned());
-            }
+        let class_id = self.class_id_for_name(class_name)?;
+        match self.select_method_by_class_id(class_id, method_name, descriptor) {
+            MethodLookup::Found(target) => Some(target.owner_class),
+            MethodLookup::Conflict(_) | MethodLookup::NotFound => None,
         }
-        // Resolve names while holding the borrow; allocation is skipped on the fast path.
-        let super_name: Option<String> = if class.super_class != 0 {
-            Some(class.constant_pool.class_name(class.super_class).to_owned())
-        } else {
-            None
+    }
+
+    /// If selecting `method_name` from the named class finds two or more
+    /// non-abstract maximally-specific default methods, set a pending
+    /// `IncompatibleClassChangeError` and return it as an error string.
+    pub(in crate::interpreter) fn method_selection_conflict(
+        &mut self,
+        class_id: ClassId,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<String> {
+        let MethodLookup::Conflict(candidates) =
+            self.select_method_by_class_id(class_id, method_name, descriptor)
+        else {
+            return None;
         };
-        // borrow on `class` ends here
-        if let Some(super_name) = super_name {
-            if let Some(owner) = self.find_method_owner(&super_name, method_name, descriptor) {
-                return Some(owner);
-            }
-        }
-        let class_id = self.loaded_class_id_by_name(class_name)?;
-        let candidates = self.superinterface_method_candidates(class_id, method_name, descriptor);
-        self.choose_superinterface_method_candidate(candidates)
-            .map(|target| target.owner_class)
+        let owners: Vec<String> = candidates.iter().map(|c| c.owner_class.clone()).collect();
+        let detail = format!(
+            "conflicting default methods: {method_name}{descriptor} in {}",
+            owners.join(", ")
+        );
+        self.throw_incompatible_class_change_error(&detail);
+        Some(format!("java/lang/IncompatibleClassChangeError: {detail}"))
     }
 
     /// Returns `true` if the named method exists in the class hierarchy.

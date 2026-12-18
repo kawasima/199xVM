@@ -428,13 +428,27 @@ impl Vm {
                         Ok(None)
                     }
                     None => {
-                        let result = self.invoke_special(
-                            r,
-                            resolved_class_name,
-                            resolved_method_name,
-                            resolved_descriptor,
-                            args,
-                        )?;
+                        // A resolved target without bytecode is native: run the
+                        // owner's implementation. invoke_special would select again
+                        // from the runtime class and could re-enter the override
+                        // that made this super call.
+                        let result = if resolved_target.is_some() {
+                            self.invoke_special_native(
+                                r,
+                                resolved_class_name,
+                                resolved_method_name,
+                                resolved_descriptor,
+                                args,
+                            )?
+                        } else {
+                            self.invoke_special(
+                                r,
+                                resolved_class_name,
+                                resolved_method_name,
+                                resolved_descriptor,
+                                args,
+                            )?
+                        };
                         if !matches!(result, JValue::Void) {
                             frame.stack.push(result);
                         }
@@ -576,7 +590,14 @@ impl Vm {
                 return Err("Lambda SAM dispatch: missing receiver argument".to_owned());
             }
             let recv = full_args.remove(0);
+            let direct = self.lambda_impl_is_direct(&impl_class, &impl_method, &impl_desc, ref_kind);
             match recv {
+                JValue::Ref(Some(recv_ref)) if direct => {
+                    let owner_class_id = self.class_id_for_name(&impl_class);
+                    self.build_special_frame_inner(
+                        recv_ref, owner_class_id, &impl_class, &impl_method, &impl_desc, full_args, push_return,
+                    )
+                }
                 JValue::Ref(Some(recv_ref)) => {
                     self.build_virtual_frame_inner(
                         recv_ref, &impl_class, &impl_method, &impl_desc, full_args, push_return,
