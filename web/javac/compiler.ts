@@ -2403,7 +2403,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
       for (let i = 0; i < capturedTypes.length; i++) {
         compileExpr(ctx, emitter, needsThisCapture && i === 0 ? ({ kind: "this" } as Expr) : ({ kind: "ident", name: captures[needsThisCapture ? i - 1 : i].name } as Expr));
       }
-      const invokedDesc = "(" + capturedTypes.map(typeToDescriptor).join("") + ")" + typeToDescriptor(expectedType);
+      const invokedDesc = "(" + capturedTypes.map(typeToDescriptor).join("") + ")L" + fn.iface + ";";
       const samDescriptor = "(" + sig.params.map(typeToDescriptor).join("") + ")" + typeToDescriptor(sig.returnType);
       ctx.lambdaBootstraps.push({
         samDescriptor,
@@ -2467,7 +2467,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
         };
         ctx.generatedMethods.push(ctorMethod);
         const implDescCtor = methodDescriptor(ctorMethod.params, ctorMethod.returnType);
-        const invokedDescriptorCtor = "()" + typeToDescriptor(expectedType);
+        const invokedDescriptorCtor = "()L" + fn.iface + ";";
         const samDescriptorCtor = "(" + sig.params.map(typeToDescriptor).join("") + ")" + typeToDescriptor(sig.returnType);
         ctx.lambdaBootstraps.push({
           samDescriptor: samDescriptorCtor,
@@ -2543,7 +2543,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
         }
       }
 
-      const invokedDescriptor = "(" + captureTypes.map(typeToDescriptor).join("") + ")" + typeToDescriptor(expectedType);
+      const invokedDescriptor = "(" + captureTypes.map(typeToDescriptor).join("") + ")L" + fn.iface + ";";
       const samDescriptor = "(" + sig.params.map(typeToDescriptor).join("") + ")" + typeToDescriptor(sig.returnType);
       ctx.lambdaBootstraps.push({
         samDescriptor,
@@ -4759,6 +4759,13 @@ function flattenClasses(decls: ClassDecl[]): ClassDecl[] {
 export function compile(source: string, implicitClassName?: string): Uint8Array {
   const tokens = lex(source);
   const classDecls = flattenClasses(parseAll(tokens, implicitClassName));
+  // The class file names each direct supertype by its internal name (JVMS 4.1),
+  // which the VM resolves when it loads the class.
+  const declsByName = new Map(classDecls.map(cd => [cd.name, cd]));
+  for (const cd of classDecls) {
+    cd.superClass = resolveClassNameInDecl(cd, declsByName, cd.superClass);
+    if (cd.interfaces) cd.interfaces = cd.interfaces.map(name => resolveClassNameInDecl(cd, declsByName, name));
+  }
   if (classDecls.length === 1) {
     return generateClassFile(classDecls[0], classDecls);
   }
