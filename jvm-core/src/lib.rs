@@ -5,6 +5,7 @@
 //! receiving the string representation of the return value.
 
 mod class_file;
+mod class_writer;
 pub mod heap;
 pub mod interpreter;
 

@@ -2020,25 +2020,6 @@ impl super::Vm {
                     NativePayload::LongArray(v) => NativePayload::LongArray(v.clone()),
                     NativePayload::PrintStream(is_err) => NativePayload::PrintStream(*is_err),
                     NativePayload::ProcessPipeInputStream => NativePayload::ProcessPipeInputStream,
-                    NativePayload::Lambda(f) => NativePayload::Lambda(f.clone()),
-                    NativePayload::BytecodeLambda {
-                        sam_method,
-                        sam_desc,
-                        impl_class,
-                        impl_method,
-                        impl_desc,
-                        ref_kind,
-                        captured,
-                    } =>
-                        NativePayload::BytecodeLambda {
-                            sam_method: sam_method.clone(),
-                            sam_desc: sam_desc.clone(),
-                            impl_class: impl_class.clone(),
-                            impl_method: impl_method.clone(),
-                            impl_desc: impl_desc.clone(),
-                            ref_kind: *ref_kind,
-                            captured: captured.clone(),
-                        },
                     NativePayload::RecordMethod { method, class_simple_name, component_names, getters } =>
                         NativePayload::RecordMethod {
                             method: method.clone(),

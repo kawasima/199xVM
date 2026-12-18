@@ -838,6 +838,16 @@ fn thread_start_join_basic() {
 }
 
 #[test]
+fn lambda_is_an_instance_of_a_class_implementing_its_interface() {
+    let result = run_jar_test("LambdaClassTest", "run", "()Ljava/lang/String;");
+    // Same output as JDK 25 on the host.
+    assert_eq!(
+        result,
+        "true,false,s,true;50;6,8,10,12,7;1099511627776/1.5/x;hi a,hi b,yo c,0;true,false"
+    );
+}
+
+#[test]
 fn inheritable_thread_local_values_follow_the_creating_thread() {
     let result = run_jar_test(
         "InheritableThreadLocalTest",

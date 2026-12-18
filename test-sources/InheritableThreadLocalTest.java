@@ -12,12 +12,7 @@ public class InheritableThreadLocalTest {
 
     static final InheritableThreadLocal<String> inherited = new InheritableThreadLocal<>();
     static final ThreadLocal<String> plain = new ThreadLocal<>();
-    static final ThreadLocal<String> initial = new ThreadLocal<String>() {
-        @Override
-        protected String initialValue() {
-            return "init";
-        }
-    };
+    static final ThreadLocal<String> initial = ThreadLocal.withInitial(() -> "init");
     static final InheritableThreadLocal<String> removed = new InheritableThreadLocal<>();
     static final InheritableThreadLocal<Integer> counted = new InheritableThreadLocal<Integer>() {
         @Override

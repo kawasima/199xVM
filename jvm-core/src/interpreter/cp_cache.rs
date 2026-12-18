@@ -9,6 +9,8 @@ pub(crate) type ResolvedFieldEntry = Rc<super::ResolvedFieldTarget>;
 pub(crate) enum CpCacheEntry {
     Method(Rc<super::Method>),
     Field(ResolvedFieldEntry),
+    /// The class `LambdaMetafactory` defined for an invokedynamic call site.
+    Class(super::class_identity::ClassId),
 }
 
 /// Per-constant-pool cache, indexed by cp entry index.

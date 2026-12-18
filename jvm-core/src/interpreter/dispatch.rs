@@ -20,10 +20,6 @@ fn push_java_string_value(out: &mut Vec<u16>, value: &JavaStringValue) {
 
 /// A receiver whose invoked method the VM implements itself.
 pub(super) enum SpecialReceiver {
-    /// A Rust closure standing in for any interface method.
-    Closure(Rc<dyn Fn(Vec<JValue>) -> JValue>),
-    /// The SAM method of a lambda created by `LambdaMetafactory`.
-    Lambda { impl_class: String, impl_method: String, impl_desc: String, ref_kind: u8, captured: Vec<JValue> },
     /// toString, equals or hashCode created by `ObjectMethods`.
     Record,
 }
@@ -86,8 +82,8 @@ impl Vm {
         self.require_instance_method(&resolved, opcode)?;
         let args = pop_args(frame, resolved.param_types.len());
         let this = pop_receiver(frame, opcode, &resolved)?;
-        let invoked = match self.special_receiver(&this, &resolved.name, &resolved.descriptor) {
-            Some(receiver) => self.invoke_special_receiver(receiver, &this, &resolved.descriptor, args, resolved.returns_value)?,
+        let invoked = match self.special_receiver(&this, &resolved.name) {
+            Some(receiver) => self.invoke_special_receiver(receiver, &this, args)?,
             None => {
                 let selected = self.select_for_receiver(&this, &resolved)?;
                 self.invoke_method(&selected, Some(this), args, resolved.returns_value)?
@@ -136,21 +132,9 @@ impl Vm {
     }
 
     /// Receivers whose methods the VM implements itself, matched by the name
-    /// and arity of the invoked method.
-    pub(super) fn special_receiver(&self, this: &JRef, name: &str, descriptor: &str) -> Option<SpecialReceiver> {
+    /// of the invoked method.
+    pub(super) fn special_receiver(&self, this: &JRef, name: &str) -> Option<SpecialReceiver> {
         match &this.borrow().native {
-            NativePayload::Lambda(f) => Some(SpecialReceiver::Closure(Rc::clone(f))),
-            NativePayload::BytecodeLambda { sam_method, sam_desc, impl_class, impl_method, impl_desc, ref_kind, captured }
-                if sam_method == name && count_args(sam_desc) == count_args(descriptor) =>
-            {
-                Some(SpecialReceiver::Lambda {
-                    impl_class: impl_class.clone(),
-                    impl_method: impl_method.clone(),
-                    impl_desc: impl_desc.clone(),
-                    ref_kind: *ref_kind,
-                    captured: captured.clone(),
-                })
-            }
             NativePayload::RecordMethod { method, .. } if method == name => Some(SpecialReceiver::Record),
             _ => None,
         }
@@ -160,56 +144,10 @@ impl Vm {
         &mut self,
         receiver: SpecialReceiver,
         this: &JRef,
-        call_desc: &str,
         args: Vec<JValue>,
-        push_return: bool,
     ) -> Result<Invoked, String> {
         match receiver {
-            SpecialReceiver::Closure(f) => Ok(Invoked::Returned(f(args))),
             SpecialReceiver::Record => self.invoke_record_method(this, args).map(Invoked::Returned),
-            SpecialReceiver::Lambda { impl_class, impl_method, impl_desc, ref_kind, captured } => {
-                let mut full_args = captured;
-                full_args.extend(args);
-                let target = self.find_method_by_name(&impl_class, &impl_method, &impl_desc).ok_or_else(|| {
-                    format!("java/lang/NoSuchMethodError: {impl_class}.{impl_method}{impl_desc}")
-                })?;
-                let invoked = match ref_kind {
-                    // REF_newInvokeSpecial: a constructor reference such as Age::new.
-                    8 => {
-                        self.ensure_class_init(&impl_class)?;
-                        let obj = JObject::new(impl_class.as_str());
-                        obj.borrow_mut().class_id = Some(target.class_id);
-                        let init = self.invoke_method(&target, Some(Rc::clone(&obj)), full_args, false)?;
-                        self.complete_invocation(init)?;
-                        return Ok(Invoked::Returned(JValue::Ref(Some(obj))));
-                    }
-                    // REF_invokeVirtual, REF_invokeSpecial, REF_invokeInterface.
-                    5 | 7 | 9 => {
-                        if full_args.is_empty() {
-                            return Err("Lambda SAM dispatch: missing receiver argument".to_owned());
-                        }
-                        let recv = match full_args.remove(0) {
-                            JValue::Ref(Some(recv)) => recv,
-                            other => return Err(format!("Lambda SAM dispatch: expected Ref for receiver, got {other:?}")),
-                        };
-                        let method = if ref_kind == 7 { target } else { self.select_for_receiver(&recv, &target)? };
-                        self.invoke_method(&method, Some(recv), full_args, push_return)?
-                    }
-                    _ => {
-                        self.ensure_initialized(&target.class_initialized, &target.class_name)?;
-                        self.invoke_method(&target, None, full_args, push_return)?
-                    }
-                };
-                // The implementation's result is boxed or unboxed to the SAM's
-                // return type, as LambdaMetafactory adapts it.
-                Ok(match invoked {
-                    Invoked::Frame(mut fi) => {
-                        fi.return_adapt = Some((call_desc.to_owned(), impl_desc));
-                        Invoked::Frame(fi)
-                    }
-                    Invoked::Returned(value) => Invoked::Returned(self.adapt_return(call_desc, &impl_desc, value)?),
-                })
-            }
         }
     }
 
@@ -217,11 +155,12 @@ impl Vm {
     /// used by Raoh: LambdaMetafactory, StringConcatFactory, SwitchBootstraps.
     pub(super) fn dispatch_invokedynamic(
         &mut self,
-        cp: &[ConstantPoolEntry],
+        caller: &Method,
         idx: u16,
         frame: &mut Frame,
-        bootstrap_methods: &[BootstrapMethod],
     ) -> Result<JValue, String> {
+        let cp: &[ConstantPoolEntry] = &caller.cp;
+        let bootstrap_methods: &[BootstrapMethod] = &caller.bootstrap_methods;
         let (bm_index, nat_index) = match &cp[idx as usize] {
             ConstantPoolEntry::InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } => {
                 (*bootstrap_method_attr_index, *name_and_type_index)
@@ -266,81 +205,8 @@ impl Vm {
 
         match bm_class.as_str() {
             "java/lang/invoke/LambdaMetafactory" => {
-                // Capture free variables from the stack (captured args come from descriptor).
-                let n_captured = count_args(&descriptor);
-                let captured = pop_args(frame, n_captured);
-
-                // Bootstrap argument 1 is the implementation MethodHandle.
-                // Resolve it to (ref_kind, class, method, descriptor).
-                let impl_info = bm.bootstrap_arguments.get(1).and_then(|&arg_idx| {
-                    match cp.get(arg_idx as usize)? {
-                        ConstantPoolEntry::MethodHandle { reference_kind, reference_index } => {
-                            let rk = *reference_kind;
-                            match cp.get(*reference_index as usize)? {
-                                ConstantPoolEntry::Methodref { class_index, name_and_type_index }
-                                | ConstantPoolEntry::InterfaceMethodref { class_index, name_and_type_index } => {
-                                    let cls = match cp.get(*class_index as usize)? {
-                                        ConstantPoolEntry::Class { name_index } => {
-                                            match cp.get(*name_index as usize)? {
-                                                ConstantPoolEntry::Utf8(s) => s.clone(),
-                                                _ => return None,
-                                            }
-                                        }
-                                        _ => return None,
-                                    };
-                                    let (mname, mdesc) = match cp.get(*name_and_type_index as usize)? {
-                                        ConstantPoolEntry::NameAndType { name_index, descriptor_index } => {
-                                            let n = match cp.get(*name_index as usize)? {
-                                                ConstantPoolEntry::Utf8(s) => s.clone(), _ => return None,
-                                            };
-                                            let d = match cp.get(*descriptor_index as usize)? {
-                                                ConstantPoolEntry::Utf8(s) => s.clone(), _ => return None,
-                                            };
-                                            (n, d)
-                                        }
-                                        _ => return None,
-                                    };
-                                    Some((rk, cls, mname, mdesc))
-                                }
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    }
-                });
-
-                let sam_desc = bm.bootstrap_arguments.first().and_then(|&arg_idx| {
-                    match cp.get(arg_idx as usize)? {
-                        ConstantPoolEntry::MethodType { descriptor_index } => {
-                            match cp.get(*descriptor_index as usize)? {
-                                ConstantPoolEntry::Utf8(s) => Some(s.clone()),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    }
-                }).unwrap_or_default();
-
-                let lambda = if let Some((ref_kind, impl_class, impl_method, impl_desc)) = impl_info {
-                    let obj = Rc::new(RefCell::new(JObject {
-                        class_name: "$$Lambda".to_owned(),
-                        fields: std::collections::HashMap::new(),
-                        native: NativePayload::BytecodeLambda {
-                            sam_method: method_name,
-                            sam_desc,
-                            impl_class,
-                            impl_method,
-                            impl_desc,
-                            ref_kind,
-                            captured,
-                        },
-                        class_id: None,
-                    }));
-                    obj
-                } else {
-                    JObject::new_lambda(|_| JValue::Ref(None))
-                };
-                Ok(JValue::Ref(Some(lambda)))
+                let captured = pop_args(frame, count_args(&descriptor));
+                self.link_lambda(caller, idx, bm, &method_name, &descriptor, captured)
             }
 
             "java/lang/invoke/StringConcatFactory" => {

@@ -208,24 +208,6 @@ pub enum NativePayload {
     PrintStream(bool),
     /// `java.io.ProcessPipeInputStream` marker for launcher stdin.
     ProcessPipeInputStream,
-    /// A Rust closure captured as a lambda stand-in.
-    Lambda(Rc<dyn Fn(Vec<JValue>) -> JValue>),
-    /// A lambda backed by a bytecode method handle.
-    ///
-    /// When the functional interface method is invoked, the VM looks up
-    /// `impl_class::impl_method(impl_desc)` and prepends `captured` to the arguments.
-    BytecodeLambda {
-        /// Functional interface method name (SAM), e.g. "apply", "decode".
-        sam_method: String,
-        /// Functional interface method descriptor for the SAM.
-        sam_desc: String,
-        impl_class: String,
-        impl_method: String,
-        impl_desc: String,
-        /// JVM reference_kind: 5=invokeVirtual, 6=invokeStatic, 7=invokeSpecial, etc.
-        ref_kind: u8,
-        captured: Vec<JValue>,
-    },
     /// A record method handle created by `java/lang/runtime/ObjectMethods` bootstrap.
     ///
     /// Implements `toString`, `equals`, or `hashCode` for a record class by
@@ -253,14 +235,6 @@ impl std::fmt::Debug for NativePayload {
             NativePayload::LongArray(v) => write!(f, "LongArray(len={})", v.len()),
             NativePayload::PrintStream(is_err) => write!(f, "PrintStream(err={is_err})"),
             NativePayload::ProcessPipeInputStream => write!(f, "ProcessPipeInputStream"),
-            NativePayload::Lambda(_) => write!(f, "Lambda(...)"),
-            NativePayload::BytecodeLambda {
-                impl_class,
-                impl_method,
-                ..
-            } => {
-                write!(f, "BytecodeLambda({impl_class}::{impl_method})")
-            }
             NativePayload::RecordMethod {
                 method,
                 class_simple_name,
@@ -314,16 +288,6 @@ impl JObject {
             class_name: class_name.into(),
             fields: HashMap::new(),
             native: NativePayload::Array(elements),
-            class_id: None,
-        }))
-    }
-
-    /// Create a lambda/closure object.
-    pub fn new_lambda(f: impl Fn(Vec<JValue>) -> JValue + 'static) -> JRef {
-        Rc::new(RefCell::new(JObject {
-            class_name: "$$Lambda".to_owned(),
-            fields: HashMap::new(),
-            native: NativePayload::Lambda(Rc::new(f)),
             class_id: None,
         }))
     }

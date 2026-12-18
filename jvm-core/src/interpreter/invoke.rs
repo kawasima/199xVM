@@ -63,8 +63,8 @@ impl Vm {
         args: Vec<JValue>,
         push_return: bool,
     ) -> Result<Invoked, String> {
-        if let Some(receiver) = self.special_receiver(&this, method_name, descriptor) {
-            return self.invoke_special_receiver(receiver, &this, descriptor, args, push_return);
+        if let Some(receiver) = self.special_receiver(&this, method_name) {
+            return self.invoke_special_receiver(receiver, &this, args);
         }
         let class_id = match self.receiver_class_id(&this) {
             Some(class_id) => Some(class_id),

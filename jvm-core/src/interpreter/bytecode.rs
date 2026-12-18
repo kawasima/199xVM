@@ -776,7 +776,7 @@ impl Vm {
                 0xba => { // invokedynamic
                     let idx = read_u16(code, &mut frame.pc);
                     frame.pc += 2; // reserved bytes
-                    let result = self.dispatch_invokedynamic(cp, idx, frame, &method.bootstrap_methods)?;
+                    let result = self.dispatch_invokedynamic(method, idx, frame)?;
                     if !matches!(result, JValue::Void) { frame.stack.push(result); }
                 }
 

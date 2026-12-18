@@ -290,6 +290,7 @@ mod descriptors;
 mod dispatch;
 mod frame;
 mod invoke;
+mod lambda;
 mod method;
 pub(crate) mod launcher;
 mod native_static;
