@@ -46,7 +46,7 @@ impl Vm {
         if !method.is_static() {
             return Err(self.vm_error("java/lang/IncompatibleClassChangeError", format!("invokestatic {}", method.signature())));
         }
-        self.ensure_initialized(&method.class_initialized, &method.class_name)?;
+        self.ensure_initialized(&method.class_initialized, method.class_id)?;
         let args = pop_args(frame, method.param_types.len());
         let invoked = self.invoke_method(&method, None, args, method.returns_value)?;
         self.post_invocation(invoked, frame);
@@ -344,27 +344,28 @@ impl Vm {
                 // typeSwitch: pop an object and an int index, push matched case index.
                 let n_args = count_args(&descriptor);
                 let args = pop_args(frame, n_args);
-                // args[0] = object to switch on, args[1] = restart index (int)
-                let obj = args.first().cloned().unwrap_or(JValue::Ref(None));
-                let case_classes: Vec<String> = bm.bootstrap_arguments.iter().map(|&arg_idx| {
-                    match &cp[arg_idx as usize] {
-                        ConstantPoolEntry::Class { name_index } => {
-                            match &cp[*name_index as usize] {
-                                ConstantPoolEntry::Utf8(s) => s.clone(),
-                                _ => String::new(),
-                            }
-                        }
-                        _ => String::new(),
-                    }
-                }).collect();
-
-                let matched_idx = match obj.as_ref() {
+                // args[0] = object to switch on, args[1] = restart index (int):
+                // the first label to try, so a failed guard resumes after its case.
+                let obj = args.first().and_then(|v| v.as_ref()).cloned();
+                let restart = args.get(1).map(|v| v.as_int().max(0) as usize).unwrap_or(0);
+                let labels = bm.bootstrap_arguments.clone();
+                let matched_idx = match obj {
                     None => -1i32, // null → default case
                     Some(r) => {
-                        let runtime_class = r.borrow().class_name.clone();
-                        case_classes.iter().position(|c| self.is_instance_of(&runtime_class, c))
-                            .map(|i| i as i32)
-                            .unwrap_or(-1)
+                        let mut matched = labels.len() as i32; // no label matches → default
+                        for (i, &label) in labels.iter().enumerate().skip(restart) {
+                            if !matches!(cp.get(label as usize), Some(ConstantPoolEntry::Class { .. })) {
+                                continue;
+                            }
+                            let Ok(label_class_id) = self.resolve_symbolic_class(caller.class_id, cp, label) else {
+                                continue;
+                            };
+                            if self.object_is_instance_of(&r, label_class_id) {
+                                matched = i as i32;
+                                break;
+                            }
+                        }
+                        matched
                     }
                 };
                 Ok(JValue::Int(matched_idx))

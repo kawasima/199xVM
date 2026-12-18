@@ -738,32 +738,25 @@ impl super::Vm {
                 Some(JValue::Int(mods))
             }
             ("java/lang/Class", "isInstance") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let obj_class = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .map(|r| r.borrow().class_name.clone());
-                let result = match obj_class {
-                    Some(rc) => self.is_instance_of(&rc, &target),
-                    None => false,
+                let target = self.class_id_from_class_object(this);
+                let obj = _args.first().and_then(|v| v.as_ref()).cloned();
+                let result = match (obj, target) {
+                    (Some(obj), Some(target)) => self.object_is_instance_of(&obj, target),
+                    _ => false,
                 };
-                Some(JValue::Int(if result { 1 } else { 0 }))
+                Some(JValue::Int(result as i32))
             }
             ("java/lang/Class", "isAssignableFrom") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
+                let target = self.class_id_from_class_object(this);
                 let other = _args
                     .first()
                     .and_then(|v| v.as_ref())
-                    .and_then(|c| self.class_internal_name_from_obj(c));
-                let result = other
-                    .as_ref()
-                    .map(|o| self.is_instance_of(o, &target))
-                    .unwrap_or(false);
-                Some(JValue::Int(if result { 1 } else { 0 }))
+                    .and_then(|c| self.class_id_from_class_object(c));
+                let result = match (other, target) {
+                    (Some(other), Some(target)) => self.is_subtype_of(other, target),
+                    _ => false,
+                };
+                Some(JValue::Int(result as i32))
             }
             ("java/lang/Class", "isInterface") => {
                 let target = self
@@ -846,7 +839,9 @@ impl super::Vm {
                 let target = self
                     .class_internal_name_from_obj(this)
                     .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let _ = self.ensure_class_init(&target);
+                if let Some(class_id) = self.class_id_from_class_object(this) {
+                    let _ = self.ensure_class_init(class_id);
+                }
                 if let Some(JValue::Ref(Some(arr))) = self.static_fields.get(&target).and_then(|m| m.get("$VALUES")).cloned() {
                     let cloned = match self.invoke_virtual(
                         arr.clone(),
@@ -1143,7 +1138,7 @@ impl super::Vm {
                         .and_then(|class_id| self.find_method_owner_by_class_id(class_id, &name, &desc));
                     match method {
                         Some(method) => self
-                            .ensure_initialized(&method.class_initialized, &method.class_name)
+                            .ensure_initialized(&method.class_initialized, method.class_id)
                             .and_then(|()| self.invoke_method(&method, None, call_args, true))
                             .and_then(|invoked| self.complete_invocation(invoked)),
                         None => self.invoke_static(&owner, &name, &desc, call_args),
@@ -1204,17 +1199,21 @@ impl super::Vm {
                 Some(self.build_annotation_ref_array(anns))
             }
             ("java/lang/reflect/Constructor", "newInstance") => {
-                let (owner, desc) = {
+                let (owner, owner_class_id, desc) = {
                     let c = this.borrow();
-                    let owner = c.fields.get("clazz")
+                    let clazz = c.fields.get("clazz")
                         .and_then(|v| v.as_ref())
+                        .cloned();
+                    let owner = clazz.as_ref()
                         .and_then(|k| self.class_internal_name_from_obj(k))
                         .unwrap_or_else(|| "java/lang/Object".to_owned());
+                    let owner_class_id = clazz.as_ref()
+                        .and_then(|k| self.class_id_from_class_object(k));
                     let desc = c.fields.get("__descriptor")
                         .and_then(|v| v.as_ref())
                         .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
                         .unwrap_or_else(|| "()V".to_owned());
-                    (owner, desc)
+                    (owner, owner_class_id, desc)
                 };
                 let arg_array = _args.first().and_then(|v| v.as_ref());
                 let raw_args = self.collect_reflection_args(arg_array);
@@ -1224,12 +1223,35 @@ impl super::Vm {
                     let src = raw_args.get(i).cloned().unwrap_or_else(|| default_value_for_descriptor(p));
                     call_args.push(self.adapt_value_for_descriptor(p, src));
                 }
-                let obj = JObject::new(owner.clone());
-                if let Err(e) = self.invoke_virtual(obj.clone(), &owner, "<init>", &desc, call_args) {
-                    self.raise_invocation_target_exception(&e);
-                    return Some(JValue::Ref(None));
+                // The Constructor mirror names its declaring class by ClassId,
+                // which may not be the class stored under its name: a class
+                // that a custom loader defined is found only this way.
+                let constructor = owner_class_id.and_then(|class_id| {
+                    self.find_method_owner_by_class_id(class_id, "<init>", &desc)
+                        .filter(|method| method.class_name == owner)
+                        .map(|method| (class_id, method))
+                });
+                let result = match constructor {
+                    Some((class_id, method)) => self
+                        .ensure_initialized(&method.class_initialized, method.class_id)
+                        .and_then(|()| self.new_object_for_class_id(class_id))
+                        .and_then(|obj| {
+                            let invoked = self.invoke_method(&method, Some(obj.clone()), call_args, true)?;
+                            self.complete_invocation(invoked)?;
+                            Ok(obj)
+                        }),
+                    None => {
+                        let obj = JObject::new(owner.clone());
+                        self.invoke_virtual(obj.clone(), &owner, "<init>", &desc, call_args).map(|_| obj)
+                    }
+                };
+                match result {
+                    Ok(obj) => Some(JValue::Ref(Some(obj))),
+                    Err(e) => {
+                        self.raise_invocation_target_exception(&e);
+                        Some(JValue::Ref(None))
+                    }
                 }
-                Some(JValue::Ref(Some(obj)))
             }
             ("java/lang/reflect/Constructor", "getDeclaredAnnotations") => {
                 let (owner, desc) = {

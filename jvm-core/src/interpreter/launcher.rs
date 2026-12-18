@@ -70,7 +70,7 @@ impl JvmProcess {
     fn start_main(&mut self, main: Rc<Method>, args: Vec<JValue>) {
         let started = self
             .vm
-            .ensure_initialized(&main.class_initialized, &main.class_name)
+            .ensure_initialized(&main.class_initialized, main.class_id)
             .and_then(|()| self.vm.invoke_method(&main, None, args, true));
         match started {
             Ok(Invoked::Frame(frame)) => self.vm.scheduler.current_thread_mut().call_stack.push(frame),

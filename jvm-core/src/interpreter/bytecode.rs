@@ -1,5 +1,5 @@
 
-use crate::class_file::{ConstantPoolEntry, ExceptionTableEntry};
+use crate::class_file::ConstantPoolEntry;
 use crate::heap::{JObject, JValue, NativePayload};
 
 use super::class_identity::ClassId;
@@ -15,13 +15,12 @@ impl Vm {
     /// Returns (handler_pc, exception_object) if found.
     pub(crate) fn find_exception_handler(
         &mut self,
-        _frame: &Frame,
-        exception_table: &[ExceptionTableEntry],
-        cp: &[ConstantPoolEntry],
+        method: &Method,
         throw_pc: usize,
         err_msg: &str,
     ) -> Option<(usize, JValue)> {
         let exc_class = exception_class_of(err_msg);
+        let exception_table = &method.code.as_ref()?.exception_table;
 
         for entry in exception_table {
             let start = entry.start_pc as usize;
@@ -34,9 +33,17 @@ impl Vm {
                 let exc_obj = self.take_or_create_exception(exc_class, err_msg);
                 return Some((entry.handler_pc as usize, exc_obj));
             }
-            // Resolve catch_type to class name and check if exception is instance.
-            let catch_class = resolve_class_name_ref(cp, entry.catch_type);
-            if exc_class == catch_class || self.is_instance_of(exc_class, catch_class) {
+            // A catch type that does not resolve cannot be the thrown class.
+            let Some(catch_class_id) = self.resolve_supertype_quietly(method.class_id, &method.cp, entry.catch_type) else {
+                continue;
+            };
+            let thrown = self.pending_exception_mut().clone();
+            let caught = match thrown {
+                Some(thrown) => self.object_is_instance_of(&thrown, catch_class_id),
+                None => self.class_id_by_name(exc_class)
+                    .is_some_and(|thrown_class_id| self.is_subtype_of(thrown_class_id, catch_class_id)),
+            };
+            if caught {
                 let exc_obj = self.take_or_create_exception(exc_class, err_msg);
                 return Some((entry.handler_pc as usize, exc_obj));
             }
@@ -664,7 +671,7 @@ impl Vm {
                         idx,
                     )?;
                     self.require_field_staticness(&target, true, "getstatic")?;
-                    self.ensure_initialized(&target.owner_initialized, &target.owner_class)?;
+                    self.ensure_initialized(&target.owner_initialized, target.owner_class_id)?;
                     let v = self.read_static_field_target(&target);
                     frame.stack.push(v);
                 }
@@ -678,7 +685,7 @@ impl Vm {
                         idx,
                     )?;
                     self.require_field_staticness(&target, true, "putstatic")?;
-                    self.ensure_initialized(&target.owner_initialized, &target.owner_class)?;
+                    self.ensure_initialized(&target.owner_initialized, target.owner_class_id)?;
                     self.write_static_field_target(&target, val);
                 }
                 0xb4 => { // getfield
@@ -765,7 +772,7 @@ impl Vm {
                         .map(|record| record.internal_name.clone())
                         .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid resolved class".to_owned())?;
                     // Run <clinit> for the class being instantiated.
-                    self.ensure_class_init(&new_class)?;
+                    self.ensure_class_init(new_class_id)?;
                     // A ParseError entry means the class was registered but malformed —
                     // surface consistently as ClassFormatError (same as Class.forName0 path).
                     if matches!(self.classes_by_id.get(&new_class_id), Some(super::LazyClass::ParseError(_)))
@@ -863,39 +870,32 @@ impl Vm {
                 0xc0 => { // checkcast — per JVMS §6.5.checkcast
                     let idx = read_u16(code, &mut frame.pc);
                     let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
-                    let target_class = self.class_record(target_class_id)
-                        .map(|record| record.internal_name.clone())
-                        .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid checkcast target".to_owned())?;
                     // Peek at top of stack (don't pop — value stays if check passes).
                     let obj = frame.stack.last()
-                        .ok_or_else(|| "checkcast: empty stack".to_owned())?;
-                    match obj.as_ref() {
-                        None => {} // null passes checkcast
-                        Some(r) => {
-                            let cn = r.borrow().class_name.clone();
-                            if !self.is_instance_of(&cn, &target_class) {
-                                return Err(format!(
-                                    "ClassCastException: {} cannot be cast to {}",
-                                    cn.replace('/', "."),
-                                    target_class.replace('/', ".")
-                                ));
-                            }
+                        .ok_or_else(|| "checkcast: empty stack".to_owned())?
+                        .as_ref()
+                        .cloned();
+                    // null passes checkcast
+                    if let Some(r) = obj {
+                        if !self.object_is_instance_of(&r, target_class_id) {
+                            let target_class = self.class_record(target_class_id)
+                                .map(|record| record.internal_name.clone())
+                                .unwrap_or_default();
+                            return Err(format!(
+                                "ClassCastException: {} cannot be cast to {}",
+                                r.borrow().class_name.replace('/', "."),
+                                target_class.replace('/', ".")
+                            ));
                         }
                     }
                 }
                 0xc1 => { // instanceof
                     let idx = read_u16(code, &mut frame.pc);
                     let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
-                    let target_class = self.class_record(target_class_id)
-                        .map(|record| record.internal_name.clone())
-                        .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid instanceof target".to_owned())?;
                     let obj = frame.stack.pop().unwrap();
                     let is_instance = match obj.as_ref() {
                         None => false,
-                        Some(r) => {
-                            let cn = r.borrow().class_name.clone();
-                            self.is_instance_of(&cn, &target_class)
-                        }
+                        Some(r) => self.object_is_instance_of(r, target_class_id),
                     };
                     frame.stack.push(JValue::Int(is_instance as i32));
                 }

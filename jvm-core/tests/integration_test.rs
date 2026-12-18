@@ -861,6 +861,18 @@ fn lambda_is_an_instance_of_a_class_implementing_its_interface() {
 }
 
 #[test]
+fn custom_loader_class_is_known_by_class_id() {
+    let result = run_jar_test("CustomLoaderClassIdentityTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "true,clinit,true,true,true");
+}
+
+#[test]
+fn pattern_switch_guard_resumes_after_its_case() {
+    let result = run_jar_test("PatternSwitchGuardTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "long,short,big,int,null,other");
+}
+
+#[test]
 fn clojure_default_imports_are_in_the_shim() {
     let result = run_jar_test("ClojureDefaultImportsTest", "run", "()Ljava/lang/String;");
     assert_eq!(result, "95");

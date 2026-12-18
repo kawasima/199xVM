@@ -224,7 +224,6 @@ mod native_virtual;
 mod reflection;
 pub(crate) mod trampoline;
 
-use descriptors::*;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -514,7 +513,7 @@ pub struct Vm {
     /// Avoids allocating a `"ClassName.fieldName"` string on every getstatic/putstatic.
     pub(in crate::interpreter) static_fields: HashMap<String, HashMap<String, JValue>>,
     /// The initialization state of each class that has begun initialization (JVMS §5.5).
-    class_init: HashMap<String, ClassInit>,
+    class_init: HashMap<ClassId, ClassInit>,
     /// Canonical Class objects keyed by loader-scoped class identity.
     pub(in crate::interpreter) class_pool: HashMap<ClassId, JRef>,
     /// Buffered `System.out.print` content until newline/println.
@@ -1733,8 +1732,25 @@ impl Vm {
             .class_record(caller_class_id)
             .map(|record| record.defining_loader)
             .unwrap_or(LoaderId::SYSTEM);
+        match self.load_class_initiated_by(initiating_loader, internal_name)? {
+            Some(class_id) => Ok(class_id),
+            None => {
+                self.throw_no_class_def_found(internal_name);
+                Err(format!("java/lang/NoClassDefFoundError: {internal_name}"))
+            }
+        }
+    }
+
+    /// Load the class `internal_name` with `initiating_loader` (JVMS 5.3): a
+    /// class loader object is asked through its `loadClass`, and the VM's own
+    /// loaders find the classes defined to them. `None` when no such class exists.
+    pub(crate) fn load_class_initiated_by(
+        &mut self,
+        initiating_loader: LoaderId,
+        internal_name: &str,
+    ) -> Result<Option<ClassId>, String> {
         if let Some(class_id) = self.class_id_for_initiating(initiating_loader, internal_name) {
-            return Ok(class_id);
+            return Ok(Some(class_id));
         }
 
         if let Some(loader_object) = self.classloader_objects.get(&initiating_loader).cloned() {
@@ -1750,7 +1766,7 @@ impl Vm {
                 Ok(JValue::Ref(Some(class_object))) => {
                     if let Some(class_id) = self.class_id_from_class_object(&class_object) {
                         self.record_initiating_loader(initiating_loader, internal_name.to_owned(), class_id);
-                        return Ok(class_id);
+                        return Ok(Some(class_id));
                     }
                 }
                 Ok(_) => {}
@@ -1758,10 +1774,10 @@ impl Vm {
                     if !err.contains("java/lang/ClassNotFoundException") {
                         return Err(err);
                     }
+                    *self.pending_exception_mut() = None;
                 }
             }
-            self.throw_no_class_def_found(internal_name);
-            return Err(format!("java/lang/NoClassDefFoundError: {internal_name}"));
+            return Ok(None);
         }
 
         self.ensure_class_ready(internal_name);
@@ -1769,17 +1785,16 @@ impl Vm {
             self.throw_class_format_error(internal_name);
             return Err(format!("java/lang/ClassFormatError: malformed class file for {internal_name}"));
         }
-        let class_id = self
-            .class_id_for_defined(initiating_loader, internal_name)
-            .or_else(|| self.class_id_for_defined(LoaderId::SYSTEM, internal_name))
-            .or_else(|| self.class_id_for_defined(LoaderId::BOOTSTRAP, internal_name));
+        // Only a class with a class file counts: a mirror made for a name
+        // registers a ClassId that no loader defined.
+        let class_id = [initiating_loader, LoaderId::SYSTEM, LoaderId::BOOTSTRAP]
+            .into_iter()
+            .filter_map(|loader| self.class_id_for_defined(loader, internal_name))
+            .find(|class_id| self.classes_by_id.contains_key(class_id));
         if let Some(class_id) = class_id {
             self.record_initiating_loader(initiating_loader, internal_name.to_owned(), class_id);
-            Ok(class_id)
-        } else {
-            self.throw_no_class_def_found(internal_name);
-            Err(format!("java/lang/NoClassDefFoundError: {internal_name}"))
         }
+        Ok(class_id)
     }
 
     fn resolve_array_class(
@@ -2401,40 +2416,40 @@ impl Vm {
     /// Initialize a class or interface (JVMS §5.5). <clinit> runs to completion
     /// on the current thread, so "being initialized" is only ever seen by a
     /// recursive request from that same thread, which returns at once.
-    fn ensure_class_init(&mut self, class_name: &str) -> Result<(), String> {
-        match self.class_init.get(class_name) {
+    pub(in crate::interpreter) fn ensure_class_init(&mut self, class_id: ClassId) -> Result<(), String> {
+        match self.class_init.get(&class_id) {
             Some(ClassInit::InProgress | ClassInit::Done) => return Ok(()),
             Some(ClassInit::Failed) => {
-                let detail = format!("Could not initialize class {}", class_name.replace('/', "."));
+                let class_name = self.class_record(class_id).map(|r| r.binary_name.clone()).unwrap_or_default();
+                let detail = format!("Could not initialize class {class_name}");
                 return Err(self.vm_error("java/lang/NoClassDefFoundError", detail));
             }
             None => {}
         }
-        self.class_init.insert(class_name.to_owned(), ClassInit::InProgress);
+        self.class_init.insert(class_id, ClassInit::InProgress);
         // Step 7: a class initializes its superclass, then the superinterfaces
         // that declare default methods. An interface initializes neither.
-        for supertype in self.supertypes_initialized_first(class_name) {
-            if let Err(e) = self.ensure_class_init(&supertype) {
-                self.class_init.insert(class_name.to_owned(), ClassInit::Failed);
+        for supertype in self.supertypes_initialized_first(class_id) {
+            if let Err(e) = self.ensure_class_init(supertype) {
+                self.class_init.insert(class_id, ClassInit::Failed);
                 return Err(e);
             }
         }
         // Steps 9-12. <clinit> is not inherited: only this class's own runs.
-        let has_clinit = self.get_class(class_name).is_some_and(|cf| {
-            cf.methods.iter().any(|m| {
-                cf.constant_pool.utf8(m.name_index) == "<clinit>" && cf.constant_pool.utf8(m.descriptor_index) == "()V"
-            })
-        });
-        if has_clinit {
-            if let Err(e) = self.invoke_static(class_name, "<clinit>", "()V", vec![]) {
-                self.class_init.insert(class_name.to_owned(), ClassInit::Failed);
+        if let Some(clinit) = self.declared_method(class_id, "<clinit>", "()V") {
+            let result = self
+                .invoke_method(&clinit, None, vec![], true)
+                .and_then(|invoked| self.complete_invocation(invoked));
+            if let Err(e) = result {
+                self.class_init.insert(class_id, ClassInit::Failed);
                 // An Error propagates as it is; any other exception is wrapped
                 // in an ExceptionInInitializerError.
                 let JValue::Ref(Some(thrown)) = self.take_or_create_exception(exception_class_of(&e), &e) else {
                     unreachable!("take_or_create_exception returns an exception object")
                 };
-                let thrown_class = thrown.borrow().class_name.clone();
-                let error = if self.is_instance_of(&thrown_class, "java/lang/Error") {
+                let error_class = self.loaded_class_id_by_name("java/lang/Error");
+                let is_error = error_class.is_some_and(|error_class| self.object_is_instance_of(&thrown, error_class));
+                let error = if is_error {
                     thrown
                 } else {
                     let eiie = self.new_vm_exception("java/lang/ExceptionInInitializerError", None);
@@ -2446,53 +2461,49 @@ impl Vm {
                 return Err(err);
             }
         }
-        self.class_init.insert(class_name.to_owned(), ClassInit::Done);
+        self.class_init.insert(class_id, ClassInit::Done);
         Ok(())
     }
 
-    /// Whether `class_name` has been initialized successfully.
-    pub(in crate::interpreter) fn is_initialized(&self, class_name: &str) -> bool {
-        matches!(self.class_init.get(class_name), Some(ClassInit::Done))
+    /// Whether the class has been initialized successfully.
+    pub(in crate::interpreter) fn is_initialized(&self, class_id: ClassId) -> bool {
+        matches!(self.class_init.get(&class_id), Some(ClassInit::Done))
     }
 
     /// The supertypes a class initializes before itself (JVMS §5.5 step 7):
     /// its superclass, then every superinterface, direct or indirect, that
     /// declares a non-abstract, non-static method, each interface after its
     /// own superinterfaces. An interface has none.
-    fn supertypes_initialized_first(&mut self, class_name: &str) -> Vec<String> {
-        self.ensure_class_ready(class_name);
-        let Some(class) = self.get_class(class_name) else { return Vec::new() };
-        if class.access_flags & ACC_INTERFACE != 0 {
+    fn supertypes_initialized_first(&mut self, class_id: ClassId) -> Vec<ClassId> {
+        self.ensure_class_ready_by_id(class_id);
+        let is_interface = self
+            .get_class_by_id(class_id)
+            .is_none_or(|class| class.access_flags & ACC_INTERFACE != 0);
+        if is_interface {
             return Vec::new();
         }
-        let mut supertypes = Vec::new();
-        if class.super_class != 0 {
-            supertypes.push(class.constant_pool.class_name(class.super_class).to_owned());
-        }
-        let interfaces: Vec<String> =
-            class.interfaces.iter().map(|&i| class.constant_pool.class_name(i).to_owned()).collect();
+        let mut supertypes: Vec<ClassId> = self.superclass_id(class_id).into_iter().collect();
         let mut with_defaults = Vec::new();
-        for interface in interfaces {
-            self.collect_interfaces_with_defaults(&interface, &mut with_defaults);
+        for interface in self.direct_interface_ids(class_id) {
+            self.collect_interfaces_with_defaults(interface, &mut with_defaults);
         }
         supertypes.extend(with_defaults);
         supertypes
     }
 
-    fn collect_interfaces_with_defaults(&mut self, interface: &str, out: &mut Vec<String>) {
-        if out.iter().any(|i| i == interface) {
+    fn collect_interfaces_with_defaults(&mut self, interface: ClassId, out: &mut Vec<ClassId>) {
+        if out.contains(&interface) {
             return;
         }
-        self.ensure_class_ready(interface);
-        let Some(class) = self.get_class(interface) else { return };
-        let supers: Vec<String> =
-            class.interfaces.iter().map(|&i| class.constant_pool.class_name(i).to_owned()).collect();
-        let declares_default = class.methods.iter().any(|m| m.access_flags & (ACC_ABSTRACT | ACC_STATIC) == 0);
-        for super_interface in supers {
-            self.collect_interfaces_with_defaults(&super_interface, out);
+        self.ensure_class_ready_by_id(interface);
+        let declares_default = self.get_class_by_id(interface).is_some_and(|class| {
+            class.methods.iter().any(|m| m.access_flags & (ACC_ABSTRACT | ACC_STATIC) == 0)
+        });
+        for super_interface in self.direct_interface_ids(interface) {
+            self.collect_interfaces_with_defaults(super_interface, out);
         }
-        if declares_default && !out.iter().any(|i| i == interface) {
-            out.push(interface.to_owned());
+        if declares_default && !out.contains(&interface) {
+            out.push(interface);
         }
     }
 
@@ -2561,51 +2572,109 @@ impl Vm {
         }
     }
 
-    /// Check if `runtime_class` is an instance of `target_class` (by name).
-    /// Handles array types per JVMS §6.5.instanceof / §6.5.checkcast.
-    fn is_instance_of(&mut self, runtime_class: &str, target_class: &str) -> bool {
-        if runtime_class == target_class { return true; }
-        if target_class == "java/lang/Object" { return true; }
-
-        if runtime_class.starts_with('[') {
-            if target_class == "java/lang/Cloneable" || target_class == "java/io/Serializable" {
-                return true;
+    /// Whether `obj` is an instance of the class `target` (JVMS 6.5 checkcast,
+    /// instanceof). An object made by the VM without a ClassId is checked by
+    /// its class name.
+    pub(super) fn object_is_instance_of(&mut self, obj: &JRef, target: ClassId) -> bool {
+        let class_id = obj.borrow().class_id;
+        match class_id {
+            Some(class_id) => self.is_subtype_of(class_id, target),
+            None => {
+                let runtime_class = obj.borrow().class_name.clone();
+                let target_class = self.class_record(target).map(|record| record.internal_name.clone());
+                target_class.is_some_and(|target_class| self.is_instance_of(&runtime_class, &target_class))
             }
-            if target_class.starts_with('[') {
-                let rc = &runtime_class[1..];
-                let tc = &target_class[1..];
-                let rc_class = descriptor_to_class_name(rc);
-                let tc_class = descriptor_to_class_name(tc);
-                if let (Some(r), Some(t)) = (rc_class, tc_class) {
-                    return self.is_instance_of(&r, &t);
-                }
-                return false;
-            }
-            return false;
         }
+    }
 
-        self.ensure_class_ready(runtime_class);
-        let (iface_names, super_name) = if let Some(class) = self.get_class(runtime_class) {
-            let ifaces: Vec<String> = class.interfaces.iter()
-                .map(|&idx| class.constant_pool.class_name(idx).to_owned())
-                .collect();
-            let sup = if class.super_class != 0 {
-                Some(class.constant_pool.class_name(class.super_class).to_owned())
-            } else {
-                None
-            };
-            (ifaces, sup)
-        } else {
+    /// Whether class `s` can be assigned to class `t` (JVMS 6.5 checkcast):
+    /// `t` is `s`, a superclass or a superinterface of `s`, or for an array
+    /// `s`, Object, Cloneable, Serializable or an array whose component type
+    /// `s`'s component type can be assigned to. Supertypes resolve from the
+    /// class that names them, so a class that a custom loader defined is
+    /// checked against its own hierarchy.
+    pub(super) fn is_subtype_of(&mut self, s: ClassId, t: ClassId) -> bool {
+        if s == t {
+            return true;
+        }
+        let (Some(s_name), Some(t_name)) = (
+            self.class_record(s).map(|record| record.internal_name.clone()),
+            self.class_record(t).map(|record| record.internal_name.clone()),
+        ) else {
             return false;
         };
-        for iface_name in &iface_names {
-            if self.is_instance_of(iface_name, target_class) { return true; }
+        if t_name == "java/lang/Object" {
+            return true;
         }
-        if let Some(super_name) = super_name {
-            if self.is_instance_of(&super_name, target_class) {
+        if s_name.starts_with('[') {
+            return match t_name.as_str() {
+                "java/lang/Cloneable" | "java/io/Serializable" => true,
+                _ if t_name.starts_with('[') => {
+                    match (self.array_component_id(s, &s_name), self.array_component_id(t, &t_name)) {
+                        (Some(sc), Some(tc)) => self.is_subtype_of(sc, tc),
+                        // A primitive component type matches only itself.
+                        _ => s_name == t_name,
+                    }
+                }
+                _ => false,
+            };
+        }
+        let mut pending = vec![s];
+        let mut seen = Vec::new();
+        while let Some(class_id) = pending.pop() {
+            if class_id == t {
                 return true;
             }
+            if seen.contains(&class_id) {
+                continue;
+            }
+            seen.push(class_id);
+            pending.extend(self.superclass_id(class_id));
+            pending.extend(self.direct_interface_ids(class_id));
         }
         false
+    }
+
+    /// The ClassId of a reference array's component type, from the array's
+    /// defining loader; `None` for a primitive component type.
+    fn array_component_id(&mut self, array: ClassId, array_name: &str) -> Option<ClassId> {
+        let component = &array_name[1..];
+        let component = match component.as_bytes().first() {
+            Some(b'[') => component,
+            Some(b'L') => component.strip_prefix('L')?.strip_suffix(';')?,
+            _ => return None,
+        };
+        let loader = self.class_record(array)?.defining_loader;
+        self.class_id_for_defined(loader, component)
+            .or_else(|| self.loaded_class_id_by_name(component))
+    }
+
+    /// `is_subtype_of` for callers that hold class names: each name stands
+    /// for the class stored under it in the name-keyed class table.
+    fn is_instance_of(&mut self, runtime_class: &str, target_class: &str) -> bool {
+        if runtime_class == target_class || target_class == "java/lang/Object" {
+            return true;
+        }
+        match (self.class_id_by_name(runtime_class), self.class_id_by_name(target_class)) {
+            (Some(s), Some(t)) => self.is_subtype_of(s, t),
+            _ => false,
+        }
+    }
+
+    fn class_id_by_name(&mut self, internal_name: &str) -> Option<ClassId> {
+        if internal_name.starts_with('[') {
+            let element = internal_name.trim_start_matches('[');
+            let defining_loader = match element.strip_prefix('L').and_then(|e| e.strip_suffix(';')) {
+                Some(element_class) => {
+                    let element_id = self.class_id_by_name(element_class)?;
+                    self.class_record(element_id)?.defining_loader
+                }
+                None => LoaderId::BOOTSTRAP,
+            };
+            return Some(self.register_defined_class(defining_loader, internal_name.to_owned()));
+        }
+        self.ensure_class_ready(internal_name);
+        self.class_id_for_name(internal_name)
+            .or_else(|| self.loaded_class_id_by_name(internal_name))
     }
 }

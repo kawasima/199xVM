@@ -18,7 +18,7 @@ impl Vm {
         let Some(method) = self.find_method_by_name(class_name, method_name, descriptor) else {
             return self.undeclared_native_static(class_name, method_name, descriptor, &args);
         };
-        self.ensure_initialized(&method.class_initialized, &method.class_name)?;
+        self.ensure_initialized(&method.class_initialized, method.class_id)?;
         let invoked = self.invoke_method(&method, None, args, true)?;
         self.complete_invocation(invoked)
     }
@@ -333,7 +333,7 @@ impl Vm {
         let Some(method) = self.find_method_by_name(class_name, method_name, descriptor) else {
             return self.undeclared_native_static(class_name, method_name, descriptor, &args);
         };
-        self.ensure_initialized(&method.class_initialized, &method.class_name)?;
+        self.ensure_initialized(&method.class_initialized, method.class_id)?;
         match self.invoke_method(&method, None, args, true)? {
             Invoked::Frame(frame) => {
                 // Run on the main thread so spawned threads are scheduled cooperatively.

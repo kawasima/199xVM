@@ -227,24 +227,26 @@ impl super::Vm {
                 };
                 let initialize = _args.get(1).map(|v| v.as_int() != 0).unwrap_or(true);
                 let internal = Self::class_internal_name_from_runtime_name(&runtime_name);
-                self.ensure_class_ready(&internal);
-                match self.classes.get(&internal) {
-                    Some(super::LazyClass::Ready(_)) => {}
-                    Some(super::LazyClass::ParseError(msg)) => {
-                        let msg = msg.clone();
-                        self.throw_class_format_error(&msg);
-                        return Some(JValue::Void);
-                    }
-                    _ => {
-                        return Some(JValue::Ref(None)); // not found — caller checks null
-                    }
+                if internal.starts_with('[') {
+                    return Some(JValue::Ref(Some(self.class_object(internal))));
                 }
-                if initialize {
-                    if self.ensure_class_init(&internal).is_err() {
-                        return Some(JValue::Void);
-                    }
+                // The class is loaded as if `loader` initiated it. A null loader
+                // is the bootstrap loader, which has no loader object: it finds
+                // the classes the VM itself defined without calling back into
+                // ClassLoader.loadClass, which delegates here.
+                let initiating_loader = match _args.get(2).and_then(|v| v.as_ref()) {
+                    Some(loader) => self.loader_id_for_classloader(loader),
+                    None => super::LoaderId::BOOTSTRAP,
+                };
+                let class_id = match self.load_class_initiated_by(initiating_loader, &internal) {
+                    Ok(Some(class_id)) => class_id,
+                    Ok(None) => return Some(JValue::Ref(None)), // not found — caller throws
+                    Err(_) => return Some(JValue::Void),
+                };
+                if initialize && self.ensure_class_init(class_id).is_err() {
+                    return Some(JValue::Void);
                 }
-                Some(JValue::Ref(Some(self.class_object(internal))))
+                self.class_object_for_id(class_id).map(|class| JValue::Ref(Some(class)))
             }
             ("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;") => {
                 let cl = self.get_or_create_system_classloader();

@@ -298,10 +298,7 @@ impl Vm {
             first = false;
 
             let method = Rc::clone(&fi.method);
-            let exception_table = &method.code.as_ref().expect("frame runs bytecode").exception_table;
-            if let Some((handler_pc, exc_obj)) = self.find_exception_handler(
-                &fi.frame, exception_table, &method.cp, pc, err_msg,
-            ) {
+            if let Some((handler_pc, exc_obj)) = self.find_exception_handler(&method, pc, err_msg) {
                 fi.frame.stack.clear();
                 fi.frame.stack.push(exc_obj);
                 fi.frame.pc = handler_pc;

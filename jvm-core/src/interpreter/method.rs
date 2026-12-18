@@ -399,20 +399,20 @@ impl Vm {
         }
     }
 
-    /// Initialize `class_name` unless `initialized` records that it already
+    /// Initialize the class unless `initialized` records that it already
     /// is. The record is only set once initialization has completed: a class
     /// still being initialized may yet fail and must then throw
     /// `NoClassDefFoundError`.
     pub(super) fn ensure_initialized(
         &mut self,
         initialized: &Cell<bool>,
-        class_name: &str,
+        class_id: ClassId,
     ) -> Result<(), String> {
         if initialized.get() {
             return Ok(());
         }
-        self.ensure_class_init(class_name)?;
-        if self.is_initialized(class_name) {
+        self.ensure_class_init(class_id)?;
+        if self.is_initialized(class_id) {
             initialized.set(true);
         }
         Ok(())

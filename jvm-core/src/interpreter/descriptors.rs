@@ -142,20 +142,6 @@ pub(super) fn default_value_for_descriptor(desc: &str) -> JValue {
     }
 }
 
-/// Extract a class name from a JVM field descriptor.
-pub(super) fn descriptor_to_class_name(desc: &str) -> Option<String> {
-    match desc.as_bytes().first()? {
-        b'L' => {
-            let inner = &desc[1..desc.len().checked_sub(1).unwrap_or(1)];
-            Some(inner.to_string())
-        }
-        b'[' => {
-            Some(desc.to_string())
-        }
-        _ => None,
-    }
-}
-
 /// Count the number of method arguments from a JVM method descriptor.
 pub(super) fn count_args(descriptor: &str) -> usize {
     let mut count = 0usize;
