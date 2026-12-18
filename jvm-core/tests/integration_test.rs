@@ -611,6 +611,24 @@ fn invokespecial_to_native_super_method_does_not_reselect_from_receiver() {
 }
 
 #[test]
+fn invokeinterface_on_static_method_throws_icce() {
+    let result = run_jar_test("MemberSelectionTest", "invokeinterfaceOnStatic", "()Ljava/lang/String;");
+    assert_eq!(result, "java.lang.IncompatibleClassChangeError");
+}
+
+#[test]
+fn invokespecial_on_static_method_throws_icce() {
+    let result = run_jar_test("MemberSelectionTest", "invokespecialOnStatic", "()Ljava/lang/String;");
+    assert_eq!(result, "java.lang.IncompatibleClassChangeError");
+}
+
+#[test]
+fn missing_superinterface_does_not_leave_exception_pending() {
+    let result = run_jar_test("MemberSelectionTest", "missingSuperinterface", "()Ljava/lang/String;");
+    assert_eq!(result, "okok4");
+}
+
+#[test]
 fn failed_symbolic_class_resolution_repeats_same_error_family() {
     let result = run_jar_test(
         "RepeatedResolutionFailureTest",

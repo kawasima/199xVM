@@ -59,6 +59,9 @@ pub(super) struct MethodExecInfo {
 
 /// Loader-aware field resolution result for bytecode Fieldref entries.
 pub(super) struct ResolvedFieldTarget {
+    /// Not read yet: static field storage is still keyed by `owner_class`
+    /// until Phase 5 moves it to the declaring ClassId.
+    #[allow(dead_code)]
     pub owner_class_id: ClassId,
     pub owner_class: String,
     pub name: String,
@@ -76,12 +79,26 @@ pub(super) struct ResolvedMethodTarget {
     pub access_flags: u16,
 }
 
+/// ClassId → method name → descriptor → result per [`MethodLookupMode`].
+/// Nested so that a hit is found with `&str` keys, without allocating.
+type MethodLookupCache =
+    HashMap<ClassId, HashMap<String, HashMap<String, [Option<Rc<MethodLookup>>; 2]>>>;
+
 /// Whether a method lookup implements resolution (JVMS 5.4.3.3) or
 /// selection (JVMS 5.4.6).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum MethodLookupMode {
     Resolve,
     Select,
+}
+
+impl MethodLookupMode {
+    fn cache_slot(self) -> usize {
+        match self {
+            MethodLookupMode::Resolve => 0,
+            MethodLookupMode::Select => 1,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -572,7 +589,10 @@ pub struct Vm {
     /// lookups keep the identity of the class they actually found.
     class_ids_by_name: HashMap<String, ClassId>,
     /// Positive method lookup results keyed by loader-scoped class identity.
-    method_lookup_cache: HashMap<(ClassId, String, String, MethodLookupMode), MethodLookup>,
+    method_lookup_cache: MethodLookupCache,
+    /// Number of supertype resolutions that failed inside member lookups. A
+    /// lookup that saw a failure is not cached: the supertype may be defined later.
+    supertype_resolution_failures: u64,
     /// Loader-owned class identity records for defining and initiating loaders.
     class_identities: ClassIdentityRegistry,
     /// Java ClassLoader object identity to VM LoaderId side table.
@@ -638,6 +658,7 @@ impl Vm {
             classes_by_id: HashMap::new(),
             class_ids_by_name: HashMap::new(),
             method_lookup_cache: HashMap::new(),
+            supertype_resolution_failures: 0,
             class_identities: ClassIdentityRegistry::new(),
             classloader_ids: HashMap::new(),
             classloader_objects: HashMap::new(),
@@ -1258,7 +1279,17 @@ impl Vm {
             None => return,
         };
         match result {
-            Ok(cf) => { self.classes.insert(name.to_owned(), LazyClass::Ready(cf)); }
+            Ok(cf) => {
+                if let Some(&class_id) = self.class_ids_by_name.get(name) {
+                    if matches!(
+                        self.classes_by_id.get(&class_id),
+                        Some(LazyClass::PendingBytes(_) | LazyClass::PendingJarEntry(_))
+                    ) {
+                        self.classes_by_id.insert(class_id, LazyClass::Ready(cf.clone()));
+                    }
+                }
+                self.classes.insert(name.to_owned(), LazyClass::Ready(cf));
+            }
             Err(e) => {
                 eprintln!("Warning: failed to parse class '{name}': {e}");
                 self.classes.insert(name.to_owned(), LazyClass::ParseError(e));
@@ -1300,12 +1331,29 @@ impl Vm {
         self.get_class(name)
     }
 
+    /// Name under which `class_id` owns the name-keyed class table, if it does.
+    /// Such a class is parsed once: the parsed `ClassFile` is cloned into the
+    /// other table, and the clone shares its constant pool and cpCache (`Rc`).
+    fn shared_name_for_id(&self, class_id: ClassId) -> Option<String> {
+        let name = &self.class_record(class_id)?.internal_name;
+        (self.class_ids_by_name.get(name) == Some(&class_id)).then(|| name.clone())
+    }
+
     pub(in crate::interpreter) fn ensure_class_ready_by_id(&mut self, class_id: ClassId) {
         if !matches!(
             self.classes_by_id.get(&class_id),
             Some(LazyClass::PendingBytes(_) | LazyClass::PendingJarEntry(_))
         ) {
             return;
+        }
+        if let Some(name) = self.shared_name_for_id(class_id) {
+            // Parsing through the name table also fills this entry.
+            self.ensure_class_ready(&name);
+            if let Some(LazyClass::Ready(cf)) = self.classes.get(&name) {
+                let cf = cf.clone();
+                self.classes_by_id.insert(class_id, LazyClass::Ready(cf));
+                return;
+            }
         }
         let pending = self.classes_by_id.remove(&class_id);
         let expected_name = self
@@ -1695,6 +1743,29 @@ impl Vm {
         })
     }
 
+    /// Resolve a superclass or superinterface while searching for a member.
+    /// A failure skips that supertype without leaving the exception that
+    /// resolution threw pending, so it cannot surface at an unrelated call.
+    fn resolve_supertype_quietly(
+        &mut self,
+        class_id: ClassId,
+        cp: &[ConstantPoolEntry],
+        idx: u16,
+    ) -> Option<ClassId> {
+        let saved = self.pending_exception_mut().take();
+        match self.resolve_symbolic_class(class_id, cp, idx) {
+            Ok(id) => {
+                *self.pending_exception_mut() = saved;
+                Some(id)
+            }
+            Err(_) => {
+                self.supertype_resolution_failures += 1;
+                *self.pending_exception_mut() = saved;
+                None
+            }
+        }
+    }
+
     pub(crate) fn resolve_symbolic_class(
         &mut self,
         caller_class_id: ClassId,
@@ -2013,14 +2084,14 @@ impl Vm {
         let interfaces = class.interfaces.clone();
 
         for interface_index in interfaces {
-            if let Ok(interface_id) = self.resolve_symbolic_class(class_id, &cp, interface_index) {
+            if let Some(interface_id) = self.resolve_supertype_quietly(class_id, &cp, interface_index) {
                 if let Some(target) = self.find_field_owner_by_class_id(interface_id, field_name, descriptor) {
                     return Some(target);
                 }
             }
         }
         if super_class != 0 {
-            if let Ok(super_id) = self.resolve_symbolic_class(class_id, &cp, super_class) {
+            if let Some(super_id) = self.resolve_supertype_quietly(class_id, &cp, super_class) {
                 if let Some(target) = self.find_field_owner_by_class_id(super_id, field_name, descriptor) {
                     return Some(target);
                 }
@@ -2037,8 +2108,8 @@ impl Vm {
         method_name: &str,
         descriptor: &str,
     ) -> Option<ResolvedMethodTarget> {
-        match self.lookup_method(class_id, method_name, descriptor, MethodLookupMode::Resolve) {
-            MethodLookup::Found(target) => Some(target),
+        match &*self.lookup_method(class_id, method_name, descriptor, MethodLookupMode::Resolve) {
+            MethodLookup::Found(target) => Some(target.clone()),
             MethodLookup::Conflict(_) | MethodLookup::NotFound => None,
         }
     }
@@ -2051,7 +2122,7 @@ impl Vm {
         class_id: ClassId,
         method_name: &str,
         descriptor: &str,
-    ) -> MethodLookup {
+    ) -> Rc<MethodLookup> {
         self.lookup_method(class_id, method_name, descriptor, MethodLookupMode::Select)
     }
 
@@ -2070,16 +2141,30 @@ impl Vm {
         method_name: &str,
         descriptor: &str,
         mode: MethodLookupMode,
-    ) -> MethodLookup {
-        let cache_key = (class_id, method_name.to_owned(), descriptor.to_owned(), mode);
-        if let Some(cached) = self.method_lookup_cache.get(&cache_key) {
-            return cached.clone();
+    ) -> Rc<MethodLookup> {
+        if let Some(cached) = self
+            .method_lookup_cache
+            .get(&class_id)
+            .and_then(|by_name| by_name.get(method_name))
+            .and_then(|by_desc| by_desc.get(descriptor))
+            .and_then(|slots| slots[mode.cache_slot()].as_ref())
+        {
+            return Rc::clone(cached);
         }
-        let result = self.lookup_method_uncached(class_id, method_name, descriptor, mode);
-        // Negative results are not cached: a superclass or superinterface that
-        // failed to resolve may be defined later.
-        if !matches!(result, MethodLookup::NotFound) {
-            self.method_lookup_cache.insert(cache_key, result.clone());
+        let failures_before = self.supertype_resolution_failures;
+        let result = Rc::new(self.lookup_method_uncached(class_id, method_name, descriptor, mode));
+        // Negative results, and results computed while a superclass or
+        // superinterface failed to resolve, are not cached: that type may be
+        // defined later and change the answer.
+        let complete = self.supertype_resolution_failures == failures_before;
+        if complete && !matches!(*result, MethodLookup::NotFound) {
+            self.method_lookup_cache
+                .entry(class_id)
+                .or_default()
+                .entry(method_name.to_owned())
+                .or_default()
+                .entry(descriptor.to_owned())
+                .or_default()[mode.cache_slot()] = Some(Rc::clone(&result));
         }
         result
     }
@@ -2128,7 +2213,7 @@ impl Vm {
         }
         let super_class = class.super_class;
         let cp = Rc::clone(&class.constant_pool.entries);
-        self.resolve_symbolic_class(class_id, &cp, super_class).ok()
+        self.resolve_supertype_quietly(class_id, &cp, super_class)
     }
 
     /// Interface method resolution for an `InterfaceMethodref` (JVMS 5.4.3.4).
@@ -2345,8 +2430,7 @@ impl Vm {
         interfaces
             .into_iter()
             .filter_map(|interface_index| {
-                self.resolve_symbolic_class(class_id, &cp, interface_index)
-                    .ok()
+                self.resolve_supertype_quietly(class_id, &cp, interface_index)
             })
             .collect()
     }
@@ -2413,43 +2497,12 @@ impl Vm {
         method_name: &str,
         descriptor: &str,
     ) -> Option<MethodExecInfo> {
-        // Find the class that owns the method (following super/interface chain).
-        let owner = self.find_method_owner(class_name, method_name, descriptor)?;
-        self.ensure_class_ready(&owner);
-        let class = self.get_class(&owner)?;
-        // Find the method within the owning class.
-        let method_idx = class.methods.iter().position(|m| {
-            class.constant_pool.utf8(m.name_index) == method_name
-                && class.constant_pool.utf8(m.descriptor_index) == descriptor
-        })?;
-        let class_name_out = class.constant_pool.class_name(class.this_class).to_owned();
-        let descriptor_out = class.constant_pool.utf8(class.methods[method_idx].descriptor_index).to_owned();
-        let access_flags = class.methods[method_idx].access_flags;
-        let (max_locals, has_code, code, exception_table) =
-            if let Some(ca) = class.methods[method_idx].code() {
-                (ca.max_locals as usize, true, ca.code.clone(), ca.exception_table.clone())
-            } else {
-                (0, false, vec![], vec![])
-            };
-        let cp = Rc::clone(&class.constant_pool.entries);
-        let cache = Rc::clone(&class.constant_pool.cache);
-        let bootstrap_methods = class.attributes.iter().find_map(|a| {
-            if let Attribute::BootstrapMethods(bms) = a { Some(bms.clone()) } else { None }
-        }).unwrap_or_default();
-        let class_id = self.class_id_for_name(&owner);
-        Some(MethodExecInfo {
-            class_id,
-            class_name: class_name_out,
-            descriptor: descriptor_out,
-            access_flags,
-            max_locals,
-            has_code,
-            code,
-            exception_table,
-            cp,
-            cache,
-            bootstrap_methods,
-        })
+        // Select from the class stored under `class_name`, then read the method
+        // from the selected owner's own ClassId: the owner's name may map to a
+        // different class in the name-keyed table.
+        let lookup = self.find_method_target(class_name, method_name, descriptor)?;
+        let MethodLookup::Found(target) = &*lookup else { return None };
+        self.method_exec_info_for_target(target, method_name, descriptor)
     }
 
     /// Exec info for the method that resolution (JVMS 5.4.3.3) finds from
@@ -2461,7 +2514,7 @@ impl Vm {
         descriptor: &str,
     ) -> Option<MethodExecInfo> {
         let owner = self.find_method_owner_by_class_id(class_id, method_name, descriptor)?;
-        self.method_exec_info_for_target(owner, method_name, descriptor)
+        self.method_exec_info_for_target(&owner, method_name, descriptor)
     }
 
     /// Exec info for the method that selection (JVMS 5.4.6) finds from
@@ -2473,7 +2526,7 @@ impl Vm {
         method_name: &str,
         descriptor: &str,
     ) -> Result<Option<MethodExecInfo>, String> {
-        match self.select_method_by_class_id(class_id, method_name, descriptor) {
+        match &*self.select_method_by_class_id(class_id, method_name, descriptor) {
             MethodLookup::Found(owner) => {
                 Ok(self.method_exec_info_for_target(owner, method_name, descriptor))
             }
@@ -2486,7 +2539,7 @@ impl Vm {
 
     fn method_exec_info_for_target(
         &mut self,
-        owner: ResolvedMethodTarget,
+        owner: &ResolvedMethodTarget,
         method_name: &str,
         descriptor: &str,
     ) -> Option<MethodExecInfo> {
@@ -2542,12 +2595,23 @@ impl Vm {
         method_name: &str,
         descriptor: &str,
     ) -> Option<String> {
-        self.ensure_class_ready(class_name);
-        let class_id = self.class_id_for_name(class_name)?;
-        match self.select_method_by_class_id(class_id, method_name, descriptor) {
-            MethodLookup::Found(target) => Some(target.owner_class),
+        let lookup = self.find_method_target(class_name, method_name, descriptor)?;
+        match &*lookup {
+            MethodLookup::Found(target) => Some(target.owner_class.clone()),
             MethodLookup::Conflict(_) | MethodLookup::NotFound => None,
         }
+    }
+
+    fn find_method_target(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<Rc<MethodLookup>> {
+        self.ensure_class_ready(class_name);
+        let class_id = self.class_id_for_name(class_name)?;
+        let lookup = self.select_method_by_class_id(class_id, method_name, descriptor);
+        matches!(*lookup, MethodLookup::Found(_)).then_some(lookup)
     }
 
     /// If selecting `method_name` from the named class finds two or more
@@ -2559,9 +2623,8 @@ impl Vm {
         method_name: &str,
         descriptor: &str,
     ) -> Option<String> {
-        let MethodLookup::Conflict(candidates) =
-            self.select_method_by_class_id(class_id, method_name, descriptor)
-        else {
+        let lookup = self.select_method_by_class_id(class_id, method_name, descriptor);
+        let MethodLookup::Conflict(candidates) = &*lookup else {
             return None;
         };
         let owners: Vec<String> = candidates.iter().map(|c| c.owner_class.clone()).collect();

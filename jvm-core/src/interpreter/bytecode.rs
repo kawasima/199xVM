@@ -3,6 +3,8 @@ use crate::class_file::{BootstrapMethod, ConstantPoolEntry, ExceptionTableEntry}
 use crate::heap::{JObject, JValue, NativePayload};
 
 use super::class_identity::ClassId;
+use std::rc::Rc;
+
 use super::{ResolvedFieldTarget, Vm, ACC_STATIC};
 use super::cp_cache::{CpCache, CpCacheEntry, ResolvedFieldEntry};
 use super::descriptors::*;
@@ -1113,27 +1115,15 @@ impl Vm {
         cache: &CpCache,
         idx: u16,
         opcode: &str,
-    ) -> Result<ResolvedFieldTarget, String> {
+    ) -> Result<ResolvedFieldEntry, String> {
         if let Some(Some(CpCacheEntry::Field(entry))) = cache.borrow().get(idx as usize) {
-            return Ok(ResolvedFieldTarget {
-                owner_class_id: entry.owner_class_id,
-                owner_class: entry.owner_class.clone(),
-                name: entry.field_name.clone(),
-                descriptor: entry.field_descriptor.clone(),
-                access_flags: entry.access_flags,
-            });
+            return Ok(Rc::clone(entry));
         }
 
         let caller_class_id = caller_class_id
             .ok_or_else(|| format!("java/lang/NoClassDefFoundError: missing caller for {opcode}"))?;
-        let target = self.resolve_field_reference(caller_class_id, cp, idx)?;
-        cache.borrow_mut()[idx as usize] = Some(CpCacheEntry::Field(ResolvedFieldEntry {
-            owner_class_id: target.owner_class_id,
-            owner_class: target.owner_class.clone(),
-            field_name: target.name.clone(),
-            field_descriptor: target.descriptor.clone(),
-            access_flags: target.access_flags,
-        }));
+        let target: ResolvedFieldEntry = Rc::new(self.resolve_field_reference(caller_class_id, cp, idx)?);
+        cache.borrow_mut()[idx as usize] = Some(CpCacheEntry::Field(Rc::clone(&target)));
         Ok(target)
     }
 

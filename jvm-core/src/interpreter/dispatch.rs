@@ -135,6 +135,22 @@ impl Vm {
         }
     }
 
+    /// invokespecial and invokeinterface require an instance method
+    /// (JVMS 6.5): a static resolved method raises IncompatibleClassChangeError.
+    fn require_instance_method(
+        &mut self,
+        target: Option<&super::ResolvedMethodTarget>,
+        opcode: &str,
+    ) -> Result<(), String> {
+        let Some(target) = target else { return Ok(()) };
+        if target.access_flags & 0x0008 == 0 {
+            return Ok(());
+        }
+        let detail = format!("{opcode} {}.{}{}", target.owner_class, target.name, target.descriptor);
+        self.throw_incompatible_class_change_error(&detail);
+        Err(format!("java/lang/IncompatibleClassChangeError: {detail}"))
+    }
+
     /// Build a FrameInfo from a pre-resolved MethodExecInfo (avoids double resolution).
     pub(super) fn build_static_frame_from_exec_info(
         &mut self,
@@ -386,6 +402,7 @@ impl Vm {
             Some(caller) => Some(self.resolve_method_reference(caller, cp, idx)?),
             None => None,
         };
+        self.require_instance_method(resolved_target.as_ref(), "invokespecial")?;
         let resolved_class_name = resolved_target
             .as_ref()
             .map(|target| target.owner_class.as_str())
@@ -475,6 +492,7 @@ impl Vm {
             Some(caller) => Some(self.resolve_method_reference(caller, cp, idx)?),
             None => None,
         };
+        self.require_instance_method(resolved_target.as_ref(), "invokeinterface")?;
         let resolved_class_name = resolved_target
             .as_ref()
             .map(|target| target.owner_class.as_str())

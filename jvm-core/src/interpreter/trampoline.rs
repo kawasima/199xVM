@@ -748,6 +748,14 @@ impl Vm {
             }
         }
 
+        // The name-based lookup below must not stand in for a known owner whose
+        // name maps to a different class (another loader's class of that name).
+        if let Some(owner_id) = resolved_owner_class_id {
+            if self.class_id_for_name(class_name) != Some(owner_id) {
+                return Ok(None);
+            }
+        }
+
         let resolved = if self.method_exists(class_name, method_name, descriptor) {
             descriptor.to_owned()
         } else {
