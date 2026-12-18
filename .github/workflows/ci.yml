@@ -37,7 +37,7 @@ jobs:
             ${{ runner.os }}-rust-target-
 
       - name: Build tool containers
-        run: docker compose build java node rust
+        run: docker compose build java node rust clojure
 
       - name: Build WebAssembly package
         run: docker compose run --rm rust make wasm
@@ -51,8 +51,17 @@ jobs:
       - name: Build test classes
         run: docker compose run --rm java make test-bundle
 
-      - name: Run Rust unit tests
-        run: docker compose run --rm rust cargo test --package jvm-core --lib
+      - name: Build Clojure validation jars
+        run: docker compose run --rm clojure make clj-smoke-bundle
+
+      - name: Run Rust unit and integration tests
+        run: docker compose run --rm rust cargo test --package jvm-core --lib --tests
+
+      - name: Run web compiler tests
+        run: docker compose run --rm node make test
+
+      - name: Run launcher tests
+        run: docker compose run --rm node make launcher-test
 
       - name: Make Rust cache readable
         if: always()
