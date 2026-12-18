@@ -62,6 +62,18 @@ public class CharsetCodingTest {
         sb.append('|').append(read.toString().equals(text));
         sb.append('|').append(new InputStreamReader(new ByteArrayInputStream(new byte[0]), "UTF-8").getEncoding());
 
+        // The byte-order mark chooses the byte order; the encoding stays UTF-16.
+        ByteArrayOutputStream u16out = new ByteArrayOutputStream();
+        OutputStreamWriter u16w = new OutputStreamWriter(u16out, "UTF-16");
+        u16w.write("a");
+        u16w.flush();
+        u16w.write("b");
+        u16w.flush();
+        sb.append('|').append(u16w.getEncoding()).append(java.util.Arrays.toString(u16out.toByteArray()));
+        InputStreamReader u16r = new InputStreamReader(
+            new ByteArrayInputStream(new byte[] { -1, -2, 97, 0, 98, 0 }), "UTF-16");
+        sb.append(',').append((char) u16r.read()).append(u16r.getEncoding()).append((char) u16r.read());
+
         ByteArrayOutputStream pout = new ByteArrayOutputStream();
         PrintStream ps = new PrintStream(pout, true, "UTF-8");
         ps.print(text);

@@ -39,7 +39,11 @@ import java.nio.charset.UnsupportedCharsetException;
 final class StreamDecoder {
     private final InputStream in;
     private final Object lock;
-    private Charset cs;
+    // The charset the reader was made with, which getEncoding names.
+    private final Charset cs;
+    // The charset that decodes the bytes: cs, or for UTF-16 the byte order
+    // its byte-order mark chooses.
+    private Charset coder;
     private boolean closed;
     private boolean eof;
     // The bytes of an incomplete character at the end of the last read.
@@ -52,6 +56,7 @@ final class StreamDecoder {
         this.in = in;
         this.lock = lock;
         this.cs = cs;
+        this.coder = cs;
     }
 
     static StreamDecoder forInputStreamReader(InputStream in, Object lock, String charsetName)
@@ -133,7 +138,7 @@ final class StreamDecoder {
             decode(buf, 0, total);
             return true;
         }
-        if (cs.name().equals("UTF-16")) {
+        if (coder.name().equals("UTF-16")) {
             if (total < 2) {
                 pending = java.util.Arrays.copyOf(buf, total);
                 return true;
@@ -141,7 +146,7 @@ final class StreamDecoder {
             // UnicodeDecoder: a byte-order mark chooses the byte order once.
             int mark = ((buf[0] & 0xff) << 8) | (buf[1] & 0xff);
             boolean little = mark == 0xfffe;
-            cs = Charset.forName(little ? "UTF-16LE" : "UTF-16BE");
+            coder = Charset.forName(little ? "UTF-16LE" : "UTF-16BE");
             start = (mark == 0xfeff || little) ? 2 : 0;
         }
         int end = completeLength(buf, start, total);
@@ -151,13 +156,13 @@ final class StreamDecoder {
     }
 
     private void decode(byte[] buf, int from, int to) {
-        chars = new String(buf, from, to - from, cs).toCharArray();
+        chars = new String(buf, from, to - from, coder).toCharArray();
         charPos = 0;
     }
 
     // The end of the characters in buf[from, to) that are complete.
     private int completeLength(byte[] buf, int from, int to) {
-        switch (cs.name()) {
+        switch (coder.name()) {
             case "UTF-8": {
                 // Find the last lead byte and see whether its sequence is all here.
                 int i = to;
@@ -175,7 +180,7 @@ final class StreamDecoder {
             case "UTF-16LE": {
                 int end = from + ((to - from) & ~1);
                 if (end - from >= 2) {
-                    boolean big = cs.name().equals("UTF-16BE");
+                    boolean big = coder.name().equals("UTF-16BE");
                     char last = big
                         ? (char) (((buf[end - 2] & 0xff) << 8) | (buf[end - 1] & 0xff))
                         : (char) (((buf[end - 1] & 0xff) << 8) | (buf[end - 2] & 0xff));

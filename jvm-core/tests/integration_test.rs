@@ -1006,7 +1006,7 @@ fn character_properties_follow_unicode_data() {
 #[test]
 fn strings_readers_and_writers_code_with_their_charset() {
     let result = run_jar_test("CharsetCodingTest", "run", "()Ljava/lang/String;");
-    assert_eq!(result, "UTF-8=[97, -61, -87, -29, -127, -126, -16, -97, -104, -128]>61,e9,3042,d83d,de00 ISO-8859-1=[97, -23, 63, 63]>61,e9,3f,3f US-ASCII=[97, 63, 63, 63]>61,3f,3f,3f UTF-16=[-2, -1, 0, 97, 0, -23, 48, 66, -40, 61, -34, 0]>61,e9,3042,d83d,de00 UTF-16BE=[0, 97, 0, -23, 48, 66, -40, 61, -34, 0]>61,e9,3042,d83d,de00 UTF-16LE=[97, 0, -23, 0, 66, 48, 61, -40, 0, -34]>61,e9,3042,d83d,de00 |78,fffd,79,fffd|fffd,fffd|[63, 120]|4|sbsbuf|12353|true|SIOOBE|UEE|[-16, -97, -104, -128, -61, -87]|true|UTF8|true|e9,20,3042");
+    assert_eq!(result, "UTF-8=[97, -61, -87, -29, -127, -126, -16, -97, -104, -128]>61,e9,3042,d83d,de00 ISO-8859-1=[97, -23, 63, 63]>61,e9,3f,3f US-ASCII=[97, 63, 63, 63]>61,3f,3f,3f UTF-16=[-2, -1, 0, 97, 0, -23, 48, 66, -40, 61, -34, 0]>61,e9,3042,d83d,de00 UTF-16BE=[0, 97, 0, -23, 48, 66, -40, 61, -34, 0]>61,e9,3042,d83d,de00 UTF-16LE=[97, 0, -23, 0, 66, 48, 61, -40, 0, -34]>61,e9,3042,d83d,de00 |78,fffd,79,fffd|fffd,fffd|[63, 120]|4|sbsbuf|12353|true|SIOOBE|UEE|[-16, -97, -104, -128, -61, -87]|true|UTF8|UTF-16[-2, -1, 0, 97, 0, 98],aUTF-16b|true|e9,20,3042");
 }
 
 // Expected values from JDK 25.

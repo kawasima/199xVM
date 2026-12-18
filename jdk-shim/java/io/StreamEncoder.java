@@ -39,7 +39,11 @@ import java.nio.charset.UnsupportedCharsetException;
 final class StreamEncoder {
     private final OutputStream out;
     private final Object lock;
-    private Charset cs;
+    // The charset the writer was made with, which getEncoding names.
+    private final Charset cs;
+    // The charset that encodes the next characters: cs, or for UTF-16
+    // big-endian units once the byte-order mark is written.
+    private Charset coder;
     private boolean closed;
     // A high surrogate at the end of the last write, or 0.
     private char leftover;
@@ -48,6 +52,7 @@ final class StreamEncoder {
         this.out = out;
         this.lock = lock;
         this.cs = cs;
+        this.coder = cs;
     }
 
     static StreamEncoder forOutputStreamWriter(OutputStream out, Object lock, String charsetName)
@@ -121,10 +126,10 @@ final class StreamEncoder {
         if (n == 0) {
             return;
         }
-        byte[] bytes = new String(chars, 0, n).getBytes(cs);
+        byte[] bytes = new String(chars, 0, n).getBytes(coder);
         // UTF-16 writes its byte-order mark once, then big-endian units.
-        if (cs.name().equals("UTF-16")) {
-            cs = Charset.forName("UTF-16BE");
+        if (coder.name().equals("UTF-16")) {
+            coder = Charset.forName("UTF-16BE");
         }
         out.write(bytes, 0, bytes.length);
     }
