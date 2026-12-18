@@ -8,18 +8,18 @@
 //! - Integer / long / reference comparisons and control flow
 //! - Native stubs for `java.lang.*` and `java.util.*`
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
 use crate::class_file::{
-    self, Attribute, BootstrapMethod, ClassFile, ConstantPoolEntry, ExceptionTableEntry,
+    self, ClassFile, ConstantPoolEntry,
 };
 use crate::heap::{JavaStringValue, JObject, JRef, JValue};
 use class_identity::{ClassId, ClassIdentityRegistry, ClassRecord, DefineClassError, LoaderId};
+pub(crate) use method::Method;
 
 type OwnedJarArchive = zip::ZipArchive<std::io::Cursor<Vec<u8>>>;
 
@@ -28,34 +28,6 @@ const ACC_PRIVATE: u16 = 0x0002;
 const ACC_STATIC: u16 = 0x0008;
 const ACC_INTERFACE: u16 = 0x0200;
 const ACC_ABSTRACT: u16 = 0x0400;
-
-/// All execution-time data extracted from a resolved method in a single pass.
-/// Returned by [`Vm::resolve_method_exec_info`] to avoid repeated `find_method`
-/// calls and to give each field a self-documenting name.
-pub(super) struct MethodExecInfo {
-    /// Loader-scoped class identity that owns the resolved method.
-    pub class_id: Option<ClassId>,
-    /// Internal class name that owns the resolved method.
-    pub class_name: String,
-    /// Resolved method descriptor (may differ from the call-site descriptor for generics).
-    pub descriptor: String,
-    /// `Code.max_locals` (0 if the method has no `Code` attribute).
-    pub max_locals: usize,
-    /// `true` when the method has a `Code` attribute (i.e. is not abstract/native).
-    pub has_code: bool,
-    /// Raw bytecode.
-    pub code: Vec<u8>,
-    /// Exception handler table.
-    pub exception_table: Vec<ExceptionTableEntry>,
-    /// Shared constant-pool entries (`Rc` for O(1) clone).
-    pub cp: Rc<Vec<ConstantPoolEntry>>,
-    /// Per-constant-pool resolution cache from the owning class.
-    pub cache: cp_cache::CpCache,
-    /// Bootstrap methods from the `BootstrapMethods` attribute.
-    pub bootstrap_methods: Vec<BootstrapMethod>,
-    /// `access_flags` from the method_info entry.
-    pub access_flags: u16,
-}
 
 /// Loader-aware field resolution result for bytecode Fieldref entries.
 pub(super) struct ResolvedFieldTarget {
@@ -70,16 +42,6 @@ pub(super) struct ResolvedFieldTarget {
     /// Set once the owner class has been initialized for a static access,
     /// so a cached getstatic/putstatic skips the initialization check.
     pub owner_initialized: std::cell::Cell<bool>,
-}
-
-/// Loader-aware method resolution result for bytecode Methodref entries.
-#[derive(Clone)]
-pub(super) struct ResolvedMethodTarget {
-    pub owner_class_id: ClassId,
-    pub owner_class: String,
-    pub name: String,
-    pub descriptor: String,
-    pub access_flags: u16,
 }
 
 /// ClassId → method name → descriptor → result per [`MethodLookupMode`].
@@ -106,9 +68,9 @@ impl MethodLookupMode {
 
 #[derive(Clone)]
 pub(super) enum MethodLookup {
-    Found(ResolvedMethodTarget),
+    Found(Rc<Method>),
     /// Two or more non-abstract maximally-specific superinterface methods.
-    Conflict(Vec<ResolvedMethodTarget>),
+    Conflict(Vec<Rc<Method>>),
     NotFound,
 }
 
@@ -327,6 +289,7 @@ mod descriptors;
 mod dispatch;
 mod frame;
 mod invoke;
+mod method;
 pub(crate) mod launcher;
 mod native_static;
 mod native_virtual;
@@ -591,6 +554,8 @@ pub struct Vm {
     /// ClassId of the class whose bytes occupy `classes[name]`, so name-keyed
     /// lookups keep the identity of the class they actually found.
     class_ids_by_name: HashMap<String, ClassId>,
+    /// The methods each class declares, built on first lookup.
+    method_tables: HashMap<ClassId, Rc<[Rc<Method>]>>,
     /// Positive method lookup results keyed by loader-scoped class identity.
     method_lookup_cache: MethodLookupCache,
     /// Number of supertype resolutions that failed inside member lookups. A
@@ -618,8 +583,6 @@ pub struct Vm {
     pub(in crate::interpreter) clinit_failed: HashSet<String>,
     /// Canonical Class objects keyed by loader-scoped class identity.
     pub(in crate::interpreter) class_pool: HashMap<ClassId, JRef>,
-    /// Heap object identity to its loader-scoped class identity.
-    pub(in crate::interpreter) object_class_ids: HashMap<usize, (Weak<RefCell<JObject>>, ClassId)>,
     /// Buffered `System.out.print` content until newline/println.
     pub(in crate::interpreter) stdout_buffer: String,
     /// Buffered `System.err.print` content until newline/println.
@@ -663,6 +626,7 @@ impl Vm {
             classes: HashMap::new(),
             classes_by_id: HashMap::new(),
             class_ids_by_name: HashMap::new(),
+            method_tables: HashMap::new(),
             method_lookup_cache: HashMap::new(),
             supertype_resolution_failures: 0,
             clinit_depth: 0,
@@ -675,7 +639,6 @@ impl Vm {
             clinit_done: HashSet::new(),
             clinit_failed: HashSet::new(),
             class_pool: HashMap::new(),
-            object_class_ids: HashMap::new(),
             stdout_buffer: String::new(),
             stderr_buffer: String::new(),
             stdin_mode: StdioMode::Pipe,
@@ -727,18 +690,6 @@ impl Vm {
     /// address reuse after deallocation.
     fn object_id(obj: &JRef) -> usize {
         Rc::as_ptr(obj) as *const () as usize
-    }
-
-    pub(in crate::interpreter) fn record_object_class_id(&mut self, obj: &JRef, class_id: ClassId) {
-        self.object_class_ids.insert(Self::object_id(obj), (Rc::downgrade(obj), class_id));
-    }
-
-    pub(in crate::interpreter) fn class_id_for_object(&self, obj: &JRef) -> Option<ClassId> {
-        let (recorded, class_id) = self.object_class_ids.get(&Self::object_id(obj))?;
-        recorded
-            .upgrade()
-            .filter(|existing| Rc::ptr_eq(existing, obj))
-            .map(|_| *class_id)
     }
 
     /// Acquire the monitor for the given object (monitorenter).
@@ -993,8 +944,11 @@ impl Vm {
     }
 
     /// Set a pending IllegalMonitorStateException from an error message.
+    /// `err_msg` is a monitor operation's error, which names the exception class.
     pub(in crate::interpreter) fn throw_illegal_monitor_state(&mut self, err_msg: &str) {
-        let exc = self.new_vm_exception_message("java/lang/IllegalMonitorStateException", err_msg);
+        let class = "java/lang/IllegalMonitorStateException";
+        let detail = err_msg.strip_prefix(class).and_then(|d| d.strip_prefix(": ")).unwrap_or(err_msg);
+        let exc = self.new_vm_exception_message(class, detail);
         *self.pending_exception_mut() = Some(exc);
     }
 
@@ -1022,16 +976,12 @@ impl Vm {
 
         // Build a frame for `run()V` on the Thread object.
         let class_name = thread_obj.borrow().class_name.clone();
-        let fi = self.build_virtual_frame_inner(
-            thread_obj, &class_name, "run", "()V", vec![], false,
-        )?;
-        match fi {
-            Some(frame_info) => {
+        match self.invoke_by_name(thread_obj, &class_name, "run", "()V", vec![], false)? {
+            method::Invoked::Frame(frame_info) => {
                 self.scheduler.thread_mut(id).unwrap().call_stack.push(frame_info);
             }
-            None => {
-                // run() is not found in bytecode — this shouldn't happen for Thread
-                // subclasses, but handle gracefully by marking terminated.
+            method::Invoked::Returned(_) => {
+                // A native run() already finished.
                 self.scheduler.thread_mut(id).unwrap().state = ThreadState::Terminated;
             }
         }
@@ -1929,7 +1879,7 @@ impl Vm {
             .map(|record| record.internal_name.clone())
             .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid resolved class".to_owned())?;
         let obj = JObject::new(class_name);
-        self.record_object_class_id(&obj, class_id);
+        obj.borrow_mut().class_id = Some(class_id);
         Ok(obj)
     }
 
@@ -1943,7 +1893,7 @@ impl Vm {
             .map(|record| record.internal_name.clone())
             .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid array class".to_owned())?;
         let obj = JObject::new_array(class_name, elements);
-        self.record_object_class_id(&obj, class_id);
+        obj.borrow_mut().class_id = Some(class_id);
         Ok(obj)
     }
 
@@ -2020,7 +1970,7 @@ impl Vm {
         caller_class_id: ClassId,
         cp: &[ConstantPoolEntry],
         idx: u16,
-    ) -> Result<ResolvedMethodTarget, String> {
+    ) -> Result<Rc<Method>, String> {
         let (class_index, name_and_type_index, is_interface_ref) = match cp.get(idx as usize) {
             Some(ConstantPoolEntry::Methodref { class_index, name_and_type_index }) => {
                 (*class_index, *name_and_type_index, false)
@@ -2115,23 +2065,11 @@ impl Vm {
         class_id: ClassId,
         method_name: &str,
         descriptor: &str,
-    ) -> Option<ResolvedMethodTarget> {
+    ) -> Option<Rc<Method>> {
         match &*self.lookup_method(class_id, method_name, descriptor, MethodLookupMode::Resolve) {
-            MethodLookup::Found(target) => Some(target.clone()),
+            MethodLookup::Found(target) => Some(Rc::clone(target)),
             MethodLookup::Conflict(_) | MethodLookup::NotFound => None,
         }
-    }
-
-    /// Method selection for virtual, interface and special dispatch starting at
-    /// `class_id` (JVMS 5.4.6). `Conflict` means more than one maximally-specific
-    /// default method applies, which must raise `IncompatibleClassChangeError`.
-    pub(super) fn select_method_by_class_id(
-        &mut self,
-        class_id: ClassId,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Rc<MethodLookup> {
-        self.lookup_method(class_id, method_name, descriptor, MethodLookupMode::Select)
     }
 
     /// Shared lookup for resolution and selection:
@@ -2143,7 +2081,7 @@ impl Vm {
     /// Step 2 only runs after the whole superclass chain has been searched, so a
     /// default method inherited through a superclass's interface never hides a
     /// more specific one declared by a subinterface that C implements.
-    fn lookup_method(
+    pub(super) fn lookup_method(
         &mut self,
         class_id: ClassId,
         method_name: &str,
@@ -2190,7 +2128,7 @@ impl Vm {
             if chain.contains(&id) {
                 break;
             }
-            if let Some(target) = self.declared_method_by_class_id(id, method_name, descriptor) {
+            if let Some(target) = self.declared_method(id, method_name, descriptor) {
                 return MethodLookup::Found(target);
             }
             chain.push(id);
@@ -2214,6 +2152,10 @@ impl Vm {
     }
 
     fn superclass_id(&mut self, class_id: ClassId) -> Option<ClassId> {
+        // An array class has no class file; its superclass is Object (JLS 10.8).
+        if self.class_record(class_id).is_some_and(|record| record.internal_name.starts_with('[')) {
+            return self.loaded_class_id_by_name("java/lang/Object");
+        }
         self.ensure_class_ready_by_id(class_id);
         let class = self.get_class_by_id(class_id)?;
         if class.super_class == 0 {
@@ -2230,10 +2172,8 @@ impl Vm {
         interface_id: ClassId,
         method_name: &str,
         descriptor: &str,
-    ) -> Option<ResolvedMethodTarget> {
-        if let Some(target) =
-            self.declared_method_by_class_id(interface_id, method_name, descriptor)
-        {
+    ) -> Option<Rc<Method>> {
+        if let Some(target) = self.declared_method(interface_id, method_name, descriptor) {
             return Some(target);
         }
         if let Some(target) = self.object_public_instance_method(method_name, descriptor) {
@@ -2258,14 +2198,14 @@ impl Vm {
     /// candidates as a conflict.
     fn choose_superinterface_method_candidate(
         &mut self,
-        candidates: Vec<ResolvedMethodTarget>,
+        candidates: Vec<Rc<Method>>,
         mode: MethodLookupMode,
     ) -> MethodLookup {
         let mut maximally_specific = Vec::new();
         for (index, candidate) in candidates.iter().enumerate() {
             let shadowed_by_subinterface = candidates.iter().any(|other| {
-                other.owner_class_id != candidate.owner_class_id
-                    && self.interface_extends_by_id(other.owner_class_id, candidate.owner_class_id)
+                other.class_id != candidate.class_id
+                    && self.interface_extends_by_id(other.class_id, candidate.class_id)
             });
             if !shadowed_by_subinterface {
                 maximally_specific.push(index);
@@ -2296,38 +2236,13 @@ impl Vm {
         MethodLookup::Found(candidates.into_iter().nth(chosen).expect("candidate index"))
     }
 
-    fn declared_method_by_class_id(
-        &mut self,
-        class_id: ClassId,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Option<ResolvedMethodTarget> {
-        self.ensure_class_ready_by_id(class_id);
-        let class = self.get_class_by_id(class_id)?;
-        for method in &class.methods {
-            let name = class.constant_pool.utf8(method.name_index);
-            let desc = class.constant_pool.utf8(method.descriptor_index);
-            if name == method_name && desc == descriptor {
-                let owner_class = class.constant_pool.class_name(class.this_class).to_owned();
-                return Some(ResolvedMethodTarget {
-                    owner_class_id: class_id,
-                    owner_class,
-                    name: name.to_owned(),
-                    descriptor: desc.to_owned(),
-                    access_flags: method.access_flags,
-                });
-            }
-        }
-        None
-    }
-
     fn object_public_instance_method(
         &mut self,
         method_name: &str,
         descriptor: &str,
-    ) -> Option<ResolvedMethodTarget> {
+    ) -> Option<Rc<Method>> {
         let object_id = self.loaded_class_id_by_name("java/lang/Object")?;
-        let target = self.declared_method_by_class_id(object_id, method_name, descriptor)?;
+        let target = self.declared_method(object_id, method_name, descriptor)?;
         if Self::is_public_instance_method(target.access_flags) {
             Some(target)
         } else {
@@ -2352,7 +2267,7 @@ impl Vm {
         class_or_interface_id: ClassId,
         method_name: &str,
         descriptor: &str,
-    ) -> Vec<ResolvedMethodTarget> {
+    ) -> Vec<Rc<Method>> {
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
         for direct_interface_id in self.direct_interface_ids(class_or_interface_id) {
@@ -2373,14 +2288,12 @@ impl Vm {
         method_name: &str,
         descriptor: &str,
         seen: &mut HashSet<ClassId>,
-        candidates: &mut Vec<ResolvedMethodTarget>,
+        candidates: &mut Vec<Rc<Method>>,
     ) {
         if !seen.insert(interface_id) {
             return;
         }
-        if let Some(target) =
-            self.declared_method_by_class_id(interface_id, method_name, descriptor)
-        {
+        if let Some(target) = self.declared_method(interface_id, method_name, descriptor) {
             if Self::is_inherited_interface_method_candidate(target.access_flags) {
                 candidates.push(target);
             }
@@ -2451,266 +2364,11 @@ impl Vm {
         access_flags & (ACC_PRIVATE | ACC_STATIC) == 0
     }
 
-    /// Find the `access_flags` of a method by name and descriptor in a class
-    /// (including super-chain). Returns `None` if the method is not found.
-    ///
-    /// This is the lightweight variant used by invoke paths to decide dispatch
-    /// strategy before calling `resolve_method_exec_info`.
-    pub fn find_method_flags(
-        &mut self,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Option<u16> {
-        self.ensure_class_ready(class_name);
-        let class = self.get_class(class_name)?;
-        for m in &class.methods {
-            let n = class.constant_pool.utf8(m.name_index);
-            let d = class.constant_pool.utf8(m.descriptor_index);
-            if n == method_name && d == descriptor {
-                return Some(m.access_flags);
-            }
-        }
-        // Resolve super/interface names while we still hold the borrow, then release it.
-        // String allocation happens only here (not on the fast path where method is found above).
-        let super_name: Option<String> = if class.super_class != 0 {
-            Some(class.constant_pool.class_name(class.super_class).to_owned())
-        } else {
-            None
-        };
-        let iface_names: Vec<String> = class.interfaces.iter()
-            .map(|&idx| class.constant_pool.class_name(idx).to_owned())
-            .collect();
-        // borrow on `class` ends here
-        if let Some(super_name) = super_name {
-            if let Some(f) = self.find_method_flags(&super_name, method_name, descriptor) {
-                return Some(f);
-            }
-        }
-        for iface_name in &iface_names {
-            if let Some(f) = self.find_method_flags(iface_name, method_name, descriptor) {
-                return Some(f);
-            }
-        }
-        None
-    }
-
-    /// Resolve a method and extract all execution-time data in a single pass.
-    ///
-    /// This avoids repeated method-lookup calls and eliminates the full clone of
-    /// the constant pool that was previously needed to release the borrow on `self`.
-    pub(super) fn resolve_method_exec_info(
-        &mut self,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Option<MethodExecInfo> {
-        // Select from the class stored under `class_name`, then read the method
-        // from the selected owner's own ClassId: the owner's name may map to a
-        // different class in the name-keyed table.
-        let lookup = self.find_method_target(class_name, method_name, descriptor)?;
-        let MethodLookup::Found(target) = &*lookup else { return None };
-        self.method_exec_info_for_target(target, method_name, descriptor)
-    }
-
-    /// Exec info for the method that resolution (JVMS 5.4.3.3) finds from
-    /// `class_id`. Use for invokestatic and reflection on a known owner.
-    pub(super) fn resolve_method_exec_info_for_class_id(
-        &mut self,
-        class_id: ClassId,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Option<MethodExecInfo> {
-        let owner = self.find_method_owner_by_class_id(class_id, method_name, descriptor)?;
-        self.method_exec_info_for_target(&owner, method_name, descriptor)
-    }
-
-    /// Exec info for the method that selection (JVMS 5.4.6) finds from
-    /// `class_id`. Conflicting default methods raise
-    /// `IncompatibleClassChangeError`.
-    pub(super) fn select_method_exec_info_for_class_id(
-        &mut self,
-        class_id: ClassId,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Result<Option<MethodExecInfo>, String> {
-        match &*self.select_method_by_class_id(class_id, method_name, descriptor) {
-            MethodLookup::Found(owner) => {
-                Ok(self.method_exec_info_for_target(owner, method_name, descriptor))
-            }
-            MethodLookup::Conflict(_) => Err(self
-                .method_selection_conflict(class_id, method_name, descriptor)
-                .expect("cached conflict")),
-            MethodLookup::NotFound => Ok(None),
-        }
-    }
-
-    fn method_exec_info_for_target(
-        &mut self,
-        owner: &ResolvedMethodTarget,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Option<MethodExecInfo> {
-        self.ensure_class_ready_by_id(owner.owner_class_id);
-        let class = self.get_class_by_id(owner.owner_class_id)?;
-        let method_idx = class.methods.iter().position(|m| {
-            class.constant_pool.utf8(m.name_index) == method_name
-                && class.constant_pool.utf8(m.descriptor_index) == descriptor
-        })?;
-        let class_name_out = class.constant_pool.class_name(class.this_class).to_owned();
-        let descriptor_out = class.constant_pool.utf8(class.methods[method_idx].descriptor_index).to_owned();
-        let access_flags = class.methods[method_idx].access_flags;
-        let (max_locals, has_code, code, exception_table) =
-            if let Some(ca) = class.methods[method_idx].code() {
-                (ca.max_locals as usize, true, ca.code.clone(), ca.exception_table.clone())
-            } else {
-                (0, false, vec![], vec![])
-            };
-        let cp = Rc::clone(&class.constant_pool.entries);
-        let cache = Rc::clone(&class.constant_pool.cache);
-        let bootstrap_methods = class.attributes.iter().find_map(|a| {
-            if let Attribute::BootstrapMethods(bms) = a { Some(bms.clone()) } else { None }
-        }).unwrap_or_default();
-        Some(MethodExecInfo {
-            class_id: Some(owner.owner_class_id),
-            class_name: class_name_out,
-            descriptor: descriptor_out,
-            access_flags,
-            max_locals,
-            has_code,
-            code,
-            exception_table,
-            cp,
-            cache,
-            bootstrap_methods,
-        })
-    }
-
     /// ClassId of the class stored under `name` in the name-keyed class table.
-    /// Name-based dispatch paths use it so that they search the hierarchy of the
-    /// class they actually found, whichever loader defined it.
+    /// Name-based paths use it so that they search the hierarchy of the class
+    /// they actually found, whichever loader defined it.
     pub(in crate::interpreter) fn class_id_for_name(&self, name: &str) -> Option<ClassId> {
         self.class_ids_by_name.get(name).copied()
-    }
-
-    /// Find the name of the class that owns a given method, using method
-    /// selection (JVMS 5.4.6) from the named class.
-    /// Returns `None` when no method applies or when maximally-specific default
-    /// methods conflict; [`Self::method_selection_conflict`] tells them apart.
-    fn find_method_owner(
-        &mut self,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Option<String> {
-        let lookup = self.find_method_target(class_name, method_name, descriptor)?;
-        match &*lookup {
-            MethodLookup::Found(target) => Some(target.owner_class.clone()),
-            MethodLookup::Conflict(_) | MethodLookup::NotFound => None,
-        }
-    }
-
-    fn find_method_target(
-        &mut self,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Option<Rc<MethodLookup>> {
-        self.ensure_class_ready(class_name);
-        let class_id = self.class_id_for_name(class_name)?;
-        let lookup = self.select_method_by_class_id(class_id, method_name, descriptor);
-        matches!(*lookup, MethodLookup::Found(_)).then_some(lookup)
-    }
-
-    /// If selecting `method_name` from the named class finds two or more
-    /// non-abstract maximally-specific default methods, set a pending
-    /// `IncompatibleClassChangeError` and return it as an error string.
-    pub(in crate::interpreter) fn method_selection_conflict(
-        &mut self,
-        class_id: ClassId,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Option<String> {
-        let lookup = self.select_method_by_class_id(class_id, method_name, descriptor);
-        let MethodLookup::Conflict(candidates) = &*lookup else {
-            return None;
-        };
-        let owners: Vec<String> = candidates.iter().map(|c| c.owner_class.clone()).collect();
-        let detail = format!(
-            "conflicting default methods: {method_name}{descriptor} in {}",
-            owners.join(", ")
-        );
-        self.throw_incompatible_class_change_error(&detail);
-        Some(format!("java/lang/IncompatibleClassChangeError: {detail}"))
-    }
-
-    /// Returns `true` if the named method exists in the class hierarchy.
-    /// Used to check method existence before dispatch without borrowing ClassFile data.
-    pub(in crate::interpreter) fn method_exists(
-        &mut self,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-    ) -> bool {
-        self.find_method_owner(class_name, method_name, descriptor).is_some()
-    }
-
-    /// Like find_method but with relaxed matching when the compiler emits generic types.
-    /// Match priority:
-    ///   1. Exact param types match (ignoring return type)
-    ///   2. Same argument count match (ignoring both param types and return type)
-    ///   3. Varargs method (ACC_VARARGS) whose non-varargs param count <= call arg count
-    /// Returns the real descriptor string of the matched method.
-    pub(in crate::interpreter) fn find_method_real_descriptor(
-        &mut self,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-    ) -> Option<String> {
-        self.ensure_class_ready(class_name);
-        let param_part = descriptor.split(')').next().unwrap_or("(");
-        let arg_count = count_args(descriptor);
-        let class = self.get_class(class_name)?;
-        let mut arg_count_match: Option<String> = None;
-        let mut varargs_match: Option<String> = None;
-        for m in &class.methods {
-            let n = class.constant_pool.utf8(m.name_index);
-            let d = class.constant_pool.utf8(m.descriptor_index);
-            if n != method_name { continue; }
-            let d_param = d.split(')').next().unwrap_or("(");
-            if d_param == param_part {
-                return Some(d.to_owned());
-            }
-            if arg_count_match.is_none() && count_args(d) == arg_count {
-                arg_count_match = Some(d.to_owned());
-            }
-            if varargs_match.is_none() && (m.access_flags & 0x0080 != 0) {
-                let method_param_count = count_args(d);
-                let fixed = method_param_count.saturating_sub(1);
-                if arg_count >= fixed {
-                    varargs_match = Some(d.to_owned());
-                }
-            }
-        }
-        if arg_count_match.is_some() { return arg_count_match; }
-        if varargs_match.is_some() { return varargs_match; }
-        let super_name = self.get_class(class_name)
-            .filter(|c| c.super_class != 0)
-            .map(|c| c.constant_pool.class_name(c.super_class).to_owned());
-        let iface_names: Vec<String> = self.get_class(class_name)
-            .map(|c| c.interfaces.iter().map(|&idx| c.constant_pool.class_name(idx).to_owned()).collect())
-            .unwrap_or_default();
-        if let Some(super_name) = super_name {
-            if let Some(result) = self.find_method_real_descriptor(&super_name, method_name, descriptor) {
-                return Some(result);
-            }
-        }
-        for iface_name in iface_names {
-            if let Some(result) = self.find_method_real_descriptor(&iface_name, method_name, descriptor) {
-                return Some(result);
-            }
-        }
-        None
     }
 
     // ------------------------------------------------------------------
@@ -2839,7 +2497,7 @@ impl Vm {
             };
             let obj = JObject::new_array(desc, vec![elem; count]);
             let class_id = self.register_defined_class(defining_loader, desc.to_owned());
-            self.record_object_class_id(&obj, class_id);
+            obj.borrow_mut().class_id = Some(class_id);
             obj
         } else {
             let sub_desc = &desc[1..];
@@ -2855,7 +2513,7 @@ impl Vm {
                 .collect();
             let obj = JObject::new_array(desc, elements);
             let class_id = self.register_defined_class(defining_loader, desc.to_owned());
-            self.record_object_class_id(&obj, class_id);
+            obj.borrow_mut().class_id = Some(class_id);
             obj
         }
     }

@@ -188,6 +188,9 @@ pub struct JObject {
     pub fields: HashMap<String, JValue>,
     /// Underlying native payload for special types (String content, arrays, etc.).
     pub native: NativePayload,
+    /// Loader-scoped identity of the object's class when the VM created the
+    /// object from a resolved class; `None` falls back to `class_name`.
+    pub(crate) class_id: Option<crate::interpreter::class_identity::ClassId>,
 }
 
 /// Native backing storage for built-in types.
@@ -276,6 +279,7 @@ impl JObject {
             class_name: class_name.into(),
             fields: HashMap::new(),
             native: NativePayload::None,
+            class_id: None,
         }))
     }
 
@@ -285,6 +289,7 @@ impl JObject {
             class_name: "java/lang/String".to_owned(),
             fields: HashMap::new(),
             native: NativePayload::JavaString(JavaStringValue::new(s)),
+            class_id: None,
         }))
     }
 
@@ -299,6 +304,7 @@ impl JObject {
             class_name: "java/lang/String".to_owned(),
             fields: HashMap::new(),
             native: NativePayload::JavaString(value),
+            class_id: None,
         }))
     }
 
@@ -308,6 +314,7 @@ impl JObject {
             class_name: class_name.into(),
             fields: HashMap::new(),
             native: NativePayload::Array(elements),
+            class_id: None,
         }))
     }
 
@@ -317,6 +324,7 @@ impl JObject {
             class_name: "$$Lambda".to_owned(),
             fields: HashMap::new(),
             native: NativePayload::Lambda(Rc::new(f)),
+            class_id: None,
         }))
     }
 
@@ -326,6 +334,7 @@ impl JObject {
             class_name: "java/io/PrintStream".to_owned(),
             fields: HashMap::new(),
             native: NativePayload::PrintStream(is_err),
+            class_id: None,
         }))
     }
 
@@ -335,6 +344,7 @@ impl JObject {
             class_name: "java/io/ProcessPipeInputStream".to_owned(),
             fields: HashMap::new(),
             native: NativePayload::ProcessPipeInputStream,
+            class_id: None,
         }))
     }
 

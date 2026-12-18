@@ -1,12 +1,13 @@
+use std::rc::Rc;
 
 use crate::heap::{JavaStringValue, JObject, JRef, JValue, NativePayload};
 
-use super::Vm;
+use super::method::Invoked;
 use super::descriptors::*;
+use super::{MethodLookup, MethodLookupMode, Vm};
 
 impl Vm {
-    /// Execute a static method and return its result.
-    /// Uses the trampoline for bytecode methods, falls back to native for stubs.
+    /// Execute a static method by name and return its result.
     pub fn invoke_static(
         &mut self,
         class_name: &str,
@@ -14,70 +15,15 @@ impl Vm {
         descriptor: &str,
         args: Vec<JValue>,
     ) -> Result<JValue, String> {
-        // Normalize descriptor and args (varargs synthesis) once, shared by
-        // both the bytecode (trampoline) and native paths.
-        let orig_args = args;
-        let (resolved_desc, args) = match self.prepare_static_args(class_name, method_name, descriptor, orig_args.clone()) {
-            Some(pair) => pair,
-            None => {
-                // Method flags not found — try native stubs with original args/descriptor.
-                if let Some(v) = self.native_static(class_name, method_name, descriptor, &orig_args) {
-                    if let Some(err) = self.pending_exception_err() { return Err(err); }
-                    return Ok(v);
-                }
-                return Err(format!("Method not found: {class_name}.{method_name}{descriptor}"));
-            }
+        let Some(method) = self.find_method_by_name(class_name, method_name, descriptor) else {
+            return self.undeclared_native_static(class_name, method_name, descriptor, &args);
         };
-        let desc = resolved_desc.as_str();
-
-        match self.build_static_frame(class_name, method_name, desc, args.clone(), true)? {
-            Some(fi) => {
-                let frame_owner = fi.frame_owner.clone();
-                let mut call_stack = vec![fi];
-                self.run_trampoline(&mut call_stack)
-                    .map_err(|e| format!("{e}\n  at {frame_owner}"))
-            }
-            None => {
-                // Native fallback — args already have varargs synthesis applied.
-                if let Some(v) = self.native_static(class_name, method_name, desc, &args) {
-                    if let Some(err) = self.pending_exception_err() { return Err(err); }
-                    return Ok(v);
-                }
-                // Try with full locals construction for proper slot mapping.
-                let info = match self.resolve_method_exec_info(class_name, method_name, desc) {
-                    Some(info) => info,
-                    None => return Err(format!("Method not found: {class_name}.{method_name}{desc}")),
-                };
-                if !info.has_code {
-                    let (param_tokens, _) = Self::parse_method_descriptor_tokens(&info.descriptor);
-                    let mut native_args = Vec::with_capacity(param_tokens.len());
-                    let req: usize = param_tokens.iter().map(|t| if t == "J" || t == "D" { 2 } else { 1 }).sum();
-                    let mut locals = vec![JValue::Void; info.max_locals.max(req)];
-                    let mut li = 0usize;
-                    for (a, t) in args.into_iter().zip(param_tokens.iter()) {
-                        if li >= locals.len() { break; }
-                        locals[li] = self.adapt_value_for_descriptor(t, a);
-                        li += if t == "J" || t == "D" { 2 } else { 1 };
-                    }
-                    let mut slot = 0usize;
-                    for t in &param_tokens {
-                        if slot < locals.len() { native_args.push(locals[slot].clone()); }
-                        slot += if t == "J" || t == "D" { 2 } else { 1 };
-                    }
-                    if let Some(v) = self.native_static(&info.class_name, method_name, &info.descriptor, &native_args) {
-                        if let Some(err) = self.pending_exception_err() { return Err(err); }
-                        return Ok(v);
-                    }
-                }
-                Err(format!(
-                    "Native stub not found for: {}.{method_name}{}",
-                    info.class_name, info.descriptor
-                ))
-            }
-        }
+        self.ensure_initialized(&method.class_initialized, &method.class_name)?;
+        let invoked = self.invoke_method(&method, None, args, true)?;
+        self.complete_invocation(invoked)
     }
 
-    /// Execute an instance method with invokespecial semantics.
+    /// Execute `class_name`'s own instance method, as invokespecial does.
     pub fn invoke_special(
         &mut self,
         this: JRef,
@@ -86,47 +32,14 @@ impl Vm {
         descriptor: &str,
         args: Vec<JValue>,
     ) -> Result<JValue, String> {
-        // invokespecial runs `class_name`'s method, so look it up from that class,
-        // never from the receiver's runtime class.
-        let owner_class_id = self.class_id_for_name(class_name);
-        match self.build_special_frame_inner(this.clone(), owner_class_id, class_name, method_name, descriptor, args.clone(), true)? {
-            Some(fi) => {
-                let frame_owner = fi.frame_owner.clone();
-                let mut call_stack = vec![fi];
-                self.run_trampoline(&mut call_stack)
-                    .map_err(|e| format!("{e}\n  at {frame_owner}"))
-            }
-            None => self.invoke_special_native(this, class_name, method_name, descriptor, args),
-        }
+        let method = self
+            .find_method_by_name(class_name, method_name, descriptor)
+            .ok_or_else(|| format!("Special method not found: {class_name}.{method_name}{descriptor}"))?;
+        let invoked = self.invoke_method(&method, Some(this), args, true)?;
+        self.complete_invocation(invoked)
     }
 
-    /// Run the native implementation that `class_name` provides for an
-    /// invokespecial target. It never re-selects from the receiver's runtime
-    /// class: invokespecial must run the resolved owner's method even when a
-    /// subclass overrides it.
-    pub(super) fn invoke_special_native(
-        &mut self,
-        this: JRef,
-        class_name: &str,
-        method_name: &str,
-        descriptor: &str,
-        args: Vec<JValue>,
-    ) -> Result<JValue, String> {
-        let resolved = if self.method_exists(class_name, method_name, descriptor) {
-            descriptor.to_owned()
-        } else {
-            self.find_method_real_descriptor(class_name, method_name, descriptor)
-                .unwrap_or_else(|| descriptor.to_owned())
-        };
-        let desc = resolved.as_str();
-        if let Some(v) = self.native_virtual(&this, class_name, method_name, desc, &args) {
-            if let Some(err) = self.pending_exception_err() { return Err(err); }
-            return Ok(v);
-        }
-        Err(format!("Special method not found: {class_name}.{method_name}{desc}"))
-    }
-
-    /// Execute an instance method (virtual dispatch).
+    /// Execute an instance method by name with virtual dispatch on `this`.
     pub fn invoke_virtual(
         &mut self,
         this: JRef,
@@ -135,166 +48,142 @@ impl Vm {
         descriptor: &str,
         args: Vec<JValue>,
     ) -> Result<JValue, String> {
-        let runtime_class = this.borrow().class_name.clone();
+        let invoked = self.invoke_by_name(this, class_name, method_name, descriptor, args, true)?;
+        self.complete_invocation(invoked)
+    }
 
-        // RecordMethod dispatch — ObjectMethods bootstrap for toString/equals/hashCode.
-        let record_method_info = match &this.borrow().native {
-            NativePayload::RecordMethod { method, class_simple_name, component_names, getters } => {
-                Some((method.clone(), class_simple_name.clone(), component_names.clone(), getters.clone()))
-            }
-            _ => None,
-        };
-        if let Some((rm_method, class_simple_name, component_names, getters)) = record_method_info {
-            if method_name == rm_method {
-                match rm_method.as_str() {
-                    "toString" => {
-                        // args[0] = the record instance
-                        let recv = args.into_iter().next().unwrap_or(JValue::Ref(None));
-                        if let JValue::Ref(Some(recv_ref)) = recv {
-                            let mut result = Vec::new();
-                            result.extend(class_simple_name.encode_utf16());
-                            result.push('[' as u16);
-                            for ((getter_class, getter_method, getter_desc), comp_name) in getters.iter().zip(component_names.iter()) {
-                                let val = self.invoke_virtual(recv_ref.clone(), getter_class, getter_method, getter_desc, vec![])?;
-                                let value = self.jvalue_to_java_string_value(val)?;
-                                if result.last().copied() != Some('[' as u16) {
-                                    result.extend(", ".encode_utf16());
-                                }
-                                result.extend(comp_name.encode_utf16());
-                                result.push('=' as u16);
-                                result.extend_from_slice(value.utf16());
-                            }
-                            result.push(']' as u16);
-                            return Ok(JValue::Ref(Some(JObject::new_string_utf16(result))));
-                        }
-                        return Ok(JValue::Ref(Some(JObject::new_string(format!("{}[]", class_simple_name)))));
-                    }
-                    "equals" => {
-                        // args[0] = this record, args[1] = other object
-                        let mut iter = args.into_iter();
-                        let recv = iter.next().unwrap_or(JValue::Ref(None));
-                        let other = iter.next().unwrap_or(JValue::Ref(None));
-                        let (recv_ref, other_ref) = match (recv, other) {
-                            (JValue::Ref(Some(a)), JValue::Ref(Some(b))) => (a, b),
-                            _ => return Ok(JValue::Int(0)),
-                        };
-                        // Must be same class.
-                        if recv_ref.borrow().class_name != other_ref.borrow().class_name {
-                            return Ok(JValue::Int(0));
-                        }
-                        for (getter_class, getter_method, getter_desc) in &getters {
-                            let v1 = self.invoke_virtual(recv_ref.clone(), getter_class, getter_method, getter_desc, vec![])?;
-                            let v2 = self.invoke_virtual(other_ref.clone(), getter_class, getter_method, getter_desc, vec![])?;
-                            if !self.jvalue_equals(&v1, &v2)? {
-                                return Ok(JValue::Int(0));
-                            }
-                        }
-                        return Ok(JValue::Int(1));
-                    }
-                    "hashCode" => {
-                        // args[0] = the record instance
-                        let recv = args.into_iter().next().unwrap_or(JValue::Ref(None));
-                        if let JValue::Ref(Some(recv_ref)) = recv {
-                            let mut hash: i32 = 0;
-                            for (getter_class, getter_method, getter_desc) in &getters {
-                                let val = self.invoke_virtual(recv_ref.clone(), getter_class, getter_method, getter_desc, vec![])?;
-                                let comp_hash = self.jvalue_hash(&val)?;
-                                hash = hash.wrapping_mul(31).wrapping_add(comp_hash);
-                            }
-                            return Ok(JValue::Int(hash));
-                        }
-                        return Ok(JValue::Int(0));
-                    }
-                    _ => {}
-                }
-            }
+    /// Virtual dispatch for callers that only know the method's name: select
+    /// from the receiver's class, or from `class_name` for VM-made objects.
+    pub(super) fn invoke_by_name(
+        &mut self,
+        this: JRef,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+        args: Vec<JValue>,
+        push_return: bool,
+    ) -> Result<Invoked, String> {
+        if let Some(receiver) = self.special_receiver(&this, method_name, descriptor) {
+            return self.invoke_special_receiver(receiver, &this, descriptor, args, push_return);
         }
-
-        // Lambda dispatch — handle inline.
-        let lambda_info = match &this.borrow().native {
-            NativePayload::BytecodeLambda { sam_method, sam_desc, impl_class, impl_method, impl_desc, ref_kind, captured } => {
-                Some((sam_method.clone(), sam_desc.clone(), impl_class.clone(), impl_method.clone(), impl_desc.clone(), *ref_kind, captured.clone()))
-            }
-            NativePayload::Lambda(f) => {
-                return Ok(f(args));
-            }
-            _ => None,
-        };
-        if let Some((sam_method, sam_desc_str, impl_class, impl_method, impl_desc, ref_kind, captured)) = lambda_info {
-            let sam_arg_count = count_args(&sam_desc_str);
-            let call_arg_count = count_args(descriptor);
-            if method_name == sam_method && call_arg_count == sam_arg_count {
-                let mut full_args = captured;
-                full_args.extend(args);
-                let invoked = if ref_kind == 5 || ref_kind == 7 || ref_kind == 9 {
-                    if full_args.is_empty() {
-                        return Err("Lambda invoke_virtual: missing receiver argument".to_owned());
-                    }
-                    let recv = full_args.remove(0);
-                    let direct = self.lambda_impl_is_direct(&impl_class, &impl_method, &impl_desc, ref_kind);
-                    match recv {
-                        JValue::Ref(Some(r)) if direct => self.invoke_special(r, &impl_class, &impl_method, &impl_desc, full_args),
-                        JValue::Ref(Some(r)) => self.invoke_virtual(r, &impl_class, &impl_method, &impl_desc, full_args),
-                        _ => Err(format!("Lambda invoke_virtual: expected Ref for this, got {recv:?}")),
-                    }
-                } else if ref_kind == 8 {
-                    // newinvokespecial — constructor reference (e.g. Age::new)
-                    self.ensure_class_init(&impl_class)?;
-                    let obj = JObject::new(&impl_class);
-                    self.invoke_special(obj.clone(), &impl_class, &impl_method, &impl_desc, full_args)?;
-                    Ok(JValue::Ref(Some(obj)))
-                } else {
-                    self.invoke_static(&impl_class, &impl_method, &impl_desc, full_args)
-                }?;
-                return self.adapt_lambda_return(descriptor, &impl_desc, invoked);
-            }
-        }
-
-        // Try to build a bytecode frame.
-        match self.build_virtual_frame_inner(this.clone(), class_name, method_name, descriptor, args.clone(), true)? {
-            Some(fi) => {
-                let frame_owner = fi.frame_owner.clone();
-                let mut call_stack = vec![fi];
-                self.run_trampoline(&mut call_stack)
-                    .map_err(|e| format!("{e}\n  at {frame_owner}"))
-            }
+        let class_id = match self.receiver_class_id(&this) {
+            Some(class_id) => Some(class_id),
             None => {
-                // Native fallback.
-                let resolve_class = if self.classes.contains_key(&runtime_class) {
-                    runtime_class.clone()
-                } else {
-                    class_name.to_owned()
-                };
-                let resolved = if self.method_exists(&resolve_class, method_name, descriptor) {
-                    descriptor.to_owned()
-                } else {
-                    self.find_method_real_descriptor(&resolve_class, method_name, descriptor)
-                        .unwrap_or_else(|| descriptor.to_owned())
-                };
-                let desc = resolved.as_str();
-                if let Some(v) = self.native_virtual(&this, &runtime_class, method_name, desc, &args) {
-                    if let Some(err) = self.pending_exception_err() { return Err(err); }
-                    return Ok(v);
+                self.ensure_class_ready(class_name);
+                self.class_id_for_name(class_name)
+            }
+        };
+        let lookup = class_id.map(|class_id| self.lookup_method(class_id, method_name, descriptor, MethodLookupMode::Select));
+        match lookup.as_deref() {
+            Some(MethodLookup::Found(method)) => {
+                let method = Rc::clone(method);
+                self.invoke_method(&method, Some(this), args, push_return)
+            }
+            Some(MethodLookup::Conflict(candidates)) => {
+                let owners: Vec<&str> = candidates.iter().map(|c| c.class_name.as_str()).collect();
+                let detail = format!("conflicting default methods: {method_name}{descriptor} in {}", owners.join(", "));
+                Err(self.vm_error("java/lang/IncompatibleClassChangeError", detail))
+            }
+            Some(MethodLookup::NotFound) | None => {
+                let runtime_class = this.borrow().class_name.clone();
+                if let Some(value) = self.native_virtual(&this, &runtime_class, method_name, descriptor, &args) {
+                    if let Some(err) = self.pending_exception_err() {
+                        return Err(err);
+                    }
+                    return Ok(Invoked::Returned(value));
                 }
-                Err(format!("Virtual method not found: {resolve_class}.{method_name}{desc} (runtime={runtime_class})"))
+                Err(format!("Virtual method not found: {class_name}.{method_name}{descriptor} (runtime={runtime_class})"))
             }
         }
     }
 
-    /// Whether a lambda's instance implementation method runs without virtual
-    /// selection: `REF_invokeSpecial`, or a private method (private methods are
-    /// not inherited, so the resolved method is the one that runs).
-    pub(in crate::interpreter) fn lambda_impl_is_direct(
+    /// A static method that no loaded class declares but a native stub implements.
+    fn undeclared_native_static(
         &mut self,
-        impl_class: &str,
-        impl_method: &str,
-        impl_desc: &str,
-        ref_kind: u8,
-    ) -> bool {
-        ref_kind == 7
-            || self
-                .find_method_flags(impl_class, impl_method, impl_desc)
-                .is_some_and(|flags| flags & 0x0002 != 0)
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+        args: &[JValue],
+    ) -> Result<JValue, String> {
+        let value = self
+            .native_static(class_name, method_name, descriptor, args)
+            .ok_or_else(|| format!("Method not found: {class_name}.{method_name}{descriptor}"))?;
+        match self.pending_exception_err() {
+            Some(err) => Err(err),
+            None => Ok(value),
+        }
+    }
+
+    /// toString, equals or hashCode of a record, implemented over its
+    /// component getters as `ObjectMethods` specifies.
+    pub(super) fn invoke_record_method(&mut self, this: &JRef, args: Vec<JValue>) -> Result<JValue, String> {
+        let (rm_method, class_simple_name, component_names, getters) = match &this.borrow().native {
+            NativePayload::RecordMethod { method, class_simple_name, component_names, getters } => {
+                (method.clone(), class_simple_name.clone(), component_names.clone(), getters.clone())
+            }
+            _ => return Err("not a record method".to_owned()),
+        };
+        match rm_method.as_str() {
+            "toString" => {
+                // args[0] = the record instance
+                let recv = args.into_iter().next().unwrap_or(JValue::Ref(None));
+                if let JValue::Ref(Some(recv_ref)) = recv {
+                    let mut result = Vec::new();
+                    result.extend(class_simple_name.encode_utf16());
+                    result.push('[' as u16);
+                    for ((getter_class, getter_method, getter_desc), comp_name) in getters.iter().zip(component_names.iter()) {
+                        let val = self.invoke_virtual(recv_ref.clone(), getter_class, getter_method, getter_desc, vec![])?;
+                        let value = self.jvalue_to_java_string_value(val)?;
+                        if result.last().copied() != Some('[' as u16) {
+                            result.extend(", ".encode_utf16());
+                        }
+                        result.extend(comp_name.encode_utf16());
+                        result.push('=' as u16);
+                        result.extend_from_slice(value.utf16());
+                    }
+                    result.push(']' as u16);
+                    return Ok(JValue::Ref(Some(JObject::new_string_utf16(result))));
+                }
+                return Ok(JValue::Ref(Some(JObject::new_string(format!("{}[]", class_simple_name)))));
+            }
+            "equals" => {
+                // args[0] = this record, args[1] = other object
+                let mut iter = args.into_iter();
+                let recv = iter.next().unwrap_or(JValue::Ref(None));
+                let other = iter.next().unwrap_or(JValue::Ref(None));
+                let (recv_ref, other_ref) = match (recv, other) {
+                    (JValue::Ref(Some(a)), JValue::Ref(Some(b))) => (a, b),
+                    _ => return Ok(JValue::Int(0)),
+                };
+                // Must be same class.
+                if recv_ref.borrow().class_name != other_ref.borrow().class_name {
+                    return Ok(JValue::Int(0));
+                }
+                for (getter_class, getter_method, getter_desc) in &getters {
+                    let v1 = self.invoke_virtual(recv_ref.clone(), getter_class, getter_method, getter_desc, vec![])?;
+                    let v2 = self.invoke_virtual(other_ref.clone(), getter_class, getter_method, getter_desc, vec![])?;
+                    if !self.jvalue_equals(&v1, &v2)? {
+                        return Ok(JValue::Int(0));
+                    }
+                }
+                return Ok(JValue::Int(1));
+            }
+            "hashCode" => {
+                // args[0] = the record instance
+                let recv = args.into_iter().next().unwrap_or(JValue::Ref(None));
+                if let JValue::Ref(Some(recv_ref)) = recv {
+                    let mut hash: i32 = 0;
+                    for (getter_class, getter_method, getter_desc) in &getters {
+                        let val = self.invoke_virtual(recv_ref.clone(), getter_class, getter_method, getter_desc, vec![])?;
+                        let comp_hash = self.jvalue_hash(&val)?;
+                        hash = hash.wrapping_mul(31).wrapping_add(comp_hash);
+                    }
+                    return Ok(JValue::Int(hash));
+                }
+                return Ok(JValue::Int(0));
+            }
+            other => Err(format!("unsupported record method: {other}")),
+        }
     }
 
     pub(in crate::interpreter) fn adapt_lambda_return(
@@ -433,35 +322,17 @@ impl Vm {
         self.scheduler = super::Scheduler::new();
         self.monitors.clear();
 
-        let orig_args = args;
-        let (resolved_desc, args) = match self.prepare_static_args(class_name, method_name, descriptor, orig_args.clone()) {
-            Some(pair) => pair,
-            None => {
-                if let Some(v) = self.native_static(class_name, method_name, descriptor, &orig_args) {
-                    if let Some(err) = self.pending_exception_err() { return Err(err); }
-                    return Ok(v);
-                }
-                return Err(format!("Method not found: {class_name}.{method_name}{descriptor}"));
-            }
+        let Some(method) = self.find_method_by_name(class_name, method_name, descriptor) else {
+            return self.undeclared_native_static(class_name, method_name, descriptor, &args);
         };
-        let desc = resolved_desc.as_str();
-
-        match self.build_static_frame(class_name, method_name, desc, args.clone(), true)? {
-            Some(fi) => {
-                // Push onto main thread's call_stack and run via scheduler.
-                self.scheduler.current_thread_mut().call_stack.push(fi);
+        self.ensure_initialized(&method.class_initialized, &method.class_name)?;
+        match self.invoke_method(&method, None, args, true)? {
+            Invoked::Frame(frame) => {
+                // Run on the main thread so spawned threads are scheduled cooperatively.
+                self.scheduler.current_thread_mut().call_stack.push(frame);
                 self.run_all_threads()
             }
-            None => {
-                // Native method — no threading needed.
-                if let Some(v) = self.native_static(class_name, method_name, desc, &args) {
-                    if let Some(err) = self.pending_exception_err() { return Err(err); }
-                    return Ok(v);
-                }
-                Err(format!(
-                    "Native stub not found for: {class_name}.{method_name}{desc}"
-                ))
-            }
+            Invoked::Returned(value) => Ok(value),
         }
     }
 }

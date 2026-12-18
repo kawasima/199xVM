@@ -1,5 +1,6 @@
 use crate::heap::{JObject, JValue};
 
+use super::method::Invoked;
 use super::{StdioMode, ThreadState, Vm, TIME_SLICE};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,39 +53,25 @@ impl JvmProcess {
         let args_array = JObject::new_array("[Ljava/lang/String;", arg_values);
         let main_args = vec![JValue::Ref(Some(args_array))];
 
-        let exit = match vm.build_static_frame(
-            main_class,
-            "main",
-            "([Ljava/lang/String;)V",
-            main_args.clone(),
-            true,
-        )? {
-            Some(frame) => {
+        let main = vm
+            .find_method_by_name(main_class, "main", "([Ljava/lang/String;)V")
+            .ok_or_else(|| format!("Method not found: {main_class}.main([Ljava/lang/String;)V"))?;
+        let exit = match vm
+            .ensure_initialized(&main.class_initialized, &main.class_name)
+            .and_then(|()| vm.invoke_method(&main, None, main_args, true))
+        {
+            Ok(Invoked::Frame(frame)) => {
                 vm.scheduler.current_thread_mut().call_stack.push(frame);
                 None
             }
-            None => {
-                if vm
-                    .native_static(main_class, "main", "([Ljava/lang/String;)V", &main_args)
-                    .is_some()
-                {
-                    if let Some(err) = vm.pending_exception_err() {
-                        Some(ProcessExit {
-                            exit_code: 1,
-                            uncaught_exception: Some(err),
-                        })
-                    } else {
-                        Some(ProcessExit {
-                            exit_code: 0,
-                            uncaught_exception: None,
-                        })
-                    }
-                } else {
-                    return Err(format!(
-                        "Method not found: {main_class}.main([Ljava/lang/String;)V"
-                    ));
-                }
-            }
+            Ok(Invoked::Returned(_)) => Some(ProcessExit {
+                exit_code: 0,
+                uncaught_exception: None,
+            }),
+            Err(err) => Some(ProcessExit {
+                exit_code: 1,
+                uncaught_exception: Some(err),
+            }),
         };
 
         if exit.is_some() {
