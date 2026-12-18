@@ -861,6 +861,12 @@ fn lambda_is_an_instance_of_a_class_implementing_its_interface() {
 }
 
 #[test]
+fn clojure_default_imports_are_in_the_shim() {
+    let result = run_jar_test("ClojureDefaultImportsTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "95");
+}
+
+#[test]
 fn thread_lifecycle_dispatches_uncaught_exceptions() {
     let result = run_jar_test("ThreadLifecycleTest", "run", "()Ljava/lang/String;");
     // Same output as JDK 25 on the host.

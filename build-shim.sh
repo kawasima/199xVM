@@ -17,10 +17,10 @@ rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
 echo "Compiling JDK shim classes..."
-# Every source under jdk-shim/java is a shim class: compile them all.
+# Every source under jdk-shim is a shim class: compile them all.
 SOURCES="$(mktemp)"
 trap 'rm -f "$SOURCES"' EXIT
-find "$SHIM_SRC/java" -name '*.java' | sort > "$SOURCES"
+find "$SHIM_SRC" -path "$OUT_DIR" -prune -o -name '*.java' -print | sort > "$SOURCES"
 javac --patch-module java.base="$SHIM_SRC" \
       -sourcepath "$SHIM_SRC" \
       -d "$OUT_DIR" \

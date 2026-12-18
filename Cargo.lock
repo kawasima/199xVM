@@ -386,7 +386,6 @@ dependencies = [
  "criterion",
  "getrandom",
  "js-sys",
- "regex",
  "wasm-bindgen",
  "wasm-bindgen-test",
  "zip",

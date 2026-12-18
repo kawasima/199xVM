@@ -133,6 +133,16 @@ public final class Class<T> implements Type {
 
     public native Annotation[] getDeclaredAnnotations();
 
+    public <A extends Annotation> A getDeclaredAnnotation(Class<A> annotationClass) {
+        java.util.Objects.requireNonNull(annotationClass);
+        for (Annotation a : getDeclaredAnnotations()) {
+            if (annotationClass.isInstance(a)) {
+                return annotationClass.cast(a);
+            }
+        }
+        return null;
+    }
+
     @SuppressWarnings("unchecked")
     public <A extends Annotation> A[] getAnnotationsByType(Class<A> annotationClass) {
         return (A[]) new Annotation[0];

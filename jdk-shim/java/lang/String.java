@@ -291,39 +291,101 @@ public final class String implements CharSequence, Comparable<String>, Serializa
         return sb.toString();
     }
 
-    public String[] split(String regex) {
-        return split(regex, 0);
-    }
-
-    public String[] split(String regex, int limit) {
-        if (regex == null) throw new NullPointerException();
-        if (regex.length() == 0) return new String[] { this };
-        ArrayList<String> out = new ArrayList<>();
-        int from = 0;
-        int at;
-        while ((at = indexOf(regex, from)) >= 0) {
-            if (limit > 0 && out.size() + 1 >= limit) break;
-            out.add(substring(from, at));
-            from = at + regex.length();
-        }
-        out.add(substring(from));
-        return out.toArray(new String[out.size()]);
-    }
-
-    public String[] splitWithDelimiters(String regex, int limit) {
-        return split(regex, limit);
-    }
-
     public boolean matches(String regex) {
         return java.util.regex.Pattern.matches(regex, this);
     }
 
     public String replaceFirst(String regex, String replacement) {
-        return java.util.regex.Pattern.compile(regex).matcher(this).replaceAll(replacement);
+        return java.util.regex.Pattern.compile(regex).matcher(this).replaceFirst(replacement);
     }
 
     public String replaceAll(String regex, String replacement) {
         return java.util.regex.Pattern.compile(regex).matcher(this).replaceAll(replacement);
+    }
+
+    public String[] split(String regex, int limit) {
+        return split(regex, limit, false);
+    }
+
+    public String[] splitWithDelimiters(String regex, int limit) {
+        return split(regex, limit, true);
+    }
+
+    private String[] split(String regex, int limit, boolean withDelimiters) {
+        /* fastpath if the regex is a
+         * (1) one-char String and this character is not one of the
+         *     RegEx's meta characters ".$|()[{^?*+\\", or
+         * (2) two-char String and the first char is the backslash and
+         *     the second is not the ascii digit or ascii letter.
+         */
+        char ch = 0;
+        if (((regex.length() == 1 &&
+                ".$|()[{^?*+\\".indexOf(ch = regex.charAt(0)) == -1) ||
+                (regex.length() == 2 &&
+                        regex.charAt(0) == '\\' &&
+                        (((ch = regex.charAt(1))-'0')|('9'-ch)) < 0 &&
+                        ((ch-'a')|('z'-ch)) < 0 &&
+                        ((ch-'A')|('Z'-ch)) < 0)) &&
+                (ch < Character.MIN_HIGH_SURROGATE ||
+                        ch > Character.MAX_LOW_SURROGATE))
+        {
+            // All the checks above can potentially be constant folded by
+            // a JIT/AOT compiler when the regex is a constant string.
+            // That requires method inlining of the checks, which is only
+            // possible when the actual split logic is in a separate method
+            // because the large split loop can usually not be inlined.
+            return split(ch, limit, withDelimiters);
+        }
+        java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(regex);
+        return withDelimiters
+                ? pattern.splitWithDelimiters(this, limit)
+                : pattern.split(this, limit);
+    }
+
+    private String[] split(char ch, int limit, boolean withDelimiters) {
+        int matchCount = 0;
+        int off = 0;
+        int next;
+        boolean limited = limit > 0;
+        ArrayList<String> list = new ArrayList<>();
+        String del = withDelimiters ? String.valueOf(ch) : null;
+        while ((next = indexOf(ch, off)) != -1) {
+            if (!limited || matchCount < limit - 1) {
+                list.add(substring(off, next));
+                if (withDelimiters) {
+                    list.add(del);
+                }
+                off = next + 1;
+                ++matchCount;
+            } else {    // last one
+                int last = length();
+                list.add(substring(off, last));
+                off = last;
+                ++matchCount;
+                break;
+            }
+        }
+        // If no match was found, return this
+        if (off == 0)
+            return new String[] {this};
+
+        // Add remaining segment
+        if (!limited || matchCount < limit)
+            list.add(substring(off, length()));
+
+        // Construct result
+        int resultSize = list.size();
+        if (limit == 0) {
+            while (resultSize > 0 && list.get(resultSize - 1).isEmpty()) {
+                resultSize--;
+            }
+        }
+        String[] result = new String[resultSize];
+        return list.subList(0, resultSize).toArray(result);
+    }
+
+    public String[] split(String regex) {
+        return split(regex, 0, false);
     }
 
     public static String join(CharSequence delimiter, CharSequence... elements) {

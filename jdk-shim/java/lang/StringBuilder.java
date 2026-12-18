@@ -106,6 +106,18 @@ public final class StringBuilder implements CharSequence, Appendable {
         return this;
     }
 
+    public StringBuilder appendCodePoint(int codePoint) {
+        if (Character.isBmpCodePoint(codePoint)) {
+            return append((char) codePoint);
+        }
+        if (!Character.isValidCodePoint(codePoint)) {
+            throw new IllegalArgumentException(
+                String.format("Not a valid Unicode code point: 0x%X", codePoint));
+        }
+        return append(Character.highSurrogate(codePoint))
+               .append(Character.lowSurrogate(codePoint));
+    }
+
     public StringBuilder append(CharSequence s) {
         if (s == null) s = "null";
         return append(s, 0, s.length());
