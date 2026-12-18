@@ -14,6 +14,7 @@ import type {
 import {
   findKnownFunctionalInterface,
   findKnownMethodByArity,
+  getKnownClassInfo,
   getKnownClassInterfaces,
   hasFunctionalArg,
   hasKnownMethodOwnerPrefix,
@@ -616,6 +617,81 @@ function ownerSearchOrder(ctx: CompileContext, startOwner: string): string[] {
   return [...classChain, ...interfaces];
 }
 
+/** Whether `cls` is an interface, from the source being compiled or loaded class files. */
+function isInterfaceType(ctx: CompileContext, cls: string): boolean {
+  const decl = ctx.classDecls.get(cls);
+  if (decl) return decl.kind === "interface" || decl.kind === "annotation";
+  return !!getKnownClassInfo(cls)?.isInterface;
+}
+
+/**
+ * Emit invokestatic for `owner.method`. A static method of an interface must be
+ * referenced through an InterfaceMethodref (JVMS 4.4.2, 6.5.invokestatic).
+ */
+function emitStaticInvoke(
+  ctx: CompileContext,
+  emitter: BytecodeEmitter,
+  owner: string,
+  method: string,
+  desc: string,
+  argCount: number,
+  hasReturn: boolean,
+): void {
+  const mRef = isInterfaceType(ctx, owner)
+    ? ctx.cp.addInterfaceMethodref(owner, method, desc)
+    : ctx.cp.addMethodref(owner, method, desc);
+  emitter.emitInvokestatic(mRef, argCount, hasReturn);
+}
+
+interface ResolvedField {
+  type: Type;
+  isStatic: boolean;
+}
+
+/**
+ * Find the field `name` as seen from `owner` (JVMS 5.4.3.2 order: the class,
+ * its superinterfaces, then its superclass), using declarations in the source
+ * and in loaded class files.
+ */
+function lookupField(ctx: CompileContext, owner: string, name: string): ResolvedField | undefined {
+  const seen = new Set<string>();
+  const visit = (cls: string | undefined): ResolvedField | undefined => {
+    if (!cls || seen.has(cls)) return undefined;
+    seen.add(cls);
+    const decl = ctx.classDecls.get(cls);
+    if (decl) {
+      const f = decl.fields.find(f => f.name === name);
+      if (f) return { type: f.type, isStatic: f.isStatic };
+      for (const itf of decl.interfaces ?? []) {
+        const r = visit(resolveClassName(ctx, itf));
+        if (r) return r;
+      }
+      return visit(decl.superClass ? resolveClassName(ctx, decl.superClass) : undefined);
+    }
+    const info = getKnownClassInfo(cls);
+    if (!info) return undefined;
+    const f = info.fields[name];
+    if (f) return { type: descriptorToType(f.descriptor), isStatic: f.isStatic };
+    for (const itf of info.interfaces) {
+      const r = visit(itf);
+      if (r) return r;
+    }
+    return visit(info.superClass);
+  };
+  return visit(owner);
+}
+
+function cannotResolveStaticMethod(ctx: CompileContext, owner: string, method: string, args: Expr[]): Error {
+  const argTypes = args.map(a => typeToDescriptor(inferType(ctx, a))).join("");
+  return new Error(`Cannot find symbol: method ${owner.replace(/\//g, ".")}.${method}(${argTypes})`);
+}
+
+function requireField(ctx: CompileContext, owner: string, name: string): ResolvedField {
+  const field = lookupField(ctx, owner, name);
+  if (!field) throw new Error(`Cannot find symbol: field ${owner.replace(/\//g, ".")}.${name}`);
+  return field;
+}
+
 function resolveMethodCandidate(
   ctx: CompileContext,
   ownerClass: string,
@@ -822,8 +898,20 @@ function inferType(ctx: CompileContext, expr: Expr): Type {
       return { className: "java/lang/Object" };
     }
     case "fieldAccess": {
-      if (expr.field === "out") return { className: "java/io/PrintStream" };
-      if (expr.field === "length") return "int";
+      if (expr.object.kind === "ident" && !findLocal(ctx, expr.object.name)) {
+        const name = expr.object.name;
+        const cls = resolveClassName(ctx, name);
+        if (/^[A-Z]/.test(name) || ctx.importMap.has(name) || cls !== name) {
+          const field = lookupField(ctx, cls, expr.field);
+          if (field) return field.type;
+        }
+      }
+      const objType = inferType(ctx, expr.object);
+      if (expr.field === "length" && typeof objType === "object" && "array" in objType) return "int";
+      if (typeof objType === "object" && "className" in objType) {
+        const field = lookupField(ctx, resolveClassName(ctx, objType.className), expr.field);
+        if (field) return field.type;
+      }
       const fld = ctx.fieldMap.get(expr.field);
       if (fld) return fld.type;
       return { className: "java/lang/Object" };
@@ -832,7 +920,8 @@ function inferType(ctx: CompileContext, expr: Expr): Type {
     case "postIncrement": return inferType(ctx, expr.operand);
     case "preIncrement": return inferType(ctx, expr.operand);
     case "instanceof": return "boolean";
-    case "staticField": return { className: "java/lang/Object" };
+    case "staticField":
+      return lookupField(ctx, resolveClassName(ctx, expr.className), expr.field)?.type ?? { className: "java/lang/Object" };
     case "arrayAccess": {
       const arrType = inferType(ctx, expr.array);
       if (typeof arrType === "object" && "array" in arrType) return arrType.array;
@@ -1231,15 +1320,9 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
         expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved.paramTypes[i] ?? { className: "java/lang/Object" }));
         const sigArgDescs = resolved.paramTypes.map(typeToDescriptor).join("");
         const desc = "(" + sigArgDescs + ")" + typeToDescriptor(resolved.returnType);
-        const mRef = ctx.cp.addMethodref(internalName, expr.method, desc);
-        emitter.emitInvokestatic(mRef, expr.args.length, resolved.returnType !== "void");
+        emitStaticInvoke(ctx, emitter, internalName, expr.method, desc, expr.args.length, resolved.returnType !== "void");
       } else {
-        const argTypes = expr.args.map(a => typeToDescriptor(inferType(ctx, a)));
-        for (const arg of expr.args) compileExpr(ctx, emitter, arg);
-        const retType = inferType(ctx, expr);
-        const desc = "(" + argTypes.join("") + ")" + typeToDescriptor(retType);
-        const mRef = ctx.cp.addMethodref(internalName, expr.method, desc);
-        emitter.emitInvokestatic(mRef, expr.args.length, retType !== "void");
+        throw cannotResolveStaticMethod(ctx, internalName, expr.method, expr.args);
       }
       break;
     }
@@ -1329,15 +1412,9 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
     }
     case "staticField": {
       const ownerClass = resolveClassName(ctx, expr.className);
-      // Try known static fields first
-      if (ownerClass === "java/lang/System" && expr.field === "out") {
-        const fieldRef = ctx.cp.addFieldref("java/lang/System", "out", "Ljava/io/PrintStream;");
-        emitter.emit(0xb2); emitter.emitU16(fieldRef);
-      } else {
-        // Generic static field access — type assumed Object
-        const fieldRef = ctx.cp.addFieldref(ownerClass, expr.field, "Ljava/lang/Object;");
-        emitter.emit(0xb2); emitter.emitU16(fieldRef);
-      }
+      const desc = typeToDescriptor(requireField(ctx, ownerClass, expr.field).type);
+      const fieldRef = ctx.cp.addFieldref(ownerClass, expr.field, desc);
+      emitter.emit(0xb2); emitter.emitU16(fieldRef);
       break;
     }
     case "newArray": {
@@ -1756,18 +1833,9 @@ function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr &
           expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved.paramTypes[i] ?? { className: "java/lang/Object" }));
           const sigArgDescs = resolved.paramTypes.map(t => typeToDescriptor(t)).join("");
           const desc = "(" + sigArgDescs + ")" + typeToDescriptor(resolved.returnType);
-          const mRef = ctx.cp.addMethodref(internalName, expr.method, desc);
-          emitter.emitInvokestatic(mRef, expr.args.length, resolved.returnType !== "void");
+          emitStaticInvoke(ctx, emitter, internalName, expr.method, desc, expr.args.length, resolved.returnType !== "void");
         } else {
-          const argTypes = expr.args.map(a => typeToDescriptor(inferType(ctx, a)));
-          for (const arg of expr.args) compileExpr(ctx, emitter, arg);
-          // Fallback descriptor: declared static method in owner class by arity, else Object-returning.
-          const userMethod = ctx.classDecls.get(internalName)?.methods
-            .find(m => m.name === expr.method && m.isStatic && m.params.length === expr.args.length);
-          const retType = userMethod ? userMethod.returnType : { className: "java/lang/Object" } as Type;
-          const desc = "(" + argTypes.join("") + ")" + typeToDescriptor(retType);
-          const mRef = ctx.cp.addMethodref(internalName, expr.method, desc);
-          emitter.emitInvokestatic(mRef, expr.args.length, retType !== "void");
+          throw cannotResolveStaticMethod(ctx, internalName, expr.method, expr.args);
         }
         return;
       }
@@ -1793,7 +1861,12 @@ function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr &
       retType = resolved.returnType;
       const sigArgDescs = resolved.paramTypes.map(t => typeToDescriptor(t)).join("");
       desc = "(" + sigArgDescs + ")" + typeToDescriptor(retType);
-      isInterface = resolved.isInterface;
+      // The symbolic reference names the receiver's static type, so its kind
+      // (not the kind of the class that declares the method) picks
+      // invokeinterface/InterfaceMethodref or invokevirtual/Methodref.
+      isInterface = ctx.classDecls.has(ownerClass) || getKnownClassInfo(ownerClass)
+        ? isInterfaceType(ctx, ownerClass)
+        : resolved.isInterface;
     } else {
       // Check user-defined methods
       const userMethod = ctx.classDecls.get(ownerClass)?.methods
@@ -1820,9 +1893,8 @@ function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr &
     if (resolved) {
       const desc = "(" + resolved.paramTypes.map(typeToDescriptor).join("") + ")" + typeToDescriptor(resolved.returnType);
       if (resolved.isStatic) {
-        const mRef = ctx.cp.addMethodref(resolved.owner, expr.method, desc);
         expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved.paramTypes[i] ?? { className: "java/lang/Object" }));
-        emitter.emitInvokestatic(mRef, expr.args.length, resolved.returnType !== "void");
+        emitStaticInvoke(ctx, emitter, resolved.owner, expr.method, desc, expr.args.length, resolved.returnType !== "void");
       } else {
         if (ctx.ownerIsStatic) {
           throw new Error(`Cannot call instance method '${expr.method}' from static context`);
@@ -1849,17 +1921,10 @@ function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr &
           break;
         }
       }
-      const argTypes = expr.args.map(a => typeToDescriptor(inferType(ctx, a)));
-      if (resolved) {
-        expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved!.paramTypes[i] ?? { className: "java/lang/Object" }));
-      } else {
-        for (const arg of expr.args) compileExpr(ctx, emitter, arg);
-      }
-      const retType: Type = resolved?.returnType ?? { className: "java/lang/Object" };
-      const sigArgDescs = resolved ? resolved.paramTypes.map(t => typeToDescriptor(t)).join("") : argTypes.join("");
-      const desc = "(" + sigArgDescs + ")" + typeToDescriptor(retType);
-      const mRef = ctx.cp.addMethodref(ownerClass, expr.method, desc);
-      emitter.emitInvokestatic(mRef, expr.args.length, retType !== "void");
+      if (!resolved) throw cannotResolveStaticMethod(ctx, ownerClass, expr.method, expr.args);
+      expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved!.paramTypes[i] ?? { className: "java/lang/Object" }));
+      const desc = "(" + resolved.paramTypes.map(t => typeToDescriptor(t)).join("") + ")" + typeToDescriptor(resolved.returnType);
+      emitStaticInvoke(ctx, emitter, ownerClass, expr.method, desc, expr.args.length, resolved.returnType !== "void");
     } else {
       throw new Error(`Cannot resolve unqualified method call: ${expr.method}/${expr.args.length}`);
     }
@@ -1875,8 +1940,7 @@ function compileFieldAccess(ctx: CompileContext, emitter: BytecodeEmitter, expr:
     const isLocal = !!findLocal(ctx, name);
     const isClassRef = !isLocal && (/^[A-Z]/.test(name) || ctx.importMap.has(name) || resolved !== name);
     if (isClassRef) {
-      let desc = "Ljava/lang/Object;";
-      if (resolved === "java/lang/System" && expr.field === "out") desc = "Ljava/io/PrintStream;";
+      const desc = typeToDescriptor(requireField(ctx, resolved, expr.field).type);
       const fieldRef = ctx.cp.addFieldref(resolved, expr.field, desc);
       emitter.emit(0xb2); // getstatic
       emitter.emitU16(fieldRef);
@@ -1899,8 +1963,7 @@ function compileFieldAccess(ctx: CompileContext, emitter: BytecodeEmitter, expr:
     const chain = collapseChain(expr.object);
     if (chain) {
       const ownerClass = (chain.field ? chain.className + "/" + chain.field : chain.className).replace(/\./g, "/");
-      let desc = "Ljava/lang/Object;";
-      if (ownerClass === "java/lang/System" && expr.field === "out") desc = "Ljava/io/PrintStream;";
+      const desc = typeToDescriptor(requireField(ctx, ownerClass, expr.field).type);
       const fieldRef = ctx.cp.addFieldref(ownerClass, expr.field, desc);
       emitter.emit(0xb2); // getstatic
       emitter.emitU16(fieldRef);
@@ -1921,9 +1984,8 @@ function compileFieldAccess(ctx: CompileContext, emitter: BytecodeEmitter, expr:
   // Instance field
   compileExpr(ctx, emitter, expr.object);
   const objType = inferType(ctx, expr.object);
-  const ownerClass = typeof objType === "object" && "className" in objType ? objType.className : ctx.className;
-  const fld = ctx.fieldMap.get(expr.field);
-  const fieldType = fld ? typeToDescriptor(fld.type) : "Ljava/lang/Object;";
+  const ownerClass = typeof objType === "object" && "className" in objType ? resolveClassName(ctx, objType.className) : ctx.className;
+  const fieldType = typeToDescriptor(requireField(ctx, ownerClass, expr.field).type);
   const fieldRef = ctx.cp.addFieldref(ownerClass, expr.field, fieldType);
   emitter.emit(0xb4); // getfield
   emitter.emitU16(fieldRef);

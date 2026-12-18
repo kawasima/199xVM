@@ -1,5 +1,14 @@
 import type { Expr, Type } from "./ast.js";
 
+/** Class shape the compiler needs to emit valid member references. */
+export interface KnownClassInfo {
+  isInterface: boolean;
+  superClass?: string;
+  interfaces: string[];
+  /** Field name → declared descriptor and static flag. */
+  fields: Record<string, { descriptor: string; isStatic: boolean }>;
+}
+
 export interface MethodSig {
   owner: string;
   returnType: Type;
@@ -91,6 +100,19 @@ export function setClassInterfaces(ifaces: Record<string, string[]>): void {
   }
 }
 
+/** Interface flag, supertypes and fields of classes from loaded bundles and JARs. */
+let knownClassInfo: Record<string, KnownClassInfo> = {};
+
+/** Merge class information built by `buildClassInfo`. */
+export function setClassInfo(info: Record<string, KnownClassInfo>): void {
+  Object.assign(knownClassInfo, info);
+}
+
+/** Return class information for a loaded class, or undefined if unknown. */
+export function getKnownClassInfo(cls: string): KnownClassInfo | undefined {
+  return knownClassInfo[cls];
+}
+
 /** Return known interfaces for a class, or undefined if none recorded. */
 export function getKnownClassInterfaces(cls: string): string[] | undefined {
   return knownClassInterfaces[cls];
@@ -100,6 +122,7 @@ export function getKnownClassInterfaces(cls: string): string[] | undefined {
 export function resetMethodRegistry(): void {
   knownMethods = { ...BASE_KNOWN_METHODS };
   knownClassInterfaces = {};
+  knownClassInfo = {};
   rebuildIndexes();
 }
 

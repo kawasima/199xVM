@@ -11,7 +11,7 @@ import { test, describe } from "node:test";
 import * as assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import initJvm, { run_static } from "../jvm-core/pkg/jvm_core.js";
-import { lex, parseAll, compile, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, buildMethodRegistry, buildClassInterfaces, disassemble, setMethodRegistry, setKnownClassOwners, setClassInterfaces, resetMethodRegistry } from "./javac.js";
+import { lex, parseAll, compile, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, buildMethodRegistry, buildClassInterfaces, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInterfaces, setClassInfo, resetMethodRegistry } from "./javac.js";
 import type { MethodSig } from "./javac/method-registry.js";
 
 // Pre-load shim method registry so compiler tests work without bundle.bin being
@@ -20,7 +20,7 @@ import type { MethodSig } from "./javac/method-registry.js";
 // Note: bundle.bin must exist before running tests — run `make shim` first.
 // If it is missing, all suites fail immediately with a clear message rather than
 // failing silently on individual "unknown method" errors later.
-let _shimRegistryCache: { reg: Record<string, MethodSig>; ifaces: Record<string, string[]>; owners: string[] } | null = null;
+let _shimRegistryCache: { reg: Record<string, MethodSig>; ifaces: Record<string, string[]>; info: ReturnType<typeof buildClassInfo>; owners: string[] } | null = null;
 // Keep the raw bytes so ensureRuntimeReady() can reuse them for shimBundle without re-reading.
 let _shimBundleBytes: Uint8Array | null = null;
 
@@ -29,6 +29,7 @@ function reloadShimRegistry(): void {
     setKnownClassOwners(_shimRegistryCache.owners);
     setMethodRegistry(_shimRegistryCache.reg);
     setClassInterfaces(_shimRegistryCache.ifaces);
+    setClassInfo(_shimRegistryCache.info);
   }
 }
 
@@ -40,6 +41,7 @@ function reloadShimRegistry(): void {
     _shimRegistryCache = {
       reg: buildMethodRegistry(metas),
       ifaces: buildClassInterfaces(metas),
+      info: buildClassInfo(metas),
       owners: metas.map((meta) => meta.name),
     };
     reloadShimRegistry();
@@ -1584,21 +1586,19 @@ describe("Code generator", () => {
 
   test("unimported class does not fall back to java/lang/ package", () => {
     // DateTimeFormatter is in java.time.format, not java.lang.
-    // Without an explicit import, resolveClassName should return the bare name
-    // rather than silently emitting java/lang/DateTimeFormatter.
-    const bytes = compile(`
-      public class UnimportedClass {
-        public static String run() {
-          return DateTimeFormatter.ofPattern("yyyy");
+    // Without an explicit import, resolveClassName keeps the bare name instead
+    // of guessing java/lang/DateTimeFormatter, and the call does not resolve.
+    assert.throws(
+      () => compile(`
+        public class UnimportedClass {
+          public static String run() {
+            return DateTimeFormatter.ofPattern("yyyy");
+          }
         }
-      }
-    `);
-    assertValidClassFile(bytes);
-    const text = new TextDecoder().decode(bytes);
-    assert.ok(!text.includes("java/lang/DateTimeFormatter"),
-      "must NOT emit java/lang/DateTimeFormatter for unimported class");
-    assert.ok(!text.includes("java/lang/DateTimeForm"),
-      "no java/lang/ prefix on DateTimeFormatter");
+      `),
+      (e: Error) => /Cannot find symbol: method DateTimeFormatter\.ofPattern/.test(e.message)
+        && !e.message.includes("java.lang.DateTimeFormatter"),
+    );
   });
 
   test("implicit java.lang simple names resolve from loaded shim owners", async () => {

@@ -4,6 +4,7 @@
 // bundle, eliminating the need for a hand-maintained lookup table.
 
 import type { Type } from "./javac/ast.js";
+import type { KnownClassInfo } from "./javac/method-registry.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -246,6 +247,24 @@ export function buildClassInterfaces(classes: ClassMeta[]): Record<string, strin
     if (cls.interfaces.length > 0) {
       result[cls.name] = cls.interfaces;
     }
+  }
+  return result;
+}
+
+/** Build a class → {interface flag, supertypes, fields} map from loaded class metadata. */
+export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassInfo> {
+  const result: Record<string, KnownClassInfo> = {};
+  for (const cls of classes) {
+    const fields: KnownClassInfo["fields"] = {};
+    for (const f of cls.fields) {
+      fields[f.name] = { descriptor: f.descriptor, isStatic: (f.accessFlags & 0x0008) !== 0 };
+    }
+    result[cls.name] = {
+      isInterface: (cls.accessFlags & 0x0200) !== 0,
+      ...(cls.superClass ? { superClass: cls.superClass } : {}),
+      interfaces: cls.interfaces,
+      fields,
+    };
   }
   return result;
 }
