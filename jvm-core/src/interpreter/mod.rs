@@ -67,6 +67,9 @@ pub(super) struct ResolvedFieldTarget {
     pub name: String,
     pub descriptor: String,
     pub access_flags: u16,
+    /// Set once the owner class has been initialized for a static access,
+    /// so a cached getstatic/putstatic skips the initialization check.
+    pub owner_initialized: std::cell::Cell<bool>,
 }
 
 /// Loader-aware method resolution result for bytecode Methodref entries.
@@ -593,6 +596,9 @@ pub struct Vm {
     /// Number of supertype resolutions that failed inside member lookups. A
     /// lookup that saw a failure is not cached: the supertype may be defined later.
     supertype_resolution_failures: u64,
+    /// Number of `<clinit>` methods currently running. While it is non-zero a
+    /// class in `clinit_done` may still fail its initialization.
+    pub(super) clinit_depth: u32,
     /// Loader-owned class identity records for defining and initiating loaders.
     class_identities: ClassIdentityRegistry,
     /// Java ClassLoader object identity to VM LoaderId side table.
@@ -659,6 +665,7 @@ impl Vm {
             class_ids_by_name: HashMap::new(),
             method_lookup_cache: HashMap::new(),
             supertype_resolution_failures: 0,
+            clinit_depth: 0,
             class_identities: ClassIdentityRegistry::new(),
             classloader_ids: HashMap::new(),
             classloader_objects: HashMap::new(),
@@ -2076,6 +2083,7 @@ impl Vm {
                     name: name.to_owned(),
                     descriptor: desc.to_owned(),
                     access_flags: field.access_flags,
+                    owner_initialized: std::cell::Cell::new(false),
                 });
             }
         }
@@ -2761,7 +2769,10 @@ impl Vm {
         }).unwrap_or(false);
         if has_clinit {
             // JVMS §5.5: if <clinit> throws, wrap in ExceptionInInitializerError.
-            if let Err(e) = self.invoke_static(class_name, "<clinit>", "()V", vec![]) {
+            self.clinit_depth += 1;
+            let result = self.invoke_static(class_name, "<clinit>", "()V", vec![]);
+            self.clinit_depth -= 1;
+            if let Err(e) = result {
                 // Preserve the original exception object as the "cause" field.
                 let cause = self.pending_exception_mut().take();
                 let eiie = self.new_vm_exception_message("java/lang/ExceptionInInitializerError", e.clone());

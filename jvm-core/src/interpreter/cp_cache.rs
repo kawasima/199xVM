@@ -52,6 +52,9 @@ pub(crate) type ResolvedFieldEntry = std::rc::Rc<super::ResolvedFieldTarget>;
 pub(crate) enum CpCacheEntry {
     Method(ResolvedMethodEntry),
     Field(ResolvedFieldEntry),
+    /// Resolved Methodref/InterfaceMethodref for invokespecial and
+    /// invokeinterface, so the symbolic reference is resolved once.
+    MethodRef(std::rc::Rc<super::ResolvedMethodTarget>),
 }
 
 /// Per-constant-pool cache, indexed by cp entry index.

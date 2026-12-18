@@ -690,7 +690,7 @@ impl Vm {
                         "getstatic",
                     )?;
                     self.require_field_staticness(&target, true, "getstatic")?;
-                    self.ensure_class_init(&target.owner_class)?;
+                    self.ensure_static_owner_initialized(&target)?;
                     let v = self.read_static_field_target(&target);
                     frame.stack.push(v);
                 }
@@ -705,7 +705,7 @@ impl Vm {
                         "putstatic",
                     )?;
                     self.require_field_staticness(&target, true, "putstatic")?;
-                    self.ensure_class_init(&target.owner_class)?;
+                    self.ensure_static_owner_initialized(&target)?;
                     self.write_static_field_target(&target, val);
                 }
                 0xb4 => { // getfield
@@ -762,7 +762,7 @@ impl Vm {
                 }
                 0xb7 => { // invokespecial
                     let idx = read_u16(code, &mut frame.pc);
-                    self.dispatch_special(cp, idx, caller_class_id, frame).map_err(|e| {
+                    self.dispatch_special(cp, cache, idx, caller_class_id, frame).map_err(|e| {
                         if e.starts_with("NullPointerException") { format!("{e} in {class_name}") } else { e }
                     })?;
                 }
@@ -773,7 +773,7 @@ impl Vm {
                 0xb9 => { // invokeinterface
                     let idx = read_u16(code, &mut frame.pc);
                     frame.pc += 2; // count + 0
-                    self.dispatch_interface(cp, idx, caller_class_id, frame).map_err(|e| {
+                    self.dispatch_interface(cp, cache, idx, caller_class_id, frame).map_err(|e| {
                         if e.starts_with("NullPointerException") { format!("{e} in {class_name}") } else { e }
                     })?;
                 }
@@ -1102,10 +1102,32 @@ impl Vm {
 
     fn write_static_field_target(&mut self, target: &ResolvedFieldTarget, value: JValue) {
         // Transitional Phase 4 bridge: replace with ClassId-keyed static state in Phase 5.
+        // Update in place when the field exists, so a write copies no names.
+        if let Some(slot) = self
+            .static_fields
+            .get_mut(&target.owner_class)
+            .and_then(|fields| fields.get_mut(&target.name))
+        {
+            *slot = value;
+            return;
+        }
         self.static_fields
             .entry(target.owner_class.clone())
             .or_default()
             .insert(target.name.clone(), value);
+    }
+
+    fn ensure_static_owner_initialized(&mut self, target: &ResolvedFieldTarget) -> Result<(), String> {
+        if target.owner_initialized.get() {
+            return Ok(());
+        }
+        self.ensure_class_init(&target.owner_class)?;
+        // Only cache a finished initialization: while any <clinit> runs, the
+        // owner may still fail and must then throw NoClassDefFoundError.
+        if self.clinit_depth == 0 {
+            target.owner_initialized.set(true);
+        }
+        Ok(())
     }
 
     fn resolve_cached_field_target(

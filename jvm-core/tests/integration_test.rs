@@ -777,6 +777,18 @@ fn clinit_erroneous_state_throws_ncdfe_on_second_access() {
     assert_eq!(result, "EIIE,NCDFE");
 }
 
+#[test]
+fn clinit_failure_after_static_read_during_init_throws_ncdfe() {
+    // A getstatic that ran while <clinit> was in progress must not remember
+    // the owner as initialized once that <clinit> fails.
+    let result = run_jar_test(
+        "ClinitReadDuringInitTest",
+        "run",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "EIIE,NCDFE");
+}
+
 // ---------------------------------------------------------------------------
 // JVMS §5.4.3.4 / §6.5: interface method resolution and dispatch
 // ---------------------------------------------------------------------------

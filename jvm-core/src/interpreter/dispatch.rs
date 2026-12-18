@@ -135,6 +135,25 @@ impl Vm {
         }
     }
 
+    /// Resolve the Methodref at `idx` once per constant pool and cache it.
+    /// Resolution errors are not cached, so a failing reference throws again
+    /// on every execution, as JVMS 5.4.3 requires.
+    fn resolve_cached_method_reference(
+        &mut self,
+        cp: &[ConstantPoolEntry],
+        cache: &CpCache,
+        idx: u16,
+        caller_class_id: Option<ClassId>,
+    ) -> Result<Option<Rc<super::ResolvedMethodTarget>>, String> {
+        if let Some(Some(CpCacheEntry::MethodRef(target))) = cache.borrow().get(idx as usize) {
+            return Ok(Some(Rc::clone(target)));
+        }
+        let Some(caller) = caller_class_id else { return Ok(None) };
+        let target = Rc::new(self.resolve_method_reference(caller, cp, idx)?);
+        cache.borrow_mut()[idx as usize] = Some(CpCacheEntry::MethodRef(Rc::clone(&target)));
+        Ok(Some(target))
+    }
+
     /// invokespecial and invokeinterface require an instance method
     /// (JVMS 6.5): a static resolved method raises IncompatibleClassChangeError.
     fn require_instance_method(
@@ -393,16 +412,14 @@ impl Vm {
     pub(super) fn dispatch_special(
         &mut self,
         cp: &[ConstantPoolEntry],
+        cache: &CpCache,
         idx: u16,
         caller_class_id: Option<ClassId>,
         frame: &mut Frame,
     ) -> Result<Option<JValue>, String> {
         let (class_name, method_name, descriptor) = resolve_methodref_ref(cp, idx);
-        let resolved_target = match caller_class_id {
-            Some(caller) => Some(self.resolve_method_reference(caller, cp, idx)?),
-            None => None,
-        };
-        self.require_instance_method(resolved_target.as_ref(), "invokespecial")?;
+        let resolved_target = self.resolve_cached_method_reference(cp, cache, idx, caller_class_id)?;
+        self.require_instance_method(resolved_target.as_deref(), "invokespecial")?;
         let resolved_class_name = resolved_target
             .as_ref()
             .map(|target| target.owner_class.as_str())
@@ -483,16 +500,14 @@ impl Vm {
     pub(super) fn dispatch_interface(
         &mut self,
         cp: &[ConstantPoolEntry],
+        cache: &CpCache,
         idx: u16,
         caller_class_id: Option<ClassId>,
         frame: &mut Frame,
     ) -> Result<Option<JValue>, String> {
         let (class_name, method_name, descriptor) = resolve_methodref_ref(cp, idx);
-        let resolved_target = match caller_class_id {
-            Some(caller) => Some(self.resolve_method_reference(caller, cp, idx)?),
-            None => None,
-        };
-        self.require_instance_method(resolved_target.as_ref(), "invokeinterface")?;
+        let resolved_target = self.resolve_cached_method_reference(cp, cache, idx, caller_class_id)?;
+        self.require_instance_method(resolved_target.as_deref(), "invokeinterface")?;
         let resolved_class_name = resolved_target
             .as_ref()
             .map(|target| target.owner_class.as_str())
