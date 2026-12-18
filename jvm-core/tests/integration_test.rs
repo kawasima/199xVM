@@ -920,6 +920,16 @@ fn each_invokedynamic_instruction_is_its_own_call_site() {
 
 // Expected values from JDK 25.
 #[test]
+fn a_class_that_is_its_own_supertype_fails_with_class_circularity_error() {
+    let result = run_jar_test("ClassCircularityTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "java.lang.ClassCircularityError: phase9/Self;java.lang.ClassCircularityError: phase9/SelfI;java.lang.ClassCircularityError: phase9/P;"
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
 fn floating_point_text_follows_jdk_conversions() {
     let result = run_jar_test("FloatingPointTextTest", "run", "()Ljava/lang/String;");
     assert_eq!(

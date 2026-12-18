@@ -533,7 +533,6 @@ pub struct Vm {
     linking: HashSet<ClassId>,
     /// Number of times a class whose bytes were replaced could not be linked
     /// again. A lookup that saw such a failure is not cached.
-    supertype_resolution_failures: u64,
     /// How many classes call sites have spun, for their display names.
     pub(in crate::interpreter) spun_classes: u64,
     /// Loader-owned class identity records for defining and initiating loaders.
@@ -598,7 +597,6 @@ impl Vm {
             supertypes: HashMap::new(),
             class_links: HashMap::new(),
             linking: HashSet::new(),
-            supertype_resolution_failures: 0,
             spun_classes: 0,
             class_identities: ClassIdentityRegistry::new(),
             classloader_ids: HashMap::new(),
@@ -1100,25 +1098,24 @@ impl Vm {
         loader_id
     }
 
-    /// Register a pre-parsed class file (always stored as `Ready`).
-    pub fn load_class(&mut self, class_file: ClassFile) {
-        self.load_class_with_loader(LoaderId::SYSTEM, class_file);
-    }
-
-    pub(crate) fn load_class_with_loader(
-        &mut self,
-        defining_loader: LoaderId,
-        class_file: ClassFile,
-    ) {
+    /// Register a pre-parsed class file with the system loader. A class of
+    /// that name that is already loaded is redefined: it keeps its identity
+    /// and its place in the class hierarchy, so the new class file must name
+    /// the same superclass and interfaces (as JVMTI `RedefineClasses`
+    /// requires), and every resolution made against the old bytes is dropped.
+    pub fn load_class(&mut self, class_file: ClassFile) -> Result<(), String> {
         let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
-        let class_id = self.register_defined_class(defining_loader, name);
-        // A redefinition replaces the bytes behind an existing ClassId, so
-        // every resolution made against the old bytes is dropped.
-        if self.classes_by_id.contains_key(&class_id) {
+        let class_id = self.register_defined_class(LoaderId::SYSTEM, name);
+        if self.class_links.contains_key(&class_id) {
+            let old = self.get_class_by_id(class_id).map(direct_supertype_names);
+            if old != Some(direct_supertype_names(&class_file)) {
+                let detail = "class redefinition failed: attempted to change superclass or interfaces".to_owned();
+                return Err(self.vm_error("java/lang/UnsupportedOperationException", detail));
+            }
             self.forget_resolutions();
-            self.class_links.remove(&class_id);
         }
         self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
+        Ok(())
     }
 
     /// Register raw `.class` bytes for lazy parsing.
@@ -1598,8 +1595,9 @@ impl Vm {
             .class_record(caller_class_id)
             .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid resolving class".to_owned())?;
         // A hidden class is found by no loader, so its references to itself
-        // are resolved here, as for every other class.
-        if record.internal_name == internal_name {
+        // are resolved here. Every other class is found through its loader,
+        // which is how a class that names itself as a supertype fails.
+        if record.internal_name == internal_name && self.class_identities.is_hidden(caller_class_id) {
             return Ok(caller_class_id);
         }
         let initiating_loader = record.defining_loader;
@@ -1779,9 +1777,11 @@ impl Vm {
     }
 
     /// Load the direct supertypes of a class (JVMS 5.3.5 steps 3 and 4)
-    /// with its defining loader. A class that is its own supertype is a
-    /// ClassCircularityError; a class extending an interface, or
-    /// implementing a class, is an IncompatibleClassChangeError.
+    /// with its defining loader. A class that is its own supertype, directly
+    /// or not, is a ClassCircularityError; a class extending an interface,
+    /// or implementing a class, is an IncompatibleClassChangeError. A class
+    /// is linked once and a redefinition keeps its supertypes, so the
+    /// hierarchy every lookup walks has no cycles.
     fn link_class(&mut self, class_id: ClassId) -> Result<Rc<ClassLinks>, String> {
         if let Some(links) = self.class_links.get(&class_id) {
             return Ok(Rc::clone(links));
@@ -1803,8 +1803,7 @@ impl Vm {
             },
             ClassKind::Class => {
                 if !self.linking.insert(class_id) {
-                    let name = self.class_record(class_id).map(|r| r.binary_name.clone()).unwrap_or_default();
-                    return Err(self.vm_error("java/lang/ClassCircularityError", name));
+                    return Err(self.class_circularity_error(class_id));
                 }
                 let links = self.resolve_direct_supertypes(class_id);
                 self.linking.remove(&class_id);
@@ -1814,6 +1813,32 @@ impl Vm {
         let links = Rc::new(links);
         self.class_links.insert(class_id, Rc::clone(&links));
         Ok(links)
+    }
+
+    /// Load the supertype `name` of the class `class_id`, which is being
+    /// linked. A supertype that is being linked itself, or that the same
+    /// loader is to load while it links a class of that name, makes the
+    /// hierarchy circular, as HotSpot's placeholder table detects.
+    fn resolve_supertype(&mut self, class_id: ClassId, name: &str) -> Result<ClassId, String> {
+        let loader = self.class_record(class_id).map(|record| record.defining_loader);
+        let pending = self.linking.iter().copied().find(|&linking| {
+            self.class_record(linking)
+                .is_some_and(|record| Some(record.defining_loader) == loader && record.internal_name == name)
+        });
+        if let Some(pending) = pending {
+            return Err(self.class_circularity_error(pending));
+        }
+        let supertype = self.resolve_symbolic_class_name(class_id, name)?;
+        if self.linking.contains(&supertype) {
+            return Err(self.class_circularity_error(supertype));
+        }
+        Ok(supertype)
+    }
+
+    /// HotSpot names the supertype that closes the cycle, by its internal name.
+    fn class_circularity_error(&mut self, class_id: ClassId) -> String {
+        let name = self.class_record(class_id).map(|r| r.internal_name.clone()).unwrap_or_default();
+        self.vm_error("java/lang/ClassCircularityError", name)
     }
 
     fn resolve_direct_supertypes(&mut self, class_id: ClassId) -> Result<ClassLinks, String> {
@@ -1829,7 +1854,7 @@ impl Vm {
         let superclass = if super_index == 0 {
             None
         } else {
-            let superclass = self.resolve_symbolic_class(class_id, &cp, super_index)?;
+            let superclass = self.resolve_supertype(class_id, cp.class_name(super_index))?;
             if self.class_is_interface_by_id(superclass) {
                 let detail = format!("class {class_name} has interface {} as super class", cp_class_display_name(&cp, super_index));
                 return Err(self.vm_error("java/lang/IncompatibleClassChangeError", detail));
@@ -1838,7 +1863,7 @@ impl Vm {
         };
         let mut interfaces = Vec::with_capacity(interface_indices.len());
         for index in interface_indices {
-            let interface = self.resolve_symbolic_class(class_id, &cp, index)?;
+            let interface = self.resolve_supertype(class_id, cp.class_name(index))?;
             if !self.class_is_interface_by_id(interface) {
                 let detail = format!("class {class_name} can not implement {}, because it is not an interface", cp_class_display_name(&cp, index));
                 return Err(self.vm_error("java/lang/IncompatibleClassChangeError", detail));
@@ -1848,19 +1873,15 @@ impl Vm {
         Ok(ClassLinks { superclass, interfaces: interfaces.into() })
     }
 
-    /// The direct supertypes of a loaded class. Only a class whose bytes
-    /// `load_class` replaced can be without them: it is linked again here.
+    /// The direct supertypes of a class. A class is linked before any code
+    /// gets its ClassId, so only an array or primitive class can be without
+    /// them yet; those are linked here.
     fn links(&mut self, class_id: ClassId) -> Rc<ClassLinks> {
         if let Some(links) = self.class_links.get(&class_id) {
             return Rc::clone(links);
         }
-        let saved = self.pending_exception_mut().take();
-        let links = self.link_class(class_id);
-        *self.pending_exception_mut() = saved;
-        links.unwrap_or_else(|_| {
-            self.supertype_resolution_failures += 1;
-            Rc::default()
-        })
+        self.link_class(class_id)
+            .unwrap_or_else(|e| panic!("class {class_id:?} was used before it was linked: {e}"))
     }
 
     /// Define a hidden class (JDK 25 `Lookup.defineHiddenClass`) from the
@@ -2116,21 +2137,16 @@ impl Vm {
         {
             return Rc::clone(cached);
         }
-        let failures_before = self.supertype_resolution_failures;
         let result = Rc::new(self.lookup_method_uncached(class_id, method_name, descriptor, mode));
-        // Negative results, and results computed while a superclass or
-        // superinterface failed to resolve, are not cached: that type may be
-        // defined later and change the answer.
-        let complete = self.supertype_resolution_failures == failures_before;
-        if complete && !matches!(*result, MethodLookup::NotFound) {
-            self.method_lookup_cache
-                .entry(class_id)
-                .or_default()
-                .entry(method_name.to_owned())
-                .or_default()
-                .entry(descriptor.to_owned())
-                .or_default()[mode.cache_slot()] = Some(Rc::clone(&result));
-        }
+        // The class and its supertypes are linked, so the answer stays the
+        // same until a redefinition drops the cache.
+        self.method_lookup_cache
+            .entry(class_id)
+            .or_default()
+            .entry(method_name.to_owned())
+            .or_default()
+            .entry(descriptor.to_owned())
+            .or_default()[mode.cache_slot()] = Some(Rc::clone(&result));
         result
     }
 
@@ -2565,16 +2581,14 @@ impl Vm {
             // would have made s == t.
             return !primitive(self, sc) && !primitive(self, tc) && self.is_subtype_of(sc, tc);
         }
-        if let Some(supertypes) = self.supertypes.get(&s) {
-            return supertypes.contains(&t);
-        }
         self.supertypes_of(s).contains(&t)
     }
 
-    /// The superclasses and superinterfaces of a class, direct or not. The set
-    /// is not kept if a class had to be linked again and failed.
+    /// The superclasses and superinterfaces of a class, direct or not.
     fn supertypes_of(&mut self, class_id: ClassId) -> Rc<HashSet<ClassId>> {
-        let failures_before = self.supertype_resolution_failures;
+        if let Some(supertypes) = self.supertypes.get(&class_id) {
+            return Rc::clone(supertypes);
+        }
         let mut supertypes = HashSet::new();
         let mut pending = vec![class_id];
         while let Some(id) = pending.pop() {
@@ -2586,11 +2600,16 @@ impl Vm {
             }
         }
         let supertypes = Rc::new(supertypes);
-        if self.supertype_resolution_failures == failures_before {
-            self.supertypes.insert(class_id, Rc::clone(&supertypes));
-        }
+        self.supertypes.insert(class_id, Rc::clone(&supertypes));
         supertypes
     }
+}
+
+/// The names of the superclass and interfaces a class file declares.
+fn direct_supertype_names(class: &ClassFile) -> (Option<String>, Vec<String>) {
+    let cp = &class.constant_pool;
+    let superclass = (class.super_class != 0).then(|| cp.class_name(class.super_class).to_owned());
+    (superclass, class.interfaces.iter().map(|&i| cp.class_name(i).to_owned()).collect())
 }
 
 /// The name a `CONSTANT_Class` entry names, as Java displays it.

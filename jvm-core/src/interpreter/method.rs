@@ -445,9 +445,9 @@ mod tests {
         value.access_flags = access_flags;
         let mut vm = Vm::new();
         crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
-        vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap());
-        vm.load_class(sub);
-        vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap());
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap()).unwrap();
+        vm.load_class(sub).unwrap();
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap()).unwrap();
         vm.invoke_static("SelectCaller", "call", "()I", vec![]).unwrap()
     }
 
@@ -464,13 +464,34 @@ mod tests {
         let caller = include_bytes!("../../../test-classes/RedefineCaller.class");
         let mut vm = Vm::new();
         crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
-        vm.load_class(parse(target).unwrap());
-        vm.load_class(parse(caller).unwrap());
+        vm.load_class(parse(target).unwrap()).unwrap();
+        vm.load_class(parse(caller).unwrap()).unwrap();
         let call = |vm: &mut Vm| vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap();
         assert!(matches!(call(&mut vm), JValue::Int(1)));
 
-        vm.load_class(parse(&redefined_target(target)).unwrap());
+        vm.load_class(parse(&redefined_target(target)).unwrap()).unwrap();
         assert!(matches!(call(&mut vm), JValue::Int(2)));
         assert!(matches!(vm.invoke_static("RedefineTarget", "value", "()I", vec![]).unwrap(), JValue::Int(2)));
+    }
+
+    #[test]
+    fn redefinition_keeps_the_class_hierarchy() {
+        let sub = || parse(include_bytes!("../../../test-classes/SelectSub.class")).unwrap();
+        let mut vm = Vm::new();
+        crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap()).unwrap();
+        vm.load_class(sub()).unwrap();
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap()).unwrap();
+        assert!(matches!(vm.invoke_static("SelectCaller", "call", "()I", vec![]).unwrap(), JValue::Int(2)));
+
+        // The same class file again is a redefinition that keeps the hierarchy.
+        vm.load_class(sub()).unwrap();
+        // One that adds an interface (here the class itself) is refused, and
+        // the class keeps its old bytes.
+        let mut changed = sub();
+        changed.interfaces.push(changed.this_class);
+        let error = vm.load_class(changed).unwrap_err();
+        assert!(error.starts_with("java/lang/UnsupportedOperationException"), "{error}");
+        assert!(matches!(vm.invoke_static("SelectCaller", "call", "()I", vec![]).unwrap(), JValue::Int(2)));
     }
 }

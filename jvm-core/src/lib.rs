@@ -372,7 +372,11 @@ pub fn load_bundle(vm: &mut Vm, class_bundle: &[u8]) {
         match parse_class_name(class_bytes) {
             Some(name) => vm.load_lazy(name, class_bytes.to_vec()),
             None => match parse(class_bytes) {
-                Ok(class_file) => vm.load_class(class_file),
+                Ok(class_file) => {
+                    if let Err(err) = vm.load_class(class_file) {
+                        eprintln!("Warning: skipping class: {err}");
+                    }
+                }
                 Err(err) => eprintln!("Warning: skipping class with unreadable name: {err}"),
             },
         }
