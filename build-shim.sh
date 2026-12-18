@@ -308,6 +308,7 @@ ENTRY_POINTS=(
   "$SHIM_SRC/java/security/SecureClassLoader.java"
   "$SHIM_SRC/java/security/cert/Certificate.java"
   "$SHIM_SRC/java/lang/ThreadLocal.java"
+  "$SHIM_SRC/java/lang/InheritableThreadLocal.java"
   "$SHIM_SRC/java/util/Random.java"
   "$SHIM_SRC/java/util/random/RandomGenerator.java"
   "$SHIM_SRC/java/lang/StackTraceElement.java"

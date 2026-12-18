@@ -838,6 +838,23 @@ fn thread_start_join_basic() {
 }
 
 #[test]
+fn inheritable_thread_local_values_follow_the_creating_thread() {
+    let result = run_jar_test(
+        "InheritableThreadLocalTest",
+        "run",
+        "()Ljava/lang/String;",
+    );
+    // Same output as JDK 25 on the host.
+    assert_eq!(
+        result,
+        "childValue@parent;child:A,null,init,null,2;\
+         childValue@child;grandchild:C,3;\
+         parent:B,P;\
+         childValue@parent;childValue@parent;built:D;"
+    );
+}
+
+#[test]
 fn thread_get_stack_trace_shim() {
     let result = run_jar_test(
         "ThreadStackTraceShimTest",

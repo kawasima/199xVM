@@ -40,6 +40,14 @@ public class Thread implements Runnable {
     private Runnable target;
     private ClassLoader contextClassLoader;
 
+    // ThreadLocal values pertaining to this thread. These maps are maintained
+    // by the ThreadLocal class and created lazily on first use.
+    private ThreadLocal.ThreadLocalMap threadLocals;
+
+    // InheritableThreadLocal values pertaining to this thread, inherited from
+    // the creating thread when this Thread is constructed.
+    private ThreadLocal.ThreadLocalMap inheritableThreadLocals;
+
     public Thread() {
         this((String) null, (Runnable) null);
     }
@@ -60,6 +68,30 @@ public class Thread implements Runnable {
         this.tid = nextId++;
         this.name = (name == null) ? ("Thread-" + this.tid) : name;
         this.target = target;
+
+        // Inherit from the creating thread, as java.lang.Thread does in JDK 25.
+        // childValue() runs here, on the parent thread, before start().
+        Thread parent = currentThread();
+        ThreadLocal.ThreadLocalMap parentMap = parent.inheritableThreadLocals;
+        if (parentMap != null && parentMap.size() > 0) {
+            this.inheritableThreadLocals = ThreadLocal.createInheritedMap(parentMap);
+        }
+    }
+
+    ThreadLocal.ThreadLocalMap threadLocals() {
+        return threadLocals;
+    }
+
+    void setThreadLocals(ThreadLocal.ThreadLocalMap map) {
+        threadLocals = map;
+    }
+
+    ThreadLocal.ThreadLocalMap inheritableThreadLocals() {
+        return inheritableThreadLocals;
+    }
+
+    void setInheritableThreadLocals(ThreadLocal.ThreadLocalMap map) {
+        inheritableThreadLocals = map;
     }
 
     // --- Native methods (implemented in Rust VM) ---
