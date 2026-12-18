@@ -16,6 +16,8 @@ export interface MethodSig {
   isInterface?: boolean;
   isStatic?: boolean;
   isAbstract?: boolean;
+  /** ACC_VARARGS: the last parameter is an array that a call may fill from trailing arguments. */
+  isVarargs?: boolean;
 }
 
 // VM-specific methods that are not in jdk-shim/bundle.bin.
@@ -77,9 +79,6 @@ function addKnownOwners(owners: Iterable<string>): void {
 // Build initial indexes
 rebuildIndexes();
 
-/** Maps a class name to the interfaces it implements (populated from loaded JARs). */
-let knownClassInterfaces: Record<string, string[]> = {};
-
 /** Merge an externally-built method registry into the known methods table. */
 export function setMethodRegistry(reg: Record<string, MethodSig>): void {
   knownMethods = { ...knownMethods, ...reg };
@@ -89,15 +88,6 @@ export function setMethodRegistry(reg: Record<string, MethodSig>): void {
 /** Merge known owner class names into the lookup set. */
 export function setKnownClassOwners(owners: Iterable<string>): void {
   addKnownOwners(owners);
-}
-
-/** Merge class→interfaces mappings built from loaded JARs. */
-export function setClassInterfaces(ifaces: Record<string, string[]>): void {
-  for (const [cls, list] of Object.entries(ifaces)) {
-    const existing = new Set(knownClassInterfaces[cls] ?? []);
-    for (const i of list) existing.add(i);
-    knownClassInterfaces[cls] = [...existing];
-  }
 }
 
 /** Interface flag, supertypes and fields of classes from loaded bundles and JARs. */
@@ -113,15 +103,9 @@ export function getKnownClassInfo(cls: string): KnownClassInfo | undefined {
   return knownClassInfo[cls];
 }
 
-/** Return known interfaces for a class, or undefined if none recorded. */
-export function getKnownClassInterfaces(cls: string): string[] | undefined {
-  return knownClassInterfaces[cls];
-}
-
 /** Reset the method registry to the built-in defaults (useful for test isolation). */
 export function resetMethodRegistry(): void {
   knownMethods = { ...BASE_KNOWN_METHODS };
-  knownClassInterfaces = {};
   knownClassInfo = {};
   rebuildIndexes();
 }
@@ -153,24 +137,45 @@ export function lookupKnownMethod(owner: string, method: string, argDescs: strin
   if (!group) return undefined;
   const wantedArgs = splitDescriptorArgs(argDescs);
   for (const entry of group) {
-    const start = entry.key.indexOf("(");
-    const end = entry.key.indexOf(")");
-    if (start < 0 || end < 0) continue;
-    const keyArgs = splitDescriptorArgs(entry.key.slice(start + 1, end));
+    const keyArgs = entryArgs(entry.key);
     if (keyArgs.length !== wantedArgs.length) continue;
-    const compatible = keyArgs.every((a, i) => {
-      const b = wantedArgs[i];
-      if (a === b) return true;
-      const aRef = a.startsWith("L") || a.startsWith("[");
-      const bRef = b.startsWith("L") || b.startsWith("[");
-      if (aRef && bRef) return true;
-      // Autoboxing: primitive actual → reference param (e.g. int → Object)
-      if (aRef && !bRef) return true;
-      return false;
-    });
-    if (compatible) return entry.sig;
+    if (keyArgs.every((a, i) => argAccepts(a, wantedArgs[i]))) return entry.sig;
   }
   return undefined;
+}
+
+/**
+ * Find a variable-arity method (JLS 15.12.2.4) whose fixed parameters accept
+ * the leading arguments and whose array element type accepts the rest.
+ */
+export function lookupKnownVarargsMethod(owner: string, method: string, argDescs: string, wantStatic: boolean): MethodSig | undefined {
+  const group = methodIndex.get(`${owner}.${method}`);
+  if (!group) return undefined;
+  const wantedArgs = splitDescriptorArgs(argDescs);
+  for (const entry of group) {
+    if (!entry.sig.isVarargs || !!entry.sig.isStatic !== wantStatic) continue;
+    const keyArgs = entryArgs(entry.key);
+    const fixed = keyArgs.length - 1;
+    if (wantedArgs.length < fixed) continue;
+    const elem = keyArgs[fixed].slice(1);
+    const accepted = wantedArgs.every((b, i) => argAccepts(i < fixed ? keyArgs[i] : elem, b));
+    if (accepted) return entry.sig;
+  }
+  return undefined;
+}
+
+function entryArgs(key: string): string[] {
+  return splitDescriptorArgs(key.slice(key.indexOf("(") + 1, key.indexOf(")")));
+}
+
+/** Loose method invocation compatibility of an argument descriptor with a parameter descriptor. */
+function argAccepts(param: string, arg: string): boolean {
+  if (param === arg) return true;
+  const paramRef = param.startsWith("L") || param.startsWith("[");
+  const argRef = arg.startsWith("L") || arg.startsWith("[");
+  if (paramRef && argRef) return true;
+  // Boxing: a primitive argument fits a class-typed parameter (int → Object), never an array.
+  return param.startsWith("L") && !argRef;
 }
 
 export function findKnownMethodByArity(owner: string, method: string, arity: number, wantStatic: boolean): MethodSig | undefined {

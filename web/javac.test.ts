@@ -11,8 +11,8 @@ import { test, describe } from "node:test";
 import * as assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import initJvm, { run_static } from "../jvm-core/pkg/jvm_core.js";
-import { lex, parseAll, compile, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, buildMethodRegistry, buildClassInterfaces, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInterfaces, setClassInfo, resetMethodRegistry } from "./javac.js";
-import type { MethodSig } from "./javac/method-registry.js";
+import { lex, parseAll, compile, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, buildMethodRegistry, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInfo, resetMethodRegistry } from "./javac.js";
+import type { KnownClassInfo, MethodSig } from "./javac/method-registry.js";
 
 // Pre-load shim method registry so compiler tests work without bundle.bin being
 // explicitly set up (mirrors index.html loadClassBundle).
@@ -20,7 +20,7 @@ import type { MethodSig } from "./javac/method-registry.js";
 // Note: bundle.bin must exist before running tests — run `make shim` first.
 // If it is missing, all suites fail immediately with a clear message rather than
 // failing silently on individual "unknown method" errors later.
-let _shimRegistryCache: { reg: Record<string, MethodSig>; ifaces: Record<string, string[]>; info: ReturnType<typeof buildClassInfo>; owners: string[] } | null = null;
+let _shimRegistryCache: { reg: Record<string, MethodSig>; info: ReturnType<typeof buildClassInfo>; owners: string[] } | null = null;
 // Keep the raw bytes so ensureRuntimeReady() can reuse them for shimBundle without re-reading.
 let _shimBundleBytes: Uint8Array | null = null;
 
@@ -28,7 +28,6 @@ function reloadShimRegistry(): void {
   if (_shimRegistryCache) {
     setKnownClassOwners(_shimRegistryCache.owners);
     setMethodRegistry(_shimRegistryCache.reg);
-    setClassInterfaces(_shimRegistryCache.ifaces);
     setClassInfo(_shimRegistryCache.info);
   }
 }
@@ -40,7 +39,6 @@ function reloadShimRegistry(): void {
     const metas = parseBundleMeta(_shimBundleBytes);
     _shimRegistryCache = {
       reg: buildMethodRegistry(metas),
-      ifaces: buildClassInterfaces(metas),
       info: buildClassInfo(metas),
       owners: metas.map((meta) => meta.name),
     };
@@ -55,14 +53,19 @@ function reloadShimRegistry(): void {
 
 // Minimal Raoh method registry for tests that reference Raoh classes.
 // In production these are built dynamically from loaded JARs via buildMethodRegistry().
-const RAOH_TEST_CLASS_INTERFACES: Record<string, string[]> = {
-  "net/unit8/raoh/builtin/StringDecoder": ["net/unit8/raoh/Decoder"],
-  "net/unit8/raoh/builtin/IntDecoder": ["net/unit8/raoh/Decoder"],
-  "net/unit8/raoh/builtin/DecimalDecoder": ["net/unit8/raoh/Decoder"],
-  "net/unit8/raoh/FieldDecoder": ["net/unit8/raoh/Decoder"],
-  "net/unit8/raoh/Ok": ["net/unit8/raoh/Result"],
-  "net/unit8/raoh/Err": ["net/unit8/raoh/Result"],
-};
+const RAOH_TEST_CLASS_INFO: Record<string, KnownClassInfo> = Object.fromEntries(
+  ([
+    ["net/unit8/raoh/builtin/StringDecoder", "net/unit8/raoh/Decoder"],
+    ["net/unit8/raoh/builtin/IntDecoder", "net/unit8/raoh/Decoder"],
+    ["net/unit8/raoh/builtin/DecimalDecoder", "net/unit8/raoh/Decoder"],
+    ["net/unit8/raoh/FieldDecoder", "net/unit8/raoh/Decoder"],
+    ["net/unit8/raoh/Ok", "net/unit8/raoh/Result"],
+    ["net/unit8/raoh/Err", "net/unit8/raoh/Result"],
+  ] as const).map(([cls, iface]) => [
+    cls,
+    { isInterface: false, superClass: "java/lang/Object", interfaces: [iface], fields: {} },
+  ]),
+);
 
 const RAOH_TEST_REGISTRY: Record<string, MethodSig> = {
   "net/unit8/raoh/ObjectDecoders.string()": { owner: "net/unit8/raoh/ObjectDecoders", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [], isStatic: true },
@@ -1547,7 +1550,7 @@ describe("Code generator", () => {
 
   test("wildcard import resolves unqualified static call to imported class", () => {
     setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInterfaces(RAOH_TEST_CLASS_INTERFACES);
+    setClassInfo(RAOH_TEST_CLASS_INFO);
     try {
       const bytes = compile(`
         import net.unit8.raoh.ObjectDecoders.*;
@@ -1566,7 +1569,7 @@ describe("Code generator", () => {
 
   test("import static wildcard resolves same as import wildcard", () => {
     setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInterfaces(RAOH_TEST_CLASS_INTERFACES);
+    setClassInfo(RAOH_TEST_CLASS_INFO);
     try {
       const bytes = compile(`
         import static net.unit8.raoh.ObjectDecoders.*;
@@ -2882,6 +2885,54 @@ describe("Runtime (WASM)", () => {
     assert.equal(result, "50:5");
   });
 
+  test("variable-arity calls collect trailing arguments into an array", async () => {
+    const result = await runSnippet(`import java.util.*;
+    public class VarargsCall {
+      public static String run() {
+        List<Integer> many = List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        String joined = String.join("-", "a", "b", "c");
+        String none = String.join("-");
+        List<String> listed = Arrays.asList("x", "y");
+        return many.size() + ":" + joined + ":" + none.length() + ":" + listed.get(1);
+      }
+    }`, "VarargsCall");
+    assert.equal(result, "12:a-b-c:0:y");
+  });
+
+  test("a bridge method does not hide the method it forwards to", async () => {
+    // CompletableFuture declares thenApply returning CompletableFuture and a
+    // bridge with the same parameters returning CompletionStage.
+    const result = await runSnippet(`import java.util.concurrent.CompletableFuture;
+    public class BridgeReturn {
+      public static String run() {
+        CompletableFuture<String> f = CompletableFuture.completedFuture("a").thenApply(x -> x + "b");
+        return "v=" + f.join();
+      }
+    }`, "BridgeReturn");
+    assert.equal(result, "v=ab");
+  });
+
+  test("an instance method missing from the receiver's type is a compile error", () => {
+    assert.throws(() => compile(`public class NoSuchInstanceMethod {
+      public static String run() {
+        Object o = "s";
+        return o.length() + "";
+      }
+    }`), /Cannot find symbol: method java\.lang\.Object\.length\(\)/);
+  });
+
+  test("boolean arrays use byte array opcodes", async () => {
+    const result = await runSnippet(`public class BooleanArrayOps {
+      public static String run() {
+        boolean[] flags = { true, false };
+        boolean[] more = new boolean[2];
+        more[1] = !flags[1];
+        return flags[0] + ":" + more[1] + ":" + more[0];
+      }
+    }`, "BooleanArrayOps");
+    assert.equal(result, "true:true:false");
+  });
+
   test("bitwise/shift and compound assignments execute", async () => {
     const result = await runSnippet(`public class RuntimeBitwiseOps {
       public static String run() {
@@ -3965,7 +4016,7 @@ public class CompactCtorTest {
 
   test("RaohDomainMap compiles chain trim().toLowerCase().email().map() with invokevirtual", () => {
     setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInterfaces(RAOH_TEST_CLASS_INTERFACES);
+    setClassInfo(RAOH_TEST_CLASS_INFO);
     try {
       const src = `import net.unit8.raoh.Result;
 import static net.unit8.raoh.ObjectDecoders.*;
@@ -3991,9 +4042,9 @@ public class RaohDomainMap {
     } finally { resetMethodRegistry(); reloadShimRegistry(); }
   });
 
-  test("Decoder.decode emits invokeinterface not invokevirtual", () => {
+  test("decode uses the receiver's static type: invokevirtual on a class, invokeinterface on Decoder", () => {
     setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInterfaces(RAOH_TEST_CLASS_INTERFACES);
+    setClassInfo(RAOH_TEST_CLASS_INFO);
     try {
       const bytes = compile(`import net.unit8.raoh.*;
 import static net.unit8.raoh.ObjectDecoders.*;
@@ -4001,13 +4052,17 @@ import static net.unit8.raoh.ObjectDecoders.*;
 public class DecoderInvokeTest {
     public static String run() {
         var dec = string();
-        Result ok = dec.decode("hello");
-        return ok.toString();
+        Result a = dec.decode("hello");
+        Decoder iface = string();
+        Result b = iface.decode("hello");
+        return "ok";
     }
 }`);
       const output = disassemble(bytes);
-      // The call to decode on a Decoder (interface) must use invokeinterface
-      assert.ok(output.includes("invokeinterface"), "must emit invokeinterface for Decoder.decode, got: " + output);
+      // StringDecoder is a class, so javac emits invokevirtual on it; through a
+      // Decoder-typed variable the same call is an interface call.
+      assert.match(output, /invokevirtual\s+#\d+ \/\/ net\.unit8\.raoh\.builtin\.StringDecoder\.decode/);
+      assert.match(output, /invokeinterface\s+#\d+ \/\/ InterfaceMethod net\.unit8\.raoh\.Decoder\.decode/);
     } finally { resetMethodRegistry(); reloadShimRegistry(); }
   });
 

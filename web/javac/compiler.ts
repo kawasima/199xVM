@@ -15,10 +15,10 @@ import {
   findKnownFunctionalInterface,
   findKnownMethodByArity,
   getKnownClassInfo,
-  getKnownClassInterfaces,
   hasFunctionalArg,
   hasKnownMethodOwnerPrefix,
   lookupKnownMethod,
+  lookupKnownVarargsMethod,
   setMethodRegistry,
 } from "./method-registry.js";
 import type { FunctionalSig } from "./method-registry.js";
@@ -458,7 +458,7 @@ function isAssignable(to: Type, from: Type): boolean {
 }
 
 function isKnownClass(ctx: CompileContext, cls: string): boolean {
-  return cls === "java/lang/Object" || ctx.classSupers.has(cls) || !!BUILTIN_SUPERS[cls];
+  return cls === "java/lang/Object" || ctx.classSupers.has(cls) || !!getKnownClassInfo(cls);
 }
 
 function isAssignableInContext(ctx: CompileContext, to: Type, from: Type): boolean {
@@ -576,6 +576,8 @@ interface ResolvedMethodCandidate {
   returnType: Type;
   isStatic: boolean;
   isInterface: boolean;
+  /** The call is a variable-arity invocation: trailing arguments fill the last array parameter. */
+  varargs?: boolean;
 }
 
 function ownerSearchOrder(ctx: CompileContext, startOwner: string): string[] {
@@ -587,7 +589,7 @@ function ownerSearchOrder(ctx: CompileContext, startOwner: string): string[] {
     classChain.push(cur);
     const decl = ctx.classDecls.get(cur);
     if (decl) cur = decl.superClass ? resolveClassName(ctx, decl.superClass) : undefined;
-    else cur = ctx.classSupers.get(cur) ?? BUILTIN_SUPERS[cur];
+    else cur = superClassOf(ctx.classSupers, cur);
   }
 
   const interfaces: string[] = [];
@@ -597,11 +599,8 @@ function ownerSearchOrder(ctx: CompileContext, startOwner: string): string[] {
     const decl = ctx.classDecls.get(owner);
     if (decl) {
       for (const itf of decl.interfaces ?? []) queue.push(resolveClassName(ctx, itf));
-    }
-    // Also check interface implementations registered from loaded JARs
-    const knownIfaces = getKnownClassInterfaces(owner);
-    if (knownIfaces) {
-      for (const itf of knownIfaces) queue.push(itf);
+    } else {
+      queue.push(...(getKnownClassInfo(owner)?.interfaces ?? []));
     }
   }
   while (queue.length > 0) {
@@ -610,11 +609,18 @@ function ownerSearchOrder(ctx: CompileContext, startOwner: string): string[] {
     seenIface.add(itf);
     interfaces.push(itf);
     const decl = ctx.classDecls.get(itf);
-    if (!decl) continue;
-    for (const parent of decl.interfaces ?? []) queue.push(resolveClassName(ctx, parent));
+    if (decl) {
+      for (const parent of decl.interfaces ?? []) queue.push(resolveClassName(ctx, parent));
+    } else {
+      queue.push(...(getKnownClassInfo(itf)?.interfaces ?? []));
+    }
   }
 
-  return [...classChain, ...interfaces];
+  // Every class ends at Object, and an interface has Object's public methods as
+  // members (JLS 9.2), so Object closes the search either way.
+  const order = [...classChain, ...interfaces];
+  if (!seenClass.has("java/lang/Object")) order.push("java/lang/Object");
+  return order;
 }
 
 /** Whether `cls` is an interface, from the source being compiled or loaded class files. */
@@ -628,19 +634,42 @@ function isInterfaceType(ctx: CompileContext, cls: string): boolean {
  * Emit invokestatic for `owner.method`. A static method of an interface must be
  * referenced through an InterfaceMethodref (JVMS 4.4.2, 6.5.invokestatic).
  */
-function emitStaticInvoke(
+type InvokeKind = "static" | "virtual" | "special";
+
+/**
+ * Compile `args` for `target` and invoke `method` through a symbolic
+ * reference to `owner`. The reference is an InterfaceMethodref exactly when
+ * `owner` is an interface, which also turns a virtual call into invokeinterface.
+ */
+function emitInvoke(
   ctx: CompileContext,
   emitter: BytecodeEmitter,
+  kind: InvokeKind,
   owner: string,
   method: string,
-  desc: string,
-  argCount: number,
-  hasReturn: boolean,
+  target: ResolvedMethodCandidate,
+  args: Expr[],
 ): void {
-  const mRef = isInterfaceType(ctx, owner)
+  compileCallArgs(ctx, emitter, args, target.paramTypes, target.varargs);
+  const desc = "(" + target.paramTypes.map(typeToDescriptor).join("") + ")" + typeToDescriptor(target.returnType);
+  const isInterface = ctx.classDecls.has(owner) || getKnownClassInfo(owner)
+    ? isInterfaceType(ctx, owner)
+    : target.isInterface;
+  const mRef = isInterface
     ? ctx.cp.addInterfaceMethodref(owner, method, desc)
     : ctx.cp.addMethodref(owner, method, desc);
-  emitter.emitInvokestatic(mRef, argCount, hasReturn);
+  const argCount = target.paramTypes.length;
+  const hasReturn = target.returnType !== "void";
+  if (kind === "static") emitter.emitInvokestatic(mRef, argCount, hasReturn);
+  else if (kind === "special") emitter.emitInvokespecial(mRef, argCount, hasReturn);
+  else if (isInterface) emitter.emitInvokeinterface(mRef, argCount, hasReturn);
+  else emitter.emitInvokevirtual(mRef, argCount, hasReturn);
+}
+
+/** The constructor that `new owner(args)` or `super(args)` calls. */
+function constructorTarget(ctx: CompileContext, owner: string, args: Expr[]): ResolvedMethodCandidate {
+  return constructorCandidate(ctx, owner, args)
+    ?? { owner, paramTypes: [], returnType: "void", isStatic: false, isInterface: false };
 }
 
 interface ResolvedField {
@@ -726,6 +755,10 @@ function constructorCandidate(
 }
 
 function cannotResolveStaticMethod(ctx: CompileContext, owner: string, method: string, args: Expr[]): Error {
+  return cannotResolveMethod(ctx, owner, method, args);
+}
+
+function cannotResolveMethod(ctx: CompileContext, owner: string, method: string, args: Expr[]): Error {
   const argTypes = args.map(a => typeToDescriptor(inferType(ctx, a))).join("");
   return new Error(`Cannot find symbol: method ${owner.replace(/\//g, ".")}.${method}(${argTypes})`);
 }
@@ -756,7 +789,8 @@ function resolveMethodCandidateByTypes(
   originalArgs: Expr[] = [],
 ): ResolvedMethodCandidate | undefined {
   const argDescs = argTypes.map(typeToDescriptor).join("");
-  for (const owner of ownerSearchOrder(ctx, ownerClass)) {
+  const owners = ownerSearchOrder(ctx, ownerClass);
+  for (const owner of owners) {
     const decl = ctx.classDecls.get(owner);
     if (decl) {
       // Single-pass: find exact match and collect arity-compatible candidates
@@ -801,6 +835,21 @@ function resolveMethodCandidateByTypes(
       returnType: sig.returnType,
       isStatic: !!sig.isStatic,
       isInterface: !!sig.isInterface,
+    };
+  }
+  // Variable-arity invocation is tried only after no method applies by
+  // fixed arity anywhere in the hierarchy (JLS 15.12.2.4).
+  for (const owner of owners) {
+    if (ctx.classDecls.has(owner)) continue;
+    const sig = lookupKnownVarargsMethod(owner, method, argDescs, wantStatic);
+    if (!sig) continue;
+    return {
+      owner,
+      paramTypes: sig.paramTypes,
+      returnType: sig.returnType,
+      isStatic: !!sig.isStatic,
+      isInterface: !!sig.isInterface,
+      varargs: true,
     };
   }
   return undefined;
@@ -996,6 +1045,75 @@ function inferType(ctx: CompileContext, expr: Expr): Type {
     case "methodRef": return { className: "java/lang/Object" };
     case "classLit": return { className: "java/lang/Class" };
   }
+}
+
+const PRIMITIVE_ARRAY_TYPE_CODES: Record<string, number> = {
+  boolean: 4, char: 5, float: 6, double: 7, byte: 8, short: 9, int: 10, long: 11,
+};
+
+/** Emit `newarray` or `anewarray` for an array of `elemType`; the length is on the stack. */
+function emitNewArray(ctx: CompileContext, emitter: BytecodeEmitter, elemType: Type): void {
+  const code = typeof elemType === "string" ? PRIMITIVE_ARRAY_TYPE_CODES[elemType] : undefined;
+  if (code !== undefined) {
+    emitter.emit(0xbc); emitter.emit(code); // newarray
+    return;
+  }
+  const descriptor = typeToDescriptor(elemType);
+  const classRef = descriptor.startsWith("L") ? descriptor.slice(1, -1) : descriptor;
+  emitter.emit(0xbd); emitter.emitU16(ctx.cp.addClass(classRef)); // anewarray
+}
+
+function arrayLoadOpcode(elemType: Type): number {
+  switch (elemType) {
+    case "int": return 0x2e; // iaload
+    case "long": return 0x2f; // laload
+    case "float": return 0x30; // faload
+    case "double": return 0x31; // daload
+    case "byte": case "boolean": return 0x33; // baload
+    case "char": return 0x34; // caload
+    case "short": return 0x35; // saload
+    default: return 0x32; // aaload
+  }
+}
+
+function arrayStoreOpcode(elemType: Type): number {
+  return arrayLoadOpcode(elemType) + (0x4f - 0x2e); // xastore = xaload + 0x21
+}
+
+/** Push a new array of `elemType` holding `elements`. */
+function emitArrayOf(ctx: CompileContext, emitter: BytecodeEmitter, elemType: Type, elements: Expr[]): void {
+  emitIntConst(ctx, emitter, elements.length);
+  emitNewArray(ctx, emitter, elemType);
+  elements.forEach((element, i) => {
+    emitter.emit(0x59); // dup
+    emitIntConst(ctx, emitter, i);
+    compileExpr(ctx, emitter, element, elemType);
+    emitter.emit(arrayStoreOpcode(elemType));
+  });
+}
+
+function emitIntConst(ctx: CompileContext, emitter: BytecodeEmitter, value: number): void {
+  if (!emitter.emitIconst(value)) emitter.emitLdc(ctx.cp.addInteger(value));
+}
+
+/**
+ * Push the arguments of a call to a method with `paramTypes`. For a
+ * variable-arity invocation (JLS 15.12.4.2) the trailing arguments are
+ * collected into an array of the last parameter's type.
+ */
+function compileCallArgs(
+  ctx: CompileContext,
+  emitter: BytecodeEmitter,
+  args: Expr[],
+  paramTypes: Type[],
+  varargs = false,
+): void {
+  const fixed = varargs ? paramTypes.length - 1 : args.length;
+  args.slice(0, fixed).forEach((arg, i) => compileExpr(ctx, emitter, arg, paramTypes[i]));
+  if (!varargs) return;
+  const arrayType = paramTypes[paramTypes.length - 1];
+  const elemType = typeof arrayType === "object" && "array" in arrayType ? arrayType.array : { className: "java/lang/Object" };
+  emitArrayOf(ctx, emitter, elemType, args.slice(fixed));
 }
 
 function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, expectedType?: Type): void {
@@ -1336,19 +1454,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
       emitter.emitU16(classIdx);
       emitter.emit(0x59); // dup
 
-      // Resolve constructor first so lambda/method-ref args receive target type context.
-      const resolvedCtor = constructorCandidate(ctx, internalName, expr.args);
-      let desc: string;
-      if (resolvedCtor) {
-        expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolvedCtor.paramTypes[i] ?? { className: "java/lang/Object" }));
-        const sigArgDescs = resolvedCtor.paramTypes.map(typeToDescriptor).join("");
-        desc = "(" + sigArgDescs + ")V";
-      } else {
-        desc = "()V";
-      }
-
-      const mRef = ctx.cp.addMethodref(internalName, "<init>", desc);
-      emitter.emitInvokespecial(mRef, expr.args.length, false);
+      emitInvoke(ctx, emitter, "special", internalName, "<init>", constructorTarget(ctx, internalName, expr.args), expr.args);
       break;
     }
     case "call": {
@@ -1358,14 +1464,8 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
     case "staticCall": {
       const internalName = resolveClassName(ctx, expr.className);
       const resolved = resolveMethodCandidate(ctx, internalName, expr.method, expr.args, true);
-      if (resolved) {
-        expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved.paramTypes[i] ?? { className: "java/lang/Object" }));
-        const sigArgDescs = resolved.paramTypes.map(typeToDescriptor).join("");
-        const desc = "(" + sigArgDescs + ")" + typeToDescriptor(resolved.returnType);
-        emitStaticInvoke(ctx, emitter, internalName, expr.method, desc, expr.args.length, resolved.returnType !== "void");
-      } else {
-        throw cannotResolveStaticMethod(ctx, internalName, expr.method, expr.args);
-      }
+      if (!resolved) throw cannotResolveStaticMethod(ctx, internalName, expr.method, expr.args);
+      emitInvoke(ctx, emitter, "static", internalName, expr.method, resolved, expr.args);
       break;
     }
     case "fieldAccess": {
@@ -1461,63 +1561,23 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
     }
     case "newArray": {
       compileExpr(ctx, emitter, expr.size);
-      if (expr.elemType === "int" || expr.elemType === "boolean") {
-        emitter.emit(0xbc); // newarray
-        emitter.emit(expr.elemType === "int" ? 10 : 4); // T_INT=10, T_BOOLEAN=4
-      } else {
-        const internalName = typeof expr.elemType === "object" && "className" in expr.elemType
-          ? expr.elemType.className : "java/lang/Object";
-        const classIdx = ctx.cp.addClass(internalName);
-        emitter.emit(0xbd); // anewarray
-        emitter.emitU16(classIdx);
-      }
+      emitNewArray(ctx, emitter, expr.elemType);
       break;
     }
     case "arrayLit": {
-      // Emit size, newarray, then fill each element
-      emitter.emitIconst(expr.elements.length) || (() => {
-        const cpIdx = ctx.cp.addInteger(expr.elements.length);
-        emitter.emitLdc(cpIdx);
-      })();
-      if (expr.elemType === "int" || expr.elemType === "boolean") {
-        emitter.emit(0xbc); emitter.emit(10); // newarray T_INT
-      } else {
-        const internalName = typeof expr.elemType === "object" && "className" in expr.elemType
-          ? expr.elemType.className : "java/lang/Object";
-        const classIdx = ctx.cp.addClass(internalName);
-        emitter.emit(0xbd); emitter.emitU16(classIdx); // anewarray
-      }
-      for (let i = 0; i < expr.elements.length; i++) {
-        emitter.emit(0x59); // dup
-        emitter.emitIconst(i) || (() => { const ci = ctx.cp.addInteger(i); emitter.emitLdc(ci); })();
-        compileExpr(ctx, emitter, expr.elements[i]);
-        if (expr.elemType === "int" || expr.elemType === "boolean") {
-          emitter.emit(0x4f); // iastore
-        } else {
-          emitter.emit(0x53); // aastore
-        }
-      }
+      emitArrayOf(ctx, emitter, expr.elemType, expr.elements);
       break;
     }
     case "arrayAccess": {
       compileExpr(ctx, emitter, expr.array);
       compileExpr(ctx, emitter, expr.index);
-      const elemType = inferType(ctx, expr);
-      if (elemType === "int" || elemType === "boolean") {
-        emitter.emit(0x2e); // iaload
-      } else {
-        emitter.emit(0x32); // aaload
-      }
+      emitter.emit(arrayLoadOpcode(inferType(ctx, expr)));
       break;
     }
     case "superCall": {
       // invokespecial SuperClass.<init>(args)V
       emitter.emitAload(0); // this
-      const superCtor = constructorCandidate(ctx, ctx.superClass, expr.args);
-      expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, superCtor?.paramTypes[i]));
-      const desc = "(" + (superCtor?.paramTypes ?? []).map(typeToDescriptor).join("") + ")V";
-      const mRef = ctx.cp.addMethodref(ctx.superClass, "<init>", desc);
-      emitter.emitInvokespecial(mRef, expr.args.length, false);
+      emitInvoke(ctx, emitter, "special", ctx.superClass, "<init>", constructorTarget(ctx, ctx.superClass, expr.args), expr.args);
       break;
     }
     case "ternary": {
@@ -1871,85 +1931,36 @@ function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr &
       if ((/^[A-Z]/.test(name) || ctx.importMap.has(name)) && !findLocal(ctx, name)) {
         const internalName = resolveClassName(ctx, name);
         const resolved = resolveMethodCandidate(ctx, internalName, expr.method, expr.args, true);
-        if (resolved) {
-          expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved.paramTypes[i] ?? { className: "java/lang/Object" }));
-          const sigArgDescs = resolved.paramTypes.map(t => typeToDescriptor(t)).join("");
-          const desc = "(" + sigArgDescs + ")" + typeToDescriptor(resolved.returnType);
-          emitStaticInvoke(ctx, emitter, internalName, expr.method, desc, expr.args.length, resolved.returnType !== "void");
-        } else {
-          throw cannotResolveStaticMethod(ctx, internalName, expr.method, expr.args);
-        }
+        if (!resolved) throw cannotResolveStaticMethod(ctx, internalName, expr.method, expr.args);
+        emitInvoke(ctx, emitter, "static", internalName, expr.method, resolved, expr.args);
         return;
       }
     }
 
     // Instance method call
     compileExpr(ctx, emitter, expr.object);
-    const argTypes = expr.args.map(a => typeToDescriptor(inferType(ctx, a)));
-
     const rawOwner = objType === "String" ? "java/lang/String"
       : typeof objType === "object" && "className" in objType ? objType.className
       : "java/lang/Object";
     const ownerClass = resolveClassName(ctx, rawOwner);
-
     const resolved = resolveMethodCandidate(ctx, ownerClass, expr.method, expr.args, false);
-
-    let desc: string;
-    let retType: Type;
-    let isInterface = false;
-
-    if (resolved) {
-      expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved.paramTypes[i] ?? { className: "java/lang/Object" }));
-      retType = resolved.returnType;
-      const sigArgDescs = resolved.paramTypes.map(t => typeToDescriptor(t)).join("");
-      desc = "(" + sigArgDescs + ")" + typeToDescriptor(retType);
-      // The symbolic reference names the receiver's static type, so its kind
-      // (not the kind of the class that declares the method) picks
-      // invokeinterface/InterfaceMethodref or invokevirtual/Methodref.
-      isInterface = ctx.classDecls.has(ownerClass) || getKnownClassInfo(ownerClass)
-        ? isInterfaceType(ctx, ownerClass)
-        : resolved.isInterface;
-    } else {
-      // Check user-defined methods
-      const userMethod = ctx.classDecls.get(ownerClass)?.methods
-        .find(m => m.name === expr.method && !m.isStatic && m.params.length === expr.args.length);
-      if (userMethod) {
-        expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, userMethod.params[i]?.type));
-      } else {
-        for (const arg of expr.args) compileExpr(ctx, emitter, arg);
-      }
-      retType = userMethod ? userMethod.returnType : { className: "java/lang/Object" } as Type;
-      desc = "(" + argTypes.join("") + ")" + typeToDescriptor(retType);
-    }
-
-    if (isInterface) {
-      const mRef = ctx.cp.addInterfaceMethodref(ownerClass, expr.method, desc);
-      emitter.emitInvokeinterface(mRef, expr.args.length, retType !== "void");
-    } else {
-      const mRef = ctx.cp.addMethodref(ownerClass, expr.method, desc);
-      emitter.emitInvokevirtual(mRef, expr.args.length, retType !== "void");
-    }
+    if (!resolved) throw cannotResolveMethod(ctx, ownerClass, expr.method, expr.args);
+    // The symbolic reference names the receiver's static type, so its kind
+    // (not the kind of the class that declares the method) picks
+    // invokeinterface/InterfaceMethodref or invokevirtual/Methodref.
+    emitInvoke(ctx, emitter, "virtual", ownerClass, expr.method, resolved, expr.args);
   } else {
     // Unqualified method call — call on this or static
     const resolved = resolveUnqualifiedMethodCandidate(ctx, expr.method, expr.args);
     if (resolved) {
-      const desc = "(" + resolved.paramTypes.map(typeToDescriptor).join("") + ")" + typeToDescriptor(resolved.returnType);
       if (resolved.isStatic) {
-        expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved.paramTypes[i] ?? { className: "java/lang/Object" }));
-        emitStaticInvoke(ctx, emitter, resolved.owner, expr.method, desc, expr.args.length, resolved.returnType !== "void");
+        emitInvoke(ctx, emitter, "static", resolved.owner, expr.method, resolved, expr.args);
       } else {
         if (ctx.ownerIsStatic) {
           throw new Error(`Cannot call instance method '${expr.method}' from static context`);
         }
         emitter.emitAload(0); // this
-        expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved.paramTypes[i] ?? { className: "java/lang/Object" }));
-        if (resolved.isInterface) {
-          const mRef = ctx.cp.addInterfaceMethodref(resolved.owner, expr.method, desc);
-          emitter.emitInvokeinterface(mRef, expr.args.length, resolved.returnType !== "void");
-        } else {
-          const mRef = ctx.cp.addMethodref(resolved.owner, expr.method, desc);
-          emitter.emitInvokevirtual(mRef, expr.args.length, resolved.returnType !== "void");
-        }
+        emitInvoke(ctx, emitter, "virtual", resolved.owner, expr.method, resolved, expr.args);
       }
     } else if (ctx.staticWildcardImports.length > 0) {
       // Try static-import-on-demand owners in order
@@ -1964,9 +1975,7 @@ function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr &
         }
       }
       if (!resolved) throw cannotResolveStaticMethod(ctx, ownerClass, expr.method, expr.args);
-      expr.args.forEach((arg, i) => compileExpr(ctx, emitter, arg, resolved!.paramTypes[i] ?? { className: "java/lang/Object" }));
-      const desc = "(" + resolved.paramTypes.map(t => typeToDescriptor(t)).join("") + ")" + typeToDescriptor(resolved.returnType);
-      emitStaticInvoke(ctx, emitter, ownerClass, expr.method, desc, expr.args.length, resolved.returnType !== "void");
+      emitInvoke(ctx, emitter, "static", ownerClass, expr.method, resolved, expr.args);
     } else {
       throw new Error(`Cannot resolve unqualified method call: ${expr.method}/${expr.args.length}`);
     }
@@ -2392,18 +2401,10 @@ function functionalSigForType(ctx: CompileContext, t: Type): { ifaceName: string
   throw new Error(`Unsupported functional interface for lambda/method reference: ${ifaceName}`);
 }
 
-const BUILTIN_SUPERS: Record<string, string> = {
-  "java/lang/String": "java/lang/Object",
-  "java/lang/Integer": "java/lang/Object",
-  "java/lang/StringBuilder": "java/lang/Object",
-  "java/util/ArrayList": "java/lang/Object",
-  "java/io/PrintStream": "java/lang/Object",
-  "java/lang/Throwable": "java/lang/Object",
-  "java/lang/Exception": "java/lang/Throwable",
-  "java/lang/RuntimeException": "java/lang/Exception",
-  "java/lang/Error": "java/lang/Throwable",
-  "java/io/IOException": "java/lang/Exception",
-};
+/** Direct superclass of `cls`: from the source being compiled, else from loaded class files. */
+function superClassOf(classSupers: Map<string, string>, cls: string): string | undefined {
+  return classSupers.get(cls) ?? getKnownClassInfo(cls)?.superClass;
+}
 
 
 function toInternalClassName(ctx: CompileContext, t: Type): string | undefined {
@@ -2418,7 +2419,7 @@ function isClassSupertype(ctx: CompileContext, maybeSuper: string, maybeSub: str
   const seen = new Set<string>();
   while (!seen.has(cur)) {
     seen.add(cur);
-    const next = ctx.classSupers.get(cur) ?? BUILTIN_SUPERS[cur];
+    const next = superClassOf(ctx.classSupers, cur);
     if (!next) return false;
     if (next === maybeSuper) return true;
     cur = next;
@@ -2858,11 +2859,7 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         compileExpr(ctx, emitter, stmt.target.index);
         const elemType = inferType(ctx, stmt.target);
         compileExpr(ctx, emitter, stmt.value, elemType);
-        if (elemType === "int" || elemType === "boolean") {
-          emitter.emit(0x4f); // iastore
-        } else {
-          emitter.emit(0x53); // aastore
-        }
+        emitter.emit(arrayStoreOpcode(elemType));
       }
       break;
     }
@@ -2952,26 +2949,6 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         const elemType = inferType(ctx, stmt.target);
         const arrType = inferType(ctx, stmt.target.array);
         const indexType = inferType(ctx, stmt.target.index);
-        const emitArrayLoad = (t: Type) => {
-          if (t === "int") emitter.emit(0x2e); // iaload
-          else if (t === "long") emitter.emit(0x2f); // laload
-          else if (t === "float") emitter.emit(0x30); // faload
-          else if (t === "double") emitter.emit(0x31); // daload
-          else if (t === "byte" || t === "boolean") emitter.emit(0x33); // baload
-          else if (t === "char") emitter.emit(0x34); // caload
-          else if (t === "short") emitter.emit(0x35); // saload
-          else emitter.emit(0x32); // aaload
-        };
-        const emitArrayStore = (t: Type) => {
-          if (t === "int") emitter.emit(0x4f); // iastore
-          else if (t === "long") emitter.emit(0x50); // lastore
-          else if (t === "float") emitter.emit(0x51); // fastore
-          else if (t === "double") emitter.emit(0x52); // dastore
-          else if (t === "byte" || t === "boolean") emitter.emit(0x54); // bastore
-          else if (t === "char") emitter.emit(0x55); // castore
-          else if (t === "short") emitter.emit(0x56); // sastore
-          else emitter.emit(0x53); // aastore
-        };
         // Evaluate array and index once
         compileExpr(ctx, emitter, stmt.target.array);
         const arrSlot = addLocal(ctx, tempName("$ca_arr_"), arrType, true);
@@ -2988,7 +2965,7 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         emitter.emitIstore(idxSlot);
         emitter.emitAload(arrSlot);
         emitter.emitIload(idxSlot);
-        emitArrayLoad(elemType);
+        emitter.emit(arrayLoadOpcode(elemType));
         emitter.adjustStackForArrayLoad();
         const leftName = tempName("$ca_left_");
         const leftSlot = addLocal(ctx, leftName, elemType, true);
@@ -3001,7 +2978,7 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         emitter.emitAload(arrSlot);
         emitter.emitIload(idxSlot);
         emitLoadLocalByType(emitter, resSlot, elemType);
-        emitArrayStore(elemType);
+        emitter.emit(arrayStoreOpcode(elemType));
       } else {
         throw new Error(`Unsupported compound assignment target of kind '${(stmt.target as Expr).kind}'`);
       }
@@ -3632,7 +3609,7 @@ function isClassSupertypeInMaps(
   const seen = new Set<string>();
   while (!seen.has(cur)) {
     seen.add(cur);
-    const next = classSupers.get(cur) ?? BUILTIN_SUPERS[cur];
+    const next = superClassOf(classSupers, cur);
     if (!next) return false;
     if (next === maybeSuper) return true;
     cur = next;
@@ -3678,7 +3655,7 @@ function findDeclaredMethodByArity(
   while (cur && !seenClass.has(cur)) {
     seenClass.add(cur);
     classChain.push(cur);
-    cur = classSupers.get(cur) ?? BUILTIN_SUPERS[cur];
+    cur = superClassOf(classSupers, cur);
   }
   for (const cls of classChain) {
     const decl = classDecls.get(cls);

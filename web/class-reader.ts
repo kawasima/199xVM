@@ -240,17 +240,6 @@ function parseOneDescriptor(desc: string, start: number): [Type, number] {
 // Method registry builder
 // ---------------------------------------------------------------------------
 
-/** Build a class→interfaces map from loaded class metadata. */
-export function buildClassInterfaces(classes: ClassMeta[]): Record<string, string[]> {
-  const result: Record<string, string[]> = {};
-  for (const cls of classes) {
-    if (cls.interfaces.length > 0) {
-      result[cls.name] = cls.interfaces;
-    }
-  }
-  return result;
-}
-
 /** Build a class → {interface flag, supertypes, fields} map from loaded class metadata. */
 export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassInfo> {
   const result: Record<string, KnownClassInfo> = {};
@@ -274,6 +263,10 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
   for (const cls of classes) {
     const isInterface = (cls.accessFlags & 0x0200) !== 0;
     for (const m of cls.methods) {
+      // Bridge and synthetic methods are not source-level members (JLS 13.1);
+      // a bridge shares its parameter types with the method it forwards to and
+      // would otherwise replace it under the same key.
+      if ((m.accessFlags & (0x0040 | 0x1000)) !== 0) continue;
       // Extract the raw argument descriptors from "(args)ret"
       const lparen = m.descriptor.indexOf("(");
       const rparen = m.descriptor.indexOf(")");
@@ -287,12 +280,14 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
 
       const isStatic = (m.accessFlags & 0x0008) !== 0;
       const isAbstract = (m.accessFlags & 0x0400) !== 0;
+      const isVarargs = (m.accessFlags & 0x0080) !== 0;
       registry[key] = {
         owner: cls.name,
         returnType: ret,
         paramTypes: params,
         ...(isInterface ? { isInterface: true } : {}),
         ...(isStatic ? { isStatic: true } : {}),
+        ...(isVarargs ? { isVarargs: true } : {}),
         isAbstract,
       };
     }
