@@ -496,6 +496,9 @@ pub struct Vm {
     method_tables: HashMap<ClassId, Rc<[Rc<Method>]>>,
     /// Positive method lookup results keyed by loader-scoped class identity.
     method_lookup_cache: MethodLookupCache,
+    /// Every superclass and superinterface of a class, built on its first
+    /// subtype check.
+    supertypes: HashMap<ClassId, Rc<HashSet<ClassId>>>,
     /// Number of supertype resolutions that failed inside member lookups. A
     /// lookup that saw a failure is not cached: the supertype may be defined later.
     supertype_resolution_failures: u64,
@@ -516,6 +519,9 @@ pub struct Vm {
     class_init: HashMap<ClassId, ClassInit>,
     /// Canonical Class objects keyed by loader-scoped class identity.
     pub(in crate::interpreter) class_pool: HashMap<ClassId, JRef>,
+    /// The class each mirror in `class_pool` stands for, keyed by the
+    /// mirror's address; `class_pool` keeps every mirror alive.
+    class_ids_by_mirror: HashMap<usize, ClassId>,
     /// Buffered `System.out.print` content until newline/println.
     pub(in crate::interpreter) stdout_buffer: String,
     /// Buffered `System.err.print` content until newline/println.
@@ -560,6 +566,7 @@ impl Vm {
             class_ids_by_name: HashMap::new(),
             method_tables: HashMap::new(),
             method_lookup_cache: HashMap::new(),
+            supertypes: HashMap::new(),
             supertype_resolution_failures: 0,
             class_identities: ClassIdentityRegistry::new(),
             classloader_ids: HashMap::new(),
@@ -569,6 +576,7 @@ impl Vm {
             static_fields: HashMap::new(),
             class_init: HashMap::new(),
             class_pool: HashMap::new(),
+            class_ids_by_mirror: HashMap::new(),
             stdout_buffer: String::new(),
             stderr_buffer: String::new(),
             stdin_mode: StdioMode::Pipe,
@@ -1090,6 +1098,7 @@ impl Vm {
     fn forget_resolutions(&mut self) {
         self.method_lookup_cache.clear();
         self.method_tables.clear();
+        self.supertypes.clear();
         for class in self.classes_by_id.values().chain(self.classes.values()) {
             if let LazyClass::Ready(cf) = class {
                 cf.constant_pool.cache.borrow_mut().iter_mut().for_each(|entry| *entry = None);
@@ -1666,18 +1675,13 @@ impl Vm {
                 .fields
                 .insert("__class_loader".to_owned(), JValue::Ref(loader_ref));
         }
+        self.class_ids_by_mirror.insert(Self::object_id(&obj), class_id);
         self.class_pool.insert(class_id, Rc::clone(&obj));
         Some(obj)
     }
 
     pub(crate) fn class_id_from_class_object(&self, class_object: &JRef) -> Option<ClassId> {
-        self.class_pool.iter().find_map(|(class_id, existing)| {
-            if Rc::ptr_eq(existing, class_object) {
-                Some(*class_id)
-            } else {
-                None
-            }
-        })
+        self.class_ids_by_mirror.get(&Self::object_id(class_object)).copied()
     }
 
     /// Resolve a superclass or superinterface while searching for a member.
@@ -2597,42 +2601,54 @@ impl Vm {
         if s == t {
             return true;
         }
+        if let Some(supertypes) = self.supertypes.get(&s) {
+            return supertypes.contains(&t);
+        }
+        let s_is_array = self.class_record(s).is_some_and(|record| record.internal_name.starts_with('['));
+        if s_is_array {
+            return self.is_array_subtype_of(s, t);
+        }
+        self.supertypes_of(s).contains(&t)
+    }
+
+    fn is_array_subtype_of(&mut self, s: ClassId, t: ClassId) -> bool {
         let (Some(s_name), Some(t_name)) = (
             self.class_record(s).map(|record| record.internal_name.clone()),
             self.class_record(t).map(|record| record.internal_name.clone()),
         ) else {
             return false;
         };
-        if t_name == "java/lang/Object" {
-            return true;
-        }
-        if s_name.starts_with('[') {
-            return match t_name.as_str() {
-                "java/lang/Cloneable" | "java/io/Serializable" => true,
-                _ if t_name.starts_with('[') => {
-                    match (self.array_component_id(s, &s_name), self.array_component_id(t, &t_name)) {
-                        (Some(sc), Some(tc)) => self.is_subtype_of(sc, tc),
-                        // A primitive component type matches only itself.
-                        _ => s_name == t_name,
-                    }
+        match t_name.as_str() {
+            "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable" => true,
+            _ if t_name.starts_with('[') => {
+                match (self.array_component_id(s, &s_name), self.array_component_id(t, &t_name)) {
+                    (Some(sc), Some(tc)) => self.is_subtype_of(sc, tc),
+                    // A primitive component type matches only itself.
+                    _ => s_name == t_name,
                 }
-                _ => false,
-            };
-        }
-        let mut pending = vec![s];
-        let mut seen = Vec::new();
-        while let Some(class_id) = pending.pop() {
-            if class_id == t {
-                return true;
             }
-            if seen.contains(&class_id) {
-                continue;
-            }
-            seen.push(class_id);
-            pending.extend(self.superclass_id(class_id));
-            pending.extend(self.direct_interface_ids(class_id));
+            _ => false,
         }
-        false
+    }
+
+    /// The superclasses and superinterfaces of a class, direct or not. The set
+    /// is kept unless a supertype failed to resolve, as it may be defined later.
+    fn supertypes_of(&mut self, class_id: ClassId) -> Rc<HashSet<ClassId>> {
+        let failures_before = self.supertype_resolution_failures;
+        let mut supertypes = HashSet::new();
+        let mut pending = vec![class_id];
+        while let Some(id) = pending.pop() {
+            for supertype in self.superclass_id(id).into_iter().chain(self.direct_interface_ids(id)) {
+                if supertypes.insert(supertype) {
+                    pending.push(supertype);
+                }
+            }
+        }
+        let supertypes = Rc::new(supertypes);
+        if self.supertype_resolution_failures == failures_before {
+            self.supertypes.insert(class_id, Rc::clone(&supertypes));
+        }
+        supertypes
     }
 
     /// The ClassId of a reference array's component type, from the array's

@@ -652,9 +652,9 @@ impl super::Vm {
             return Some(JValue::Int(0));
         }
         // ----- java.lang.Thread native methods -----
-        if this.borrow().class_name == "java/lang/Thread"
-            || self.is_instance_of(&this.borrow().class_name.clone(), "java/lang/Thread")
-        {
+        // They are declared by Thread, which `_class_name` names for any
+        // receiver, so no subtype check is needed.
+        if _class_name == "java/lang/Thread" {
             match (method_name, _descriptor) {
                 ("start", "()V") => {
                     match self.thread_start(Rc::clone(this)) {
