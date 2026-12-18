@@ -908,6 +908,26 @@ fn lambda_sites_link_to_their_own_hidden_classes() {
     assert_eq!(result, "abother,true,true,true,true,CNFE,BootstrapMethodError");
 }
 
+// Expected values from JDK 25.
+#[test]
+fn each_invokedynamic_instruction_is_its_own_call_site() {
+    let result = run_jar_test("CallSiteLinkageTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "14:Pair[a=1, b=q]:truetruefalsefalse:144:Mixed[f=NaN, d=-0.0, l=5, c=c, z=true, o=null]:truefalse:-666612081:Empty[]0:falsetruetrue3:2,55296:hit,long:f=1.0,d=1.0E10,n=null:java.lang.IndexOutOfBoundsException: Index 2 out of bounds for length 2:true"
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn floating_point_text_follows_jdk_conversions() {
+    let result = run_jar_test("FloatingPointTextTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "0.0 0 -0.0 -2147483648 1.0 1072693248 1.0E10 1644339295 1.0E-5 -1241018300 0.1 -1507852285 0.3333333333333333 1786773504 1.23456789125E8 354250548 1.0E7 1097011920 0.001 -308163663 4.9E-324 1 1.7976931348623157E308 -2146435072 NaN 2146959360 -Infinity -1048576 2.0E-323 4 9.007199254740992E15 1128267776 1.0 1065353216 1.0E-5 925353388 0.1 1036831949 3.4028235E38 2139095039 1.4E-45 1 1.6777216E7 1266679808 1.1754944E-38 8388608 1.5,1.5 -0.0,-0.0 Infinity,Infinity 3.0,3.0 2.5,2.5 NaN,NaN 0.0,0.0 4.9E-324,0.0 1.2345678901234568E29,1.2345679E29 For input string: \"abc\" 0x1.999999999999ap-4 1true 3.142|1.234568e+04|0.000123400"
+    );
+}
+
 // Expected values from JDK 25 (Unicode 16.0).
 #[test]
 fn character_properties_follow_unicode_data() {

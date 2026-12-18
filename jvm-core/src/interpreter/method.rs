@@ -48,6 +48,8 @@ pub(crate) struct Method {
     /// Set once the declaring class is initialized, so a cached invokestatic
     /// skips the check (see [`Vm::ensure_initialized`]).
     pub class_initialized: Cell<bool>,
+    /// The `invokedynamic` call sites of the code, by instruction offset.
+    pub call_sites: super::call_site::CallSites,
 }
 
 pub(crate) struct MethodCode {
@@ -148,6 +150,7 @@ impl Vm {
                     cache: Rc::clone(&cp.cache),
                     bootstrap_methods: Rc::clone(&bootstrap_methods),
                     class_initialized: Cell::new(false),
+                    call_sites: Default::default(),
                 })
             })
             .collect();
@@ -214,6 +217,7 @@ impl Vm {
             cache: Rc::clone(&declared.cache),
             bootstrap_methods: Rc::clone(&declared.bootstrap_methods),
             class_initialized: Cell::new(false),
+            call_sites: Default::default(),
         }))
     }
 
@@ -383,7 +387,6 @@ impl Vm {
             method,
             frame: Frame { locals, stack: Vec::new(), pc: 0 },
             push_return,
-            concat_state: None,
             return_adapt: None,
             synchronized_monitor,
         }

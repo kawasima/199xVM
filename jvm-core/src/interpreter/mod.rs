@@ -15,7 +15,7 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
 use crate::class_file::{
-    self, ClassFile, ConstantPoolEntry,
+    self, ClassFile, ConstantPoolEntry, ConstantPoolRefs,
 };
 use crate::heap::{JavaStringValue, JObject, JRef, JValue};
 use class_identity::{ClassId, ClassIdentityRegistry, ClassKind, ClassRecord, DefineClassError, LoaderId};
@@ -219,6 +219,7 @@ pub(in crate::interpreter) enum LazyClass {
 
 mod annotations;
 mod bytecode;
+mod call_site;
 use bytecode::exception_class_of;
 pub(crate) mod class_identity;
 pub(crate) mod cp_cache;
@@ -231,7 +232,9 @@ mod method;
 pub(crate) mod launcher;
 mod native_static;
 mod native_virtual;
+mod object_methods;
 mod reflection;
+mod string_concat;
 mod switch;
 pub(crate) mod trampoline;
 
@@ -531,6 +534,8 @@ pub struct Vm {
     /// Number of times a class whose bytes were replaced could not be linked
     /// again. A lookup that saw such a failure is not cached.
     supertype_resolution_failures: u64,
+    /// How many classes call sites have spun, for their display names.
+    pub(in crate::interpreter) spun_classes: u64,
     /// Loader-owned class identity records for defining and initiating loaders.
     class_identities: ClassIdentityRegistry,
     /// Java ClassLoader object identity to VM LoaderId side table.
@@ -594,6 +599,7 @@ impl Vm {
             class_links: HashMap::new(),
             linking: HashSet::new(),
             supertype_resolution_failures: 0,
+            spun_classes: 0,
             class_identities: ClassIdentityRegistry::new(),
             classloader_ids: HashMap::new(),
             classloader_objects: HashMap::new(),
@@ -1367,12 +1373,8 @@ impl Vm {
 
     /// The interned string of the CONSTANT_Utf8 at `index`, which a
     /// CONSTANT_String refers to; it may hold unpaired surrogates.
-    pub(crate) fn string_constant(&mut self, cp: &[ConstantPoolEntry], index: u16) -> Result<JRef, String> {
-        match cp.get(index as usize) {
-            Some(ConstantPoolEntry::Utf8(s)) => Ok(self.intern_string(s.as_str())),
-            Some(ConstantPoolEntry::Utf16(units)) => Ok(self.intern_string_utf16(units.to_vec())),
-            _ => Err(self.vm_error("java/lang/ClassFormatError", format!("CONSTANT_String refers to cp[{index}], not a CONSTANT_Utf8"))),
-        }
+    pub(crate) fn string_constant(&mut self, cp: &[ConstantPoolEntry], index: u16) -> JRef {
+        self.intern_string_value(cp.string_value(index))
     }
 
     pub fn intern_string_utf16(&mut self, utf16: Vec<u16>) -> JRef {
@@ -1501,12 +1503,6 @@ impl Vm {
         *self.pending_exception_mut() = Some(exc);
     }
 
-    /// Set `pending_exception` to a `BootstrapMethodError` with a detail message.
-    pub(in crate::interpreter) fn throw_bootstrap_method_error(&mut self, detail: &str) {
-        let exc = self.new_vm_exception_message("java/lang/BootstrapMethodError", detail);
-        *self.pending_exception_mut() = Some(exc);
-    }
-
     /// Set `pending_exception` to a `RuntimeException` with a detail message.
     pub(in crate::interpreter) fn throw_runtime_exception(&mut self, detail: &str) {
         let exc = JObject::new("java/lang/RuntimeException");
@@ -1590,14 +1586,7 @@ impl Vm {
         cp: &[ConstantPoolEntry],
         idx: u16,
     ) -> Result<ClassId, String> {
-        let name = match cp.get(idx as usize) {
-            Some(ConstantPoolEntry::Class { name_index }) => match cp.get(*name_index as usize) {
-                Some(ConstantPoolEntry::Utf8(name)) => name.clone(),
-                _ => return Err(format!("java/lang/NoClassDefFoundError: invalid class reference #{idx}")),
-            },
-            _ => return Err(format!("java/lang/NoClassDefFoundError: invalid class reference #{idx}")),
-        };
-        self.resolve_symbolic_class_name(caller_class_id, &name)
+        self.resolve_symbolic_class_name(caller_class_id, cp.class_name(idx))
     }
 
     pub(crate) fn resolve_symbolic_class_name(
@@ -1755,6 +1744,19 @@ impl Vm {
         let loaded = self.load_system_class(internal_name);
         *self.pending_exception_mut() = saved;
         loaded.ok().flatten()
+    }
+
+    /// A class of the Java SE platform that the VM itself uses, such as
+    /// `java/lang/Number`. A class that cannot be found throws
+    /// `NoClassDefFoundError`, and one that fails to load throws its error.
+    pub(in crate::interpreter) fn core_class_id(&mut self, internal_name: &str) -> Result<ClassId, String> {
+        if let Some(class_id) = self.class_id_for_initiating(LoaderId::SYSTEM, internal_name) {
+            return Ok(class_id);
+        }
+        match self.load_system_class(internal_name)? {
+            Some(class_id) => Ok(class_id),
+            None => Err(self.vm_error("java/lang/NoClassDefFoundError", internal_name.to_owned())),
+        }
     }
 
     /// The class of the primitive type or `void` named `name`.
@@ -1968,26 +1970,6 @@ impl Vm {
             .unwrap_or(false)
     }
 
-    fn member_name_and_descriptor(
-        cp: &[ConstantPoolEntry],
-        name_and_type_index: u16,
-    ) -> Option<(String, String)> {
-        let ConstantPoolEntry::NameAndType { name_index, descriptor_index } =
-            cp.get(name_and_type_index as usize)?
-        else {
-            return None;
-        };
-        let name = match cp.get(*name_index as usize)? {
-            ConstantPoolEntry::Utf8(name) => name.clone(),
-            _ => return None,
-        };
-        let descriptor = match cp.get(*descriptor_index as usize)? {
-            ConstantPoolEntry::Utf8(descriptor) => descriptor.clone(),
-            _ => return None,
-        };
-        Some((name, descriptor))
-    }
-
     pub(super) fn resolve_field_reference(
         &mut self,
         caller_class_id: ClassId,
@@ -2000,8 +1982,7 @@ impl Vm {
             }
             _ => return Err(format!("java/lang/NoSuchFieldError: invalid field reference #{idx}")),
         };
-        let (name, descriptor) = Self::member_name_and_descriptor(cp, name_and_type_index)
-            .ok_or_else(|| format!("java/lang/NoSuchFieldError: invalid field reference #{idx}"))?;
+        let (name, descriptor) = cp.name_and_type(name_and_type_index);
         let referenced_class_id = self.resolve_symbolic_class(caller_class_id, cp, class_index)?;
         self.find_field_owner_by_class_id(referenced_class_id, &name, &descriptor)
             .ok_or_else(|| {
@@ -2030,8 +2011,7 @@ impl Vm {
             }
             _ => return Err(format!("java/lang/NoSuchMethodError: invalid method reference #{idx}")),
         };
-        let (name, descriptor) = Self::member_name_and_descriptor(cp, name_and_type_index)
-            .ok_or_else(|| format!("java/lang/NoSuchMethodError: invalid method reference #{idx}"))?;
+        let (name, descriptor) = cp.name_and_type(name_and_type_index);
         let referenced_class_id = self.resolve_symbolic_class(caller_class_id, cp, class_index)?;
         let is_interface = self.class_is_interface_by_id(referenced_class_id);
         if is_interface_ref != is_interface {
@@ -2615,11 +2595,5 @@ impl Vm {
 
 /// The name a `CONSTANT_Class` entry names, as Java displays it.
 fn cp_class_display_name(cp: &[ConstantPoolEntry], idx: u16) -> String {
-    match cp.get(idx as usize) {
-        Some(ConstantPoolEntry::Class { name_index }) => match cp.get(*name_index as usize) {
-            Some(ConstantPoolEntry::Utf8(name)) => name.replace('/', "."),
-            _ => String::new(),
-        },
-        _ => String::new(),
-    }
+    cp.class_name(idx).replace('/', ".")
 }

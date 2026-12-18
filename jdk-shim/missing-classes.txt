@@ -4,7 +4,7 @@
 # when a new one appears, and when one listed here gets defined, so that this
 # list only shrinks.
 
-# Bootstrap methods the VM links itself (dispatch.rs), never loaded.
+# Bootstrap methods the VM links itself (call_site.rs), never loaded.
 java/lang/invoke/LambdaMetafactory
 java/lang/invoke/StringConcatFactory
 java/lang/runtime/ObjectMethods

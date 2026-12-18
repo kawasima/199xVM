@@ -774,10 +774,10 @@ impl Vm {
                     })?;
                 }
                 0xba => { // invokedynamic
+                    let at = frame.pc - 1;
                     let idx = read_u16(code, &mut frame.pc);
                     frame.pc += 2; // reserved bytes
-                    let result = self.dispatch_invokedynamic(method, idx, frame)?;
-                    if !matches!(result, JValue::Void) { frame.stack.push(result); }
+                    self.invokedynamic(method, at, idx, frame)?;
                 }
 
                 // ---- Object creation ----
@@ -992,7 +992,7 @@ impl Vm {
             ConstantPoolEntry::Long(v) => frame.stack.push(JValue::Long(*v)),
             ConstantPoolEntry::Double(v) => frame.stack.push(JValue::Double(*v)),
             ConstantPoolEntry::String { string_index } => {
-                let obj = self.string_constant(cp, *string_index)?;
+                let obj = self.string_constant(cp, *string_index);
                 frame.stack.push(JValue::Ref(Some(obj)));
             }
             ConstantPoolEntry::Class { .. } => {

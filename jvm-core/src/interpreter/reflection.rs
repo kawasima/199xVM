@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use crate::class_file::{Attribute, ConstantPoolEntry, InnerClassEntry};
+use crate::class_file::{Attribute, ConstantPoolEntry, ConstantPoolRefs, InnerClassEntry};
 use crate::heap::{JObject, JRef, JValue, NativePayload};
 
 use super::class_identity::ClassId;
@@ -318,10 +318,7 @@ impl Vm {
     /// top-level or an anonymous class.
     pub(super) fn simple_binary_name(&mut self, class_id: ClassId) -> Option<String> {
         let (cp, entry) = self.own_inner_class_entry(class_id)?;
-        match cp.get(entry.inner_name_index as usize) {
-            Some(ConstantPoolEntry::Utf8(name)) if entry.inner_name_index != 0 => Some(name.clone()),
-            _ => None,
-        }
+        (entry.inner_name_index != 0).then(|| cp.utf8(entry.inner_name_index).to_owned())
     }
 
     /// `Class.getEnclosingMethod0` (HotSpot `JVM_GetEnclosingMethodInfo`):
@@ -339,19 +336,13 @@ impl Vm {
             return Ok(None);
         };
         let enclosing = self.resolve_symbolic_class(class_id, &cp, class_index)?;
-        let (name, descriptor) = match cp.get(method_index as usize) {
-            Some(ConstantPoolEntry::NameAndType { name_index, descriptor_index }) if method_index != 0 => {
-                let utf8 = |i: u16| match cp.get(i as usize) {
-                    Some(ConstantPoolEntry::Utf8(s)) => Some(JObject::new_string(s.clone())),
-                    _ => None,
-                };
-                (utf8(*name_index), utf8(*descriptor_index))
-            }
-            _ => (None, None),
+        let (name, descriptor) = if method_index == 0 {
+            (None, None)
+        } else {
+            let (name, descriptor) = cp.name_and_type(method_index);
+            (Some(JObject::new_string(name)), Some(JObject::new_string(descriptor)))
         };
-        let object = self
-            .system_class_id("java/lang/Object")
-            .ok_or_else(|| self.vm_error("java/lang/NoClassDefFoundError", "java.lang.Object".to_owned()))?;
+        let object = self.core_class_id("java/lang/Object")?;
         let array_class = self.array_class_of(object);
         let values = vec![JValue::Ref(Some(self.mirror(enclosing))), JValue::Ref(name), JValue::Ref(descriptor)];
         self.new_array_for_class_id(array_class, values).map(Some)

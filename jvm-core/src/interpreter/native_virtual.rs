@@ -1267,13 +1267,6 @@ impl super::Vm {
                     NativePayload::ByteArray(v) => NativePayload::ByteArray(v.clone()),
                     NativePayload::IntArray(v) => NativePayload::IntArray(v.clone()),
                     NativePayload::LongArray(v) => NativePayload::LongArray(v.clone()),
-                    NativePayload::RecordMethod { method, class_simple_name, component_names, getters } =>
-                        NativePayload::RecordMethod {
-                            method: method.clone(),
-                            class_simple_name: class_simple_name.clone(),
-                            component_names: component_names.clone(),
-                            getters: getters.clone(),
-                        },
                 };
                 let cloned = Rc::new(RefCell::new(crate::heap::JObject {
                     class_name: src.class_name.clone(),

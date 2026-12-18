@@ -24,8 +24,8 @@ impl Vm {
             ConstantPoolEntry::Long(v) => Some(JValue::Long(*v)),
             ConstantPoolEntry::Float(v) => Some(JValue::Float(*v)),
             ConstantPoolEntry::Double(v) => Some(JValue::Double(*v)),
-            ConstantPoolEntry::String { string_index } => self.string_constant(&cp.entries, *string_index).ok().map(|s| JValue::Ref(Some(s))),
-            ConstantPoolEntry::Utf8(s) => Some(JValue::Ref(Some(self.intern_string(s.clone())))),
+            ConstantPoolEntry::String { string_index } => Some(JValue::Ref(Some(self.string_constant(&cp.entries, *string_index)))),
+            ConstantPoolEntry::Utf8(_) | ConstantPoolEntry::Utf16(_) => Some(JValue::Ref(Some(self.string_constant(&cp.entries, idx)))),
             _ => None,
         }
     }
