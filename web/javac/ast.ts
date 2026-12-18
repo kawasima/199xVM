@@ -1,4 +1,31 @@
-export type Type = "int" | "long" | "short" | "byte" | "char" | "float" | "double" | "boolean" | "void" | "String" | { className: string } | { array: Type };
+export type Type = "int" | "long" | "short" | "byte" | "char" | "float" | "double" | "boolean" | "void" | "String" | ClassType | { array: Type };
+
+/**
+ * A class or interface type. `className` is always the erasure (JLS 4.6), so
+ * descriptors can be built from it without looking at the generic parts.
+ */
+export interface ClassType {
+  /** Internal class name, or a simple name that is resolved later. */
+  className: string;
+  /** Type arguments of a parameterized type (JLS 4.5); empty for a diamond `<>`. */
+  typeArgs?: TypeArg[];
+  /** Name of a type variable (JLS 4.4); `className` is then the erasure of its bound. */
+  typeVar?: string;
+}
+
+/** A type argument: a reference type or a wildcard (JLS 4.5.1). */
+export type TypeArg = Type | Wildcard;
+
+export interface Wildcard {
+  wildcard: "extends" | "super" | "any";
+  bound?: Type;
+}
+
+/** A declared type parameter `name extends bounds[0] & ...` (JLS 4.4). */
+export interface TypeParam {
+  name: string;
+  bounds: Type[];
+}
 
 export interface ClassDecl {
   name: string;
@@ -12,6 +39,11 @@ export interface ClassDecl {
   isSealed?: boolean;
   isNonSealed?: boolean;
   permittedSubclasses?: string[]; // internal JVM names from permits clause
+  typeParams?: TypeParam[];
+  /** The superclass as written, with its type arguments. */
+  superType?: ClassType;
+  /** The superinterfaces as written, with their type arguments. */
+  interfaceTypes?: ClassType[];
   fields: FieldDecl[];
   methods: MethodDecl[];
   nestedClasses: ClassDecl[];
@@ -47,6 +79,7 @@ export interface MethodDecl {
   isSynchronized?: boolean;
   throwsTypes?: string[];
   isCompactConstructor?: boolean;
+  typeParams?: TypeParam[];
 }
 
 export interface ParamDecl {
@@ -71,7 +104,8 @@ export interface SwitchCase {
 }
 
 export type Stmt =
-  | { kind: "varDecl"; name: string; type: Type; init?: Expr }
+  /** `isVar`: declared with `var`, so the type is the initializer's (JLS 14.4.1). */
+  | { kind: "varDecl"; name: string; type: Type; init?: Expr; isVar?: boolean }
   | { kind: "assign"; target: Expr; value: Expr }
   | { kind: "compoundAssign"; target: Expr; op: string; value: Expr }
   | { kind: "exprStmt"; expr: Expr }
@@ -82,7 +116,7 @@ export type Stmt =
   | { kind: "for"; init?: Stmt; cond?: Expr; update?: Stmt; body: Stmt[] }
   | { kind: "switch"; selector: Expr; cases: SwitchCase[] }
   | { kind: "doWhile"; cond: Expr; body: Stmt[] }
-  | { kind: "forEach"; varName: string; varType: Type; iterable: Expr; body: Stmt[] }
+  | { kind: "forEach"; varName: string; varType: Type; iterable: Expr; body: Stmt[]; isVar?: boolean }
   | { kind: "assert"; cond: Expr; message?: Expr }
   | { kind: "synchronized"; monitor: Expr; body: Stmt[] }
   | { kind: "throw"; expr: Expr }
@@ -108,7 +142,7 @@ export type Expr =
   | { kind: "call"; object?: Expr; method: string; args: Expr[] }
   | { kind: "staticCall"; className: string; method: string; args: Expr[] }
   | { kind: "fieldAccess"; object: Expr; field: string }
-  | { kind: "newExpr"; className: string; args: Expr[] }
+  | { kind: "newExpr"; className: string; args: Expr[]; typeArgs?: TypeArg[] }
   | { kind: "cast"; type: Type; expr: Expr }
   | { kind: "postIncrement"; operand: Expr; op: "++" | "--" }
   | { kind: "preIncrement"; operand: Expr; op: "++" | "--" }

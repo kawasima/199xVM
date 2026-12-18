@@ -1,5 +1,5 @@
 import { TokenKind, type Token } from "./lexer.js";
-import type { ClassDecl, Expr, FieldDecl, MethodDecl, Stmt, Type } from "./ast.js";
+import type { ClassDecl, ClassType, Expr, FieldDecl, MethodDecl, Stmt, Type, TypeArg, TypeParam } from "./ast.js";
 import { hasKnownMethodOwnerPrefix } from "./method-registry.js";
 
 export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl[] {
@@ -80,6 +80,127 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       return javaLangCandidate;
     }
     return name;
+  }
+
+  // Type variables in scope (JLS 6.3): innermost scope last, name → erasure.
+  const typeVarScopes: Map<string, string>[] = [];
+  function lookupTypeVar(name: string): string | undefined {
+    for (let i = typeVarScopes.length - 1; i >= 0; i--) {
+      const erasure = typeVarScopes[i].get(name);
+      if (erasure !== undefined) return erasure;
+    }
+    return undefined;
+  }
+  /** Run `parse` and drop any type-variable scope it opened. */
+  function withTypeVarScope<T>(parse: () => T): T {
+    const depth = typeVarScopes.length;
+    try {
+      return parse();
+    } finally {
+      typeVarScopes.length = depth;
+    }
+  }
+  /**
+   * Parse `<T extends B1 & B2, U>` if present and bring its names into scope.
+   * The scope stays open until the enclosing `withTypeVarScope` ends.
+   */
+  function parseTypeParams(): TypeParam[] | undefined {
+    if (!at(TokenKind.Lt)) return undefined;
+    advance();
+    const scope = new Map<string, string>();
+    typeVarScopes.push(scope);
+    const params: TypeParam[] = [];
+    do {
+      while (at(TokenKind.At)) skipAnnotation();
+      const name = expect(TokenKind.Ident).value;
+      scope.set(name, "java/lang/Object");
+      const bounds: Type[] = [];
+      if (match(TokenKind.KwExtends)) {
+        do { bounds.push(parseClassType()); } while (match(TokenKind.BitAnd));
+      }
+      const bound = bounds[0];
+      if (bound && typeof bound === "object" && "className" in bound) scope.set(name, bound.className);
+      params.push({ name, bounds });
+    } while (match(TokenKind.Comma));
+    expectCloseAngle();
+    return params;
+  }
+  /** Consume one `>`, splitting a `>>` or `>>>` token that closes nested type arguments. */
+  function expectCloseAngle(): void {
+    const t = peek();
+    const rest = t.kind === TokenKind.ShiftRight ? TokenKind.Gt
+      : t.kind === TokenKind.ShiftUnsigned ? TokenKind.ShiftRight
+      : undefined;
+    if (rest === undefined) {
+      expect(TokenKind.Gt);
+      return;
+    }
+    tokens.splice(pos, 1,
+      { ...t, kind: TokenKind.Gt, value: ">" },
+      { ...t, kind: rest, value: t.value.slice(1), col: t.col + 1 });
+    advance();
+  }
+  function skipAnnotation(): void {
+    expect(TokenKind.At);
+    parseQualifiedName();
+    if (at(TokenKind.LParen)) {
+      let depth = 0;
+      do {
+        if (at(TokenKind.LParen)) depth++;
+        else if (at(TokenKind.RParen)) depth--;
+        advance();
+      } while (depth > 0 && !at(TokenKind.EOF));
+    }
+  }
+  /** How many type argument lists enclose the type being parsed. */
+  let typeArgDepth = 0;
+  function isCloseAngle(): boolean {
+    return at(TokenKind.Gt) || at(TokenKind.ShiftRight) || at(TokenKind.ShiftUnsigned);
+  }
+  /** Parse `<A, ? extends B, ?>` (or a diamond `<>`) if present. */
+  function parseTypeArgs(): TypeArg[] | undefined {
+    if (!at(TokenKind.Lt)) return undefined;
+    advance();
+    typeArgDepth++;
+    try {
+      return parseTypeArgList();
+    } finally {
+      typeArgDepth--;
+    }
+  }
+  function parseTypeArgList(): TypeArg[] {
+    const args: TypeArg[] = [];
+    if (isCloseAngle()) {
+      expectCloseAngle();
+      return args;
+    }
+    do {
+      while (at(TokenKind.At)) skipAnnotation();
+      if (match(TokenKind.Question)) {
+        if (match(TokenKind.KwExtends)) args.push({ wildcard: "extends", bound: parseType() });
+        else if (match(TokenKind.KwSuper)) args.push({ wildcard: "super", bound: parseType() });
+        else args.push({ wildcard: "any" });
+      } else {
+        args.push(parseType());
+      }
+    } while (match(TokenKind.Comma));
+    expectCloseAngle();
+    return args;
+  }
+  /**
+   * A class type or type variable named `name`, followed by optional type
+   * arguments. Unresolved simple names stay as they are, so types declared
+   * later in the compilation unit still resolve.
+   */
+  function classTypeNamed(name: string): ClassType {
+    const typeArgs = parseTypeArgs();
+    const varErasure = name.includes(".") || typeArgs ? undefined : lookupTypeVar(name);
+    if (varErasure !== undefined) return { className: varErasure, typeVar: name };
+    const className = resolveDeclaredClassName(name);
+    return typeArgs ? { className, typeArgs } : { className };
+  }
+  function parseClassType(): ClassType {
+    return classTypeNamed(parseQualifiedName());
   }
 
   // Collect import/package statements
@@ -219,6 +340,10 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   }
 
   function parseOneClass(): ClassDecl {
+    return withTypeVarScope(parseOneClassInScope);
+  }
+
+  function parseOneClassInScope(): ClassDecl {
     // Collect modifiers before class/record
     let isFinal = false;
     let isAbstract = false;
@@ -258,7 +383,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       if (isNonSealed) throw new Error("'non-sealed' is not allowed on record declarations");
       advance(); // consume 'record'
       const recordName = expect(TokenKind.Ident).value;
-      skipTypeParametersIfPresent();
+      const recordTypeParams = parseTypeParams();
       // Parse record components: (TypeA a, TypeB b, ...)
       expect(TokenKind.LParen);
       const components: ParamDecl[] = [];
@@ -271,10 +396,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       }
       expect(TokenKind.RParen);
       // Skip implements clause if present
-      const interfaces: string[] = [];
-      if (match(TokenKind.KwImplements)) {
-        interfaces.push(...parseTypeNameList());
-      }
+      const recordInterfaceTypes = match(TokenKind.KwImplements) ? parseClassTypeList() : [];
+      const interfaces = recordInterfaceTypes.map(t => t.className);
       expect(TokenKind.LBrace);
       const recordFields: FieldDecl[] = [];
       const recordMethods: MethodDecl[] = [];
@@ -296,7 +419,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       // Reject duplicate: both a compact canonical constructor and an explicit canonical constructor
       // with the same canonical signature (same parameter types as the record components).
       if (compactInits.length > 0) {
-        const typeKey = (t: Type): string => typeof t === "string" ? t : t.className;
+        const typeKey = (t: Type): string => typeof t === "string" ? t : "className" in t ? t.className : `[${typeKey(t.array)}`;
         const canonicalSig = components.map(c => typeKey(c.type)).join(",");
         const hasExplicitCanonical = recordMethods.some(
           m => !m.isCompactConstructor
@@ -408,6 +531,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         kind: "class",
         superClass: "java/lang/Record",
         interfaces,
+        ...genericHeader(recordTypeParams, undefined, recordInterfaceTypes),
         isRecord: true,
         recordComponents: components,
         fields: recordFields,
@@ -421,16 +545,12 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
 
     expect(TokenKind.KwClass);
     const className = expect(TokenKind.Ident).value;
-    skipTypeParametersIfPresent();
+    const typeParams = parseTypeParams();
 
-    let superClass = "java/lang/Object";
-    if (match(TokenKind.KwExtends)) {
-      superClass = parseResolvedTypeName();
-    }
-    const interfaces: string[] = [];
-    if (match(TokenKind.KwImplements)) {
-      interfaces.push(...parseTypeNameList());
-    }
+    const superType = match(TokenKind.KwExtends) ? parseClassType() : undefined;
+    const superClass = superType?.className ?? "java/lang/Object";
+    const interfaceTypes = match(TokenKind.KwImplements) ? parseClassTypeList() : [];
+    const interfaces = interfaceTypes.map(t => t.className);
     let permittedSubclasses: string[] | undefined;
     if (match(TokenKind.KwPermits)) {
       if (!isSealed) throw new Error("'permits' clause requires 'sealed' modifier");
@@ -456,6 +576,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       kind: "class",
       superClass,
       interfaces,
+      ...genericHeader(typeParams, superType, interfaceTypes),
       isRecord: false,
       recordComponents: [],
       isFinal: isFinal || undefined,
@@ -479,11 +600,9 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   ): ClassDecl {
     expect(TokenKind.KwInterface);
     const name = expect(TokenKind.Ident).value;
-    skipTypeParametersIfPresent();
-    const interfaces: string[] = [];
-    if (match(TokenKind.KwExtends)) {
-      interfaces.push(...parseTypeNameList());
-    }
+    const typeParams = parseTypeParams();
+    const interfaceTypes = match(TokenKind.KwExtends) ? parseClassTypeList() : [];
+    const interfaces = interfaceTypes.map(t => t.className);
     let permittedSubclasses: string[] | undefined;
     if (match(TokenKind.KwPermits)) {
       if (!isSealed) throw new Error("'permits' clause requires 'sealed' modifier");
@@ -505,6 +624,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       kind: "interface",
       superClass: "java/lang/Object",
       interfaces,
+      ...genericHeader(typeParams, undefined, interfaceTypes),
       isSealed: isSealed || undefined,
       isNonSealed: isNonSealed || undefined,
       permittedSubclasses,
@@ -546,10 +666,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   function parseEnumDecl(): ClassDecl {
     expect(TokenKind.KwEnum);
     const name = expect(TokenKind.Ident).value;
-    const interfaces: string[] = [];
-    if (match(TokenKind.KwImplements)) {
-      interfaces.push(...parseTypeNameList());
-    }
+    const interfaceTypes = match(TokenKind.KwImplements) ? parseClassTypeList() : [];
+    const interfaces = interfaceTypes.map(t => t.className);
     expect(TokenKind.LBrace);
     const fields: FieldDecl[] = [];
     const methods: MethodDecl[] = [];
@@ -608,30 +726,31 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   }
 
   function parseResolvedTypeName(): string {
-    const name = parseQualifiedName();
-    skipTypeArgumentsIfPresent();
-    return resolveDeclaredClassName(name);
+    return parseClassType().className;
   }
 
   function parseTypeNameList(): string[] {
-    const out = [parseResolvedTypeName()];
-    while (match(TokenKind.Comma)) out.push(parseResolvedTypeName());
+    return parseClassTypeList().map(t => t.className);
+  }
+
+  function parseClassTypeList(): ClassType[] {
+    const out = [parseClassType()];
+    while (match(TokenKind.Comma)) out.push(parseClassType());
     return out;
   }
 
-  function skipTypeParametersIfPresent(): void {
-    if (!at(TokenKind.Lt)) return;
-    let depth = 1;
-    advance();
-    while (depth > 0 && !at(TokenKind.EOF)) {
-      const nextDepth = consumeGenericAngleToken(depth);
-      if (nextDepth !== undefined) depth = nextDepth;
-      else advance();
-    }
-  }
-
-  function skipTypeArgumentsIfPresent(): void {
-    skipTypeParametersIfPresent();
+  /** Generic parts of a class header that `ClassDecl` keeps beside the erased names. */
+  function genericHeader(
+    typeParams: TypeParam[] | undefined,
+    superType: ClassType | undefined,
+    interfaceTypes: ClassType[],
+  ): Partial<ClassDecl> {
+    const generic = (t: ClassType) => !!t.typeArgs;
+    return {
+      ...(typeParams ? { typeParams } : {}),
+      ...(superType && generic(superType) ? { superType } : {}),
+      ...(interfaceTypes.some(generic) ? { interfaceTypes } : {}),
+    };
   }
 
   function parseMember(
@@ -640,7 +759,17 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     nestedClasses: ClassDecl[],
     ownerName: string,
     ownerKind: "class" | "record" | "interface" | "annotation" | "enum",
-  ) {
+  ): void {
+    withTypeVarScope(() => parseMemberInScope(fields, methods, nestedClasses, ownerName, ownerKind));
+  }
+
+  function parseMemberInScope(
+    fields: FieldDecl[],
+    methods: MethodDecl[],
+    nestedClasses: ClassDecl[],
+    ownerName: string,
+    ownerKind: "class" | "record" | "interface" | "annotation" | "enum",
+  ): void {
     let isStatic = false;
     const inInterfaceLikeOwner = ownerKind === "interface" || ownerKind === "annotation";
     let isAbstract = inInterfaceLikeOwner; // implicit for methods in interfaces
@@ -712,15 +841,20 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         const nestedName = expect(TokenKind.Ident).value;
         const nestedKind: "class" | "interface" = isNestedInterface ? "interface" : "class";
         const mangledName = ownerName + "$" + nestedName;
-        let nestedSuper = "java/lang/Object";
-        const nestedInterfaces: string[] = [];
+        // A static member type does not see the enclosing class's type variables (JLS 8.1.3).
+        typeVarScopes.push(new Map());
+        const nestedTypeParams = parseTypeParams();
+        let nestedSuperType: ClassType | undefined;
+        const nestedInterfaceTypes: ClassType[] = [];
         if (match(TokenKind.KwExtends)) {
-          if (nestedKind === "class") nestedSuper = parseResolvedTypeName();
-          else nestedInterfaces.push(...parseTypeNameList());
+          if (nestedKind === "class") nestedSuperType = parseClassType();
+          else nestedInterfaceTypes.push(...parseClassTypeList());
         }
         if (nestedKind === "class" && match(TokenKind.KwImplements)) {
-          nestedInterfaces.push(...parseTypeNameList());
+          nestedInterfaceTypes.push(...parseClassTypeList());
         }
+        const nestedSuper = nestedSuperType?.className ?? "java/lang/Object";
+        const nestedInterfaces = nestedInterfaceTypes.map(t => t.className);
         let nestedPermitted: string[] | undefined;
         if (match(TokenKind.KwPermits)) {
           if (!isSealed) throw new Error("'permits' clause requires 'sealed' modifier");
@@ -744,6 +878,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
           kind: nestedKind,
           superClass: nestedSuper,
           interfaces: nestedInterfaces,
+          ...genericHeader(nestedTypeParams, nestedSuperType, nestedInterfaceTypes),
           isRecord: false,
           recordComponents: [],
           isFinal: isFinal || undefined,
@@ -766,7 +901,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     // Detected by lookahead: current token is Ident and next is '('
     // For nested classes, match either the mangled name (Outer$Inner) or the simple name (Inner).
     const simpleOwnerName = ownerName.includes("$") ? ownerName.slice(ownerName.lastIndexOf("$") + 1) : ownerName;
-    skipTypeParametersIfPresent();
+    const typeParams = parseTypeParams();
+    const generic = typeParams ? { typeParams } : {};
     // Compact canonical constructor: ClassName [throws E] { ... } (record only, no parameter list)
     // Lookahead: Ident followed by '{' or 'throws'
     if (ownerKind === "record"
@@ -822,7 +958,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       expect(TokenKind.LBrace);
       const body = parseBlock();
       expect(TokenKind.RBrace);
-      methods.push({ name: "<init>", returnType: "void", params, body, isStatic: false, isPrivate: isPrivate || undefined, isProtected: isProtected || undefined, throwsTypes });
+      methods.push({ name: "<init>", ...generic, returnType: "void", params, body, isStatic: false, isPrivate: isPrivate || undefined, isProtected: isProtected || undefined, throwsTypes });
       return;
     }
 
@@ -848,7 +984,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         advance(); // default
         parseExpr(); // ignore default value for now
         expect(TokenKind.Semi);
-        methods.push({ name, returnType: retType, params, body: [], isStatic, isPrivate: isPrivate || undefined, isProtected: isProtected || undefined, isFinal: isFinal || undefined, isAbstract: true, isSynchronized, throwsTypes });
+        methods.push({ name, ...generic, returnType: retType, params, body: [], isStatic, isPrivate: isPrivate || undefined, isProtected: isProtected || undefined, isFinal: isFinal || undefined, isAbstract: true, isSynchronized, throwsTypes });
         return;
       }
       if (match(TokenKind.Semi)) {
@@ -859,12 +995,12 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         if (inInterfaceLikeOwner && isPrivate) {
           throw new Error("private interface methods must have a body");
         }
-        methods.push({ name, returnType: retType, params, body: [], isStatic, isPrivate: isPrivate || undefined, isProtected: isProtected || undefined, isFinal: isFinal || undefined, isAbstract: inInterfaceLikeOwner || isAbstract, isSynchronized, throwsTypes });
+        methods.push({ name, ...generic, returnType: retType, params, body: [], isStatic, isPrivate: isPrivate || undefined, isProtected: isProtected || undefined, isFinal: isFinal || undefined, isAbstract: inInterfaceLikeOwner || isAbstract, isSynchronized, throwsTypes });
       } else {
         expect(TokenKind.LBrace);
         const body = parseBlock();
         expect(TokenKind.RBrace);
-        methods.push({ name, returnType: retType, params, body, isStatic, isPrivate: isPrivate || undefined, isProtected: isProtected || undefined, isFinal: isFinal || undefined, isAbstract: false, isSynchronized, throwsTypes });
+        methods.push({ name, ...generic, returnType: retType, params, body, isStatic, isPrivate: isPrivate || undefined, isProtected: isProtected || undefined, isFinal: isFinal || undefined, isAbstract: false, isSynchronized, throwsTypes });
       }
     } else {
       // Field
@@ -912,26 +1048,16 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     else if (match(TokenKind.KwString)) base = "String";
     else if (match(TokenKind.KwVar)) throw new Error(`'var' is only allowed for local variables with initializer`);
     else {
-      const name = parseQualifiedName();
-      // Skip generic type parameters like <String>
-      if (at(TokenKind.Lt)) {
-        advance();
-        let depth = 1;
-        while (depth > 0 && !at(TokenKind.EOF)) {
-          const nextDepth = consumeGenericAngleToken(depth);
-          if (nextDepth !== undefined) depth = nextDepth;
-          else advance();
-        }
-      }
-      // Resolve imports/java.lang-known types eagerly, but keep unresolved simple
-      // names as-is so same-compilation-unit user types still work.
-      const resolvedName = resolveDeclaredClassName(name);
-      base = { className: resolvedName };
+      base = parseClassType();
     }
-    // Check for array suffix: Type[]
-    if (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) {
+    if (typeArgDepth === 0 && isCloseAngle()) {
+      const t = peek();
+      throw new Error(`Unmatched '>' in generic type at line ${t.line}:${t.col}`);
+    }
+    // Array suffixes: Type[] or Type[][]
+    while (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) {
       advance(); advance();
-      return { array: base };
+      base = { array: base };
     }
     return base;
   }
@@ -1256,7 +1382,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       expect(TokenKind.LParen);
       // Try to detect enhanced for: "Type name : expr"
       if (isEnhancedFor()) {
-        const varType = parseType();
+        const isVar = match(TokenKind.KwVar);
+        const varType: Type = isVar ? { className: "java/lang/Object" } : parseType();
         const varName = expect(TokenKind.Ident).value;
         expect(TokenKind.Colon);
         const iterable = parseExpr();
@@ -1269,7 +1396,9 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         } else {
           body = [parseStmt()];
         }
-        return { kind: "forEach", varName, varType, iterable, body };
+        return isVar
+          ? { kind: "forEach", varName, varType, iterable, body, isVar }
+          : { kind: "forEach", varName, varType, iterable, body };
       }
       let init: Stmt | undefined;
       if (!at(TokenKind.Semi)) init = parseStmtNoSemi();
@@ -1485,18 +1614,18 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       const init = parseExpr();
       // Multi-decl: var a = 1, b = 2;
       if (at(TokenKind.Comma)) {
-        const stmts: Stmt[] = [{ kind: "varDecl", name, type: inferLocalVarType(init), init }];
+        const stmts: Stmt[] = [{ kind: "varDecl", name, type: inferLocalVarType(init), init, isVar: true }];
         while (match(TokenKind.Comma)) {
           const n2 = expect(TokenKind.Ident).value;
           expect(TokenKind.Assign);
           const i2 = parseExpr();
-          stmts.push({ kind: "varDecl", name: n2, type: inferLocalVarType(i2), init: i2 });
+          stmts.push({ kind: "varDecl", name: n2, type: inferLocalVarType(i2), init: i2, isVar: true });
         }
         expect(TokenKind.Semi);
         return { kind: "block", stmts };
       }
       expect(TokenKind.Semi);
-      return { kind: "varDecl", name, type: inferLocalVarType(init), init };
+      return { kind: "varDecl", name, type: inferLocalVarType(init), init, isVar: true };
     }
     if (isTypeStart() && isVarDecl()) {
       const type = parseType();
@@ -1546,7 +1675,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       const name = expect(TokenKind.Ident).value;
       expect(TokenKind.Assign);
       const init = parseExpr();
-      return { kind: "varDecl", name, type: inferLocalVarType(init), init };
+      return { kind: "varDecl", name, type: inferLocalVarType(init), init, isVar: true };
     }
     if (isTypeStart() && isVarDecl()) {
       const type = parseType();
@@ -2102,22 +2231,14 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         expect(TokenKind.RBracket);
         return { kind: "newArray", elemType: { className: cls }, size };
       }
-      // Skip generic params
-      if (at(TokenKind.Lt)) {
-        let depth = 1; advance();
-        while (depth > 0 && !at(TokenKind.EOF)) {
-          const nextDepth = consumeGenericAngleToken(depth);
-          if (nextDepth !== undefined) depth = nextDepth;
-          else advance();
-        }
-      }
+      const typeArgs = parseTypeArgs();
       expect(TokenKind.LParen);
       const args: Expr[] = [];
       if (!at(TokenKind.RParen)) {
         do { args.push(parseExpr()); } while (match(TokenKind.Comma));
       }
       expect(TokenKind.RParen);
-      return { kind: "newExpr", className: cls, args };
+      return typeArgs ? { kind: "newExpr", className: cls, args, typeArgs } : { kind: "newExpr", className: cls, args };
     }
     // Parenthesized expression or cast: (Type) expr
     if (at(TokenKind.LParen)) {

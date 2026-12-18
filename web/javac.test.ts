@@ -3041,6 +3041,143 @@ describe("Runtime (WASM)", () => {
     assert.equal(result, "ab:cd");
   });
 
+  test("type arguments give method results, fields and loop variables their types", async () => {
+    const result = await runSnippet(`import java.util.*;
+    record Pt(String name, int x) {}
+    public class GenericMembers {
+      static class Box<T> { T value; Box(T v) { value = v; } T get() { return value; } }
+      public static String run() {
+        List<Pt> ps = new ArrayList<>();
+        ps.add(new Pt("a", 1));
+        ps.add(new Pt("bb", 2));
+        StringBuilder sb = new StringBuilder();
+        sb.append(ps.get(0).name()).append(ps.get(1).x);
+        for (Pt p : ps) sb.append(p.name().length());
+        for (var p : ps) sb.append(p.x());
+        Map<String, List<Integer>> m = new HashMap<>();
+        m.put("k", new ArrayList<>());
+        m.get("k").add(7);
+        long wide = m.get("k").get(0);
+        Box<String> box = new Box<>("hey");
+        return sb + ":" + (m.get("k").get(0) + 1) + ":" + wide + ":" + box.value.toUpperCase() + box.get().length();
+      }
+    }`, "GenericMembers");
+    assert.equal(result, "a21212:8:7:HEY3");
+  });
+
+  test("lambda parameters and generic method results are typed by inference", async () => {
+    const result = await runSnippet(`import java.util.*;
+    import java.util.function.*;
+    import java.util.stream.*;
+    record Item(String name, int n) {}
+    public class InferredLambdas {
+      static <T extends Comparable<T>> T max(List<T> xs) {
+        T best = xs.get(0);
+        for (T x : xs) if (x.compareTo(best) > 0) best = x;
+        return best;
+      }
+      public static String run() {
+        List<Item> items = List.of(new Item("a", 1), new Item("bb", 2), new Item("ccc", 3));
+        List<String> names = items.stream().map(i -> i.name()).collect(Collectors.toList());
+        String joined = items.stream().map(Item::name).collect(Collectors.joining(","));
+        int total = items.stream().mapToInt(i -> i.n()).sum();
+        Optional<Item> big = items.stream().filter(i -> i.n() > 1).findFirst();
+        Function<Integer, Integer> inc = x -> x + 1;
+        UnaryOperator<String> up = s -> s.toUpperCase();
+        return names.get(2).length() + ":" + joined + ":" + total + ":" + big.get().name()
+          + ":" + inc.apply(4) + up.apply("q") + ":" + (max(List.of(3, 9, 4)) + 1);
+      }
+    }`, "InferredLambdas");
+    assert.equal(result, "3:a,bb,ccc:6:bb:5Q:10");
+  });
+
+  test("overriding a generic or covariant supertype method gets a bridge method", async () => {
+    const result = await runSnippet(`import java.util.*;
+    import java.util.function.*;
+    public class Bridges {
+      static class S implements Supplier<String> { public String get() { return "sup"; } }
+      static class C implements Comparable<C> {
+        int v;
+        C(int v) { this.v = v; }
+        public int compareTo(C o) { return Integer.compare(v, o.v); }
+      }
+      static abstract class Base<T> { abstract String show(T t); String call(T t) { return show(t); } }
+      static class Impl extends Base<Integer> { String show(Integer i) { return "i" + (i + 1); } }
+      static class Two implements Iterator<String> {
+        int n = 0;
+        public boolean hasNext() { return n < 2; }
+        public String next() { return "n" + n++; }
+      }
+      public static String run() {
+        Supplier<String> s = new S();
+        List<C> cs = new ArrayList<>(List.of(new C(3), new C(1), new C(2)));
+        Collections.sort(cs);
+        StringBuilder sb = new StringBuilder(s.get());
+        for (C c : cs) sb.append(c.v);
+        sb.append(new Impl().call(4));
+        Iterator<String> it = new Two();
+        while (it.hasNext()) sb.append(it.next());
+        return sb.toString();
+      }
+    }`, "Bridges");
+    assert.equal(result, "sup123i5n0n1");
+  });
+
+  test("a lambda only matches functional interfaces its shape fits", async () => {
+    const result = await runSnippet(`import java.util.concurrent.*;
+    public class LambdaShapes {
+      <T> String submit(Callable<T> c) throws Exception { return "call:" + c.call(); }
+      String submit(Runnable r) { r.run(); return "run"; }
+      public static String run() throws Exception {
+        LambdaShapes ex = new LambdaShapes();
+        StringBuilder sb = new StringBuilder();
+        return ex.submit(() -> 42) + ":" + ex.submit(() -> { sb.append("!"); }) + ":" + ex.submit(() -> sb.append("?")) + sb;
+      }
+    }`, "LambdaShapes");
+    assert.equal(result, "call:42:run:call:!?!?");
+  });
+
+  test("++ and -- update locals, fields, array elements and boxed values", async () => {
+    const result = await runSnippet(`public class IncDec {
+      int n = 0;
+      static long sl = 10;
+      Integer boxed = 5;
+      byte by = 127;
+      static long add(long a, int b, double c) { return a + b + (long) c; }
+      public static String run() {
+        IncDec b = new IncDec();
+        int[] arr = { 1, 2 };
+        long[] la = { 7L };
+        double d = 0.5;
+        char c = 'a';
+        String r = "" + b.n++ + b.n + ++b.n + sl++ + sl + --sl + b.boxed++ + b.boxed + arr[1]++ + arr[1]
+          + ++la[0] + d++ + d + c++ + c + b.by++ + b.by;
+        int i = 3;
+        return r + ":" + i++ + i + ++i + i-- + ":" + add(5L, 2, 1.5);
+      }
+    }`, "IncDec");
+    assert.equal(result, "012101110562380.51.5ab127-128:3455:8");
+  });
+
+  test("var takes the initializer's type and an explicit type is kept", async () => {
+    const result = await runSnippet(`import java.util.*;
+    public class VarTypes {
+      public static String run() {
+        var k = 3;
+        k += 2;
+        Object o = "s";
+        o = 5;
+        var list = new ArrayList<String>();
+        list.add("x");
+        long[] longs = { 1L, 2L };
+        long sum = 0;
+        for (var v : longs) sum += v;
+        return k + ":" + o + ":" + list.get(0).toUpperCase() + ":" + sum;
+      }
+    }`, "VarTypes");
+    assert.equal(result, "5:5:X:3");
+  });
+
   test("boolean arrays use byte array opcodes", async () => {
     const result = await runSnippet(`public class BooleanArrayOps {
       public static String run() {
