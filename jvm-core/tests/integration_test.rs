@@ -778,6 +778,19 @@ fn clinit_erroneous_state_throws_ncdfe_on_second_access() {
 }
 
 #[test]
+fn class_initialization_follows_jvms_5_5() {
+    let result = run_jar_test("ClassInitSpecTest", "run", "()Ljava/lang/String;");
+    // Same output as JDK 25 on the host.
+    assert_eq!(
+        result,
+        "AssertionError,NoClassDefFoundError;\
+         ExceptionInInitializerError(IllegalStateException),\
+         NoClassDefFoundError:Could not initialize class ClassInitSpecTest$Sub;\
+         WithDefault Impl"
+    );
+}
+
+#[test]
 fn clinit_failure_after_static_read_during_init_throws_ncdfe() {
     // A getstatic that ran while <clinit> was in progress must not remember
     // the owner as initialized once that <clinit> fails.

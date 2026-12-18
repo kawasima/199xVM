@@ -400,8 +400,9 @@ impl Vm {
     }
 
     /// Initialize `class_name` unless `initialized` records that it already
-    /// is. The record is only set when no `<clinit>` is running: until then the
-    /// class may still fail and must then throw `NoClassDefFoundError`.
+    /// is. The record is only set once initialization has completed: a class
+    /// still being initialized may yet fail and must then throw
+    /// `NoClassDefFoundError`.
     pub(super) fn ensure_initialized(
         &mut self,
         initialized: &Cell<bool>,
@@ -411,7 +412,7 @@ impl Vm {
             return Ok(());
         }
         self.ensure_class_init(class_name)?;
-        if self.clinit_depth == 0 {
+        if self.is_initialized(class_name) {
             initialized.set(true);
         }
         Ok(())

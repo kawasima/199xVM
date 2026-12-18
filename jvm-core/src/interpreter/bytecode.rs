@@ -21,30 +21,7 @@ impl Vm {
         throw_pc: usize,
         err_msg: &str,
     ) -> Option<(usize, JValue)> {
-        // Extract exception class name from error message.
-        // Preferred format: "java/lang/SomeException: message" — extract the class name directly.
-        let exc_class = if err_msg.starts_with("java/") || err_msg.starts_with("javax/") {
-            err_msg.split(':').next().unwrap_or(err_msg).trim()
-        } else if let Some(rest) = err_msg.strip_prefix("Exception: ") {
-            let first_failure = rest.split(" | ").next().unwrap_or(rest);
-            first_failure.split(':').next().unwrap_or(first_failure).trim()
-        } else if err_msg.starts_with("NullPointerException") {
-            "java/lang/NullPointerException"
-        } else if err_msg.starts_with("ClassCastException") {
-            "java/lang/ClassCastException"
-        } else if err_msg.contains("ArithmeticException") {
-            "java/lang/ArithmeticException"
-        } else if err_msg.contains("StackOverflowError") {
-            "java/lang/StackOverflowError"
-        } else if err_msg.starts_with("UnsupportedOperationException") {
-            "java/lang/UnsupportedOperationException"
-        } else if err_msg.contains("IndexOutOfBoundsException") {
-            "java/lang/IndexOutOfBoundsException"
-        } else {
-            // Last resort: treat any error as java/lang/RuntimeException so
-            // catch(Exception e) / catch-all can still handle it.
-            "java/lang/RuntimeException"
-        };
+        let exc_class = exception_class_of(err_msg);
 
         for entry in exception_table {
             let start = entry.start_pc as usize;
@@ -70,7 +47,7 @@ impl Vm {
     }
 
     /// Take the pending exception object if set, or create a new one.
-    fn take_or_create_exception(&mut self, exc_class: &str, err_msg: &str) -> JValue {
+    pub(super) fn take_or_create_exception(&mut self, exc_class: &str, err_msg: &str) -> JValue {
         if let Some(r) = self.pending_exception_mut().take() {
             JValue::Ref(Some(r))
         } else {
@@ -1162,5 +1139,31 @@ impl Vm {
             None => Err(format!("NullPointerException: putfield {}", target.name)),
         }
     }
+}
 
+/// The class of the exception an error message describes.
+pub(super) fn exception_class_of(err_msg: &str) -> &str {
+    // Preferred format: "java/lang/SomeException: message" — extract the class name directly.
+    if err_msg.starts_with("java/") || err_msg.starts_with("javax/") {
+        err_msg.split(':').next().unwrap_or(err_msg).trim()
+    } else if let Some(rest) = err_msg.strip_prefix("Exception: ") {
+        let first_failure = rest.split(" | ").next().unwrap_or(rest);
+        first_failure.split(':').next().unwrap_or(first_failure).trim()
+    } else if err_msg.starts_with("NullPointerException") {
+        "java/lang/NullPointerException"
+    } else if err_msg.starts_with("ClassCastException") {
+        "java/lang/ClassCastException"
+    } else if err_msg.contains("ArithmeticException") {
+        "java/lang/ArithmeticException"
+    } else if err_msg.contains("StackOverflowError") {
+        "java/lang/StackOverflowError"
+    } else if err_msg.starts_with("UnsupportedOperationException") {
+        "java/lang/UnsupportedOperationException"
+    } else if err_msg.contains("IndexOutOfBoundsException") {
+        "java/lang/IndexOutOfBoundsException"
+    } else {
+        // Last resort: treat any error as java/lang/RuntimeException so
+        // catch(Exception e) / catch-all can still handle it.
+        "java/lang/RuntimeException"
+    }
 }

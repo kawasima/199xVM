@@ -284,6 +284,7 @@ pub(in crate::interpreter) enum LazyClass {
 
 mod annotations;
 mod bytecode;
+use bytecode::exception_class_of;
 pub(crate) mod class_identity;
 pub(crate) mod cp_cache;
 mod descriptors;
@@ -332,6 +333,17 @@ impl StdioMode {
             _ => Err(format!("Unsupported stdio mode: {spec}")),
         }
     }
+}
+
+/// The initialization state of a class (JVMS §5.5); a class not yet
+/// initialized has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassInit {
+    /// Its `<clinit>` (or a supertype's) is running on the current thread.
+    InProgress,
+    Done,
+    /// Initialization failed; the class is erroneous.
+    Failed,
 }
 
 /// The execution state of a green thread.
@@ -563,9 +575,6 @@ pub struct Vm {
     /// Number of supertype resolutions that failed inside member lookups. A
     /// lookup that saw a failure is not cached: the supertype may be defined later.
     supertype_resolution_failures: u64,
-    /// Number of `<clinit>` methods currently running. While it is non-zero a
-    /// class in `clinit_done` may still fail its initialization.
-    pub(super) clinit_depth: u32,
     /// Loader-owned class identity records for defining and initiating loaders.
     class_identities: ClassIdentityRegistry,
     /// Java ClassLoader object identity to VM LoaderId side table.
@@ -579,10 +588,8 @@ pub struct Vm {
     /// Static field storage keyed by class name → field name.
     /// Avoids allocating a `"ClassName.fieldName"` string on every getstatic/putstatic.
     pub(in crate::interpreter) static_fields: HashMap<String, HashMap<String, JValue>>,
-    /// Classes whose `<clinit>` has already been run successfully.
-    pub(in crate::interpreter) clinit_done: HashSet<String>,
-    /// Classes whose `<clinit>` threw an exception (erroneous state per JVMS §5.5).
-    pub(in crate::interpreter) clinit_failed: HashSet<String>,
+    /// The initialization state of each class that has begun initialization (JVMS §5.5).
+    class_init: HashMap<String, ClassInit>,
     /// Canonical Class objects keyed by loader-scoped class identity.
     pub(in crate::interpreter) class_pool: HashMap<ClassId, JRef>,
     /// Buffered `System.out.print` content until newline/println.
@@ -631,15 +638,13 @@ impl Vm {
             method_tables: HashMap::new(),
             method_lookup_cache: HashMap::new(),
             supertype_resolution_failures: 0,
-            clinit_depth: 0,
             class_identities: ClassIdentityRegistry::new(),
             classloader_ids: HashMap::new(),
             classloader_objects: HashMap::new(),
             next_loader_id: 2,
             string_pool: HashMap::new(),
             static_fields: HashMap::new(),
-            clinit_done: HashSet::new(),
-            clinit_failed: HashSet::new(),
+            class_init: HashMap::new(),
             class_pool: HashMap::new(),
             stdout_buffer: String::new(),
             stderr_buffer: String::new(),
@@ -2434,84 +2439,102 @@ impl Vm {
 
     // ------------------------------------------------------------------
 
-    /// Run `<clinit>` for a class if it hasn't been initialized yet.
-    /// Per JVMS §5.5: Before a class is initialized, its direct superclass must
-    /// be initialized first (recursively), and any superinterfaces that declare
-    /// default methods must also be initialized.
+    /// Initialize a class or interface (JVMS §5.5). <clinit> runs to completion
+    /// on the current thread, so "being initialized" is only ever seen by a
+    /// recursive request from that same thread, which returns at once.
     fn ensure_class_init(&mut self, class_name: &str) -> Result<(), String> {
-        if self.clinit_done.contains(class_name) {
-            return Ok(());
+        match self.class_init.get(class_name) {
+            Some(ClassInit::InProgress | ClassInit::Done) => return Ok(()),
+            Some(ClassInit::Failed) => {
+                let detail = format!("Could not initialize class {}", class_name.replace('/', "."));
+                return Err(self.vm_error("java/lang/NoClassDefFoundError", detail));
+            }
+            None => {}
         }
-        // JVMS §5.5: if <clinit> previously failed, the class is in an erroneous state;
-        // subsequent uses must throw NoClassDefFoundError.
-        if self.clinit_failed.contains(class_name) {
-            self.throw_no_class_def_found(class_name);
-            return Err(format!("java/lang/NoClassDefFoundError: {class_name}"));
-        }
-        // Mark as initialized before running to prevent recursion.
-        self.clinit_done.insert(class_name.to_owned());
-
-        // Ensure the class is parsed first.
-        self.ensure_class_ready(class_name);
-
-        // Initialize super class first (JVMS §5.5 step 7).
-        let (super_name, iface_names) = if let Some(class) = self.get_class(class_name) {
-            let sup = if class.super_class != 0 {
-                let s = class.constant_pool.class_name(class.super_class).to_owned();
-                if s != "java/lang/Object" { Some(s) } else { None }
-            } else {
-                None
-            };
-            let ifaces: Vec<String> = class.interfaces.iter()
-                .map(|&idx| class.constant_pool.class_name(idx).to_owned())
-                .collect();
-            (sup, ifaces)
-        } else {
-            (None, vec![])
-        };
-        if let Some(s) = super_name {
-            self.ensure_class_init(&s)?;
-        }
-        for iface in iface_names {
-            self.ensure_class_init(&iface)?;
-        }
-
-        // Check if THIS class (not superclasses) has a <clinit> method.
-        // <clinit> is not inherited, so we must not walk the super-chain here —
-        // doing so would re-execute a superclass <clinit> that was already run.
-        self.ensure_class_ready(class_name);
-        let has_clinit = self.get_class(class_name).map(|cf| {
-            cf.methods.iter().any(|m| {
-                cf.constant_pool.utf8(m.name_index) == "<clinit>"
-                    && cf.constant_pool.utf8(m.descriptor_index) == "()V"
-            })
-        }).unwrap_or(false);
-        if has_clinit {
-            // JVMS §5.5: if <clinit> throws, wrap in ExceptionInInitializerError.
-            self.clinit_depth += 1;
-            let result = self.invoke_static(class_name, "<clinit>", "()V", vec![]);
-            self.clinit_depth -= 1;
-            if let Err(e) = result {
-                // Preserve the original exception object as the "cause" field.
-                let cause = self.pending_exception_mut().take();
-                let eiie = self.new_vm_exception_message("java/lang/ExceptionInInitializerError", e.clone());
-                if let Some(c) = cause {
-                    eiie.borrow_mut().fields.insert("cause".to_owned(), JValue::Ref(Some(c)));
-                }
-                *self.pending_exception_mut() = Some(eiie);
-                // Remove from clinit_done so subsequent uses hit the clinit_failed path.
-                self.clinit_done.remove(class_name);
-                self.clinit_failed.insert(class_name.to_owned());
-                // Return an error string that encodes the wrapped exception type so that
-                // find_exception_handler sees ExceptionInInitializerError, not the original cause.
-                #[cfg(target_arch = "wasm32")]
-                console_error(&format!("[clinit-fail] {class_name}: {e}"));
-                #[cfg(not(target_arch = "wasm32"))]
-                eprintln!("[clinit-fail] {class_name}: {e}");
-                return Err("java/lang/ExceptionInInitializerError".to_owned());
+        self.class_init.insert(class_name.to_owned(), ClassInit::InProgress);
+        // Step 7: a class initializes its superclass, then the superinterfaces
+        // that declare default methods. An interface initializes neither.
+        for supertype in self.supertypes_initialized_first(class_name) {
+            if let Err(e) = self.ensure_class_init(&supertype) {
+                self.class_init.insert(class_name.to_owned(), ClassInit::Failed);
+                return Err(e);
             }
         }
+        // Steps 9-12. <clinit> is not inherited: only this class's own runs.
+        let has_clinit = self.get_class(class_name).is_some_and(|cf| {
+            cf.methods.iter().any(|m| {
+                cf.constant_pool.utf8(m.name_index) == "<clinit>" && cf.constant_pool.utf8(m.descriptor_index) == "()V"
+            })
+        });
+        if has_clinit {
+            if let Err(e) = self.invoke_static(class_name, "<clinit>", "()V", vec![]) {
+                self.class_init.insert(class_name.to_owned(), ClassInit::Failed);
+                // An Error propagates as it is; any other exception is wrapped
+                // in an ExceptionInInitializerError.
+                let JValue::Ref(Some(thrown)) = self.take_or_create_exception(exception_class_of(&e), &e) else {
+                    unreachable!("take_or_create_exception returns an exception object")
+                };
+                let thrown_class = thrown.borrow().class_name.clone();
+                let error = if self.is_instance_of(&thrown_class, "java/lang/Error") {
+                    thrown
+                } else {
+                    let eiie = self.new_vm_exception("java/lang/ExceptionInInitializerError", None);
+                    eiie.borrow_mut().fields.insert("cause".to_owned(), JValue::Ref(Some(thrown)));
+                    eiie
+                };
+                let err = self.format_exception_ref(&error);
+                *self.pending_exception_mut() = Some(error);
+                return Err(err);
+            }
+        }
+        self.class_init.insert(class_name.to_owned(), ClassInit::Done);
         Ok(())
+    }
+
+    /// Whether `class_name` has been initialized successfully.
+    pub(in crate::interpreter) fn is_initialized(&self, class_name: &str) -> bool {
+        matches!(self.class_init.get(class_name), Some(ClassInit::Done))
+    }
+
+    /// The supertypes a class initializes before itself (JVMS §5.5 step 7):
+    /// its superclass, then every superinterface, direct or indirect, that
+    /// declares a non-abstract, non-static method, each interface after its
+    /// own superinterfaces. An interface has none.
+    fn supertypes_initialized_first(&mut self, class_name: &str) -> Vec<String> {
+        self.ensure_class_ready(class_name);
+        let Some(class) = self.get_class(class_name) else { return Vec::new() };
+        if class.access_flags & ACC_INTERFACE != 0 {
+            return Vec::new();
+        }
+        let mut supertypes = Vec::new();
+        if class.super_class != 0 {
+            supertypes.push(class.constant_pool.class_name(class.super_class).to_owned());
+        }
+        let interfaces: Vec<String> =
+            class.interfaces.iter().map(|&i| class.constant_pool.class_name(i).to_owned()).collect();
+        let mut with_defaults = Vec::new();
+        for interface in interfaces {
+            self.collect_interfaces_with_defaults(&interface, &mut with_defaults);
+        }
+        supertypes.extend(with_defaults);
+        supertypes
+    }
+
+    fn collect_interfaces_with_defaults(&mut self, interface: &str, out: &mut Vec<String>) {
+        if out.iter().any(|i| i == interface) {
+            return;
+        }
+        self.ensure_class_ready(interface);
+        let Some(class) = self.get_class(interface) else { return };
+        let supers: Vec<String> =
+            class.interfaces.iter().map(|&i| class.constant_pool.class_name(i).to_owned()).collect();
+        let declares_default = class.methods.iter().any(|m| m.access_flags & (ACC_ABSTRACT | ACC_STATIC) == 0);
+        for super_interface in supers {
+            self.collect_interfaces_with_defaults(&super_interface, out);
+        }
+        if declares_default && !out.iter().any(|i| i == interface) {
+            out.push(interface.to_owned());
+        }
     }
 
     /// Recursively create a multi-dimensional array for `multianewarray`.
