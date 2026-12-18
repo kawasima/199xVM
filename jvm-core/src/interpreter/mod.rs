@@ -25,6 +25,7 @@ type OwnedJarArchive = zip::ZipArchive<std::io::Cursor<Vec<u8>>>;
 
 const ACC_PUBLIC: u16 = 0x0001;
 const ACC_PRIVATE: u16 = 0x0002;
+const ACC_PROTECTED: u16 = 0x0004;
 const ACC_STATIC: u16 = 0x0008;
 const ACC_INTERFACE: u16 = 0x0200;
 const ACC_ABSTRACT: u16 = 0x0400;
@@ -2145,7 +2146,12 @@ impl Vm {
                 break;
             }
             if let Some(target) = self.declared_method(id, method_name, descriptor) {
-                return MethodLookup::Found(target);
+                // Selection (JVMS 5.4.6) only takes an instance method that can
+                // override; a private or static method of the same name and
+                // descriptor in a subclass is passed over.
+                if mode == MethodLookupMode::Resolve || !(target.is_static() || target.is_private()) {
+                    return MethodLookup::Found(target);
+                }
             }
             chain.push(id);
             current = self.superclass_id(id);
@@ -2165,6 +2171,44 @@ impl Vm {
             }
         }
         self.choose_superinterface_method_candidate(candidates, mode)
+    }
+
+    /// The run-time package of a class (JVMS 5.3): its defining loader and package name.
+    fn runtime_package(&self, class_id: ClassId) -> Option<(LoaderId, String)> {
+        let record = self.class_record(class_id)?;
+        let package = record.internal_name.rsplit_once('/').map_or("", |(package, _)| package);
+        Some((record.defining_loader, package.to_owned()))
+    }
+
+    /// Whether instance method `m_c` overrides `m_a` (JVMS 5.4.5); both have the
+    /// same name and descriptor and `m_c` is neither private nor static. A
+    /// package-private `m_a` is overridden only from its run-time package, or
+    /// through a method in between that overrides it and that `m_c` overrides.
+    pub(super) fn method_overrides(&mut self, m_c: &Method, m_a: &Method) -> bool {
+        if m_c.class_id == m_a.class_id || m_a.access_flags & (ACC_PUBLIC | ACC_PROTECTED) != 0 {
+            return true;
+        }
+        if self.runtime_package(m_c.class_id) == self.runtime_package(m_a.class_id) {
+            return true;
+        }
+        let mut current = self.superclass_id(m_c.class_id);
+        let mut seen = Vec::new();
+        while let Some(id) = current {
+            if id == m_a.class_id || seen.contains(&id) {
+                break;
+            }
+            seen.push(id);
+            if let Some(m_b) = self.declared_method(id, &m_a.name, &m_a.descriptor) {
+                if !m_b.is_static() && !m_b.is_private()
+                    && self.method_overrides(&m_b, m_a)
+                    && self.method_overrides(m_c, &m_b)
+                {
+                    return true;
+                }
+            }
+            current = self.superclass_id(id);
+        }
+        false
     }
 
     fn superclass_id(&mut self, class_id: ClassId) -> Option<ClassId> {

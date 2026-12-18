@@ -260,13 +260,27 @@ impl Vm {
         if resolved.is_private() || resolved.is_signature_polymorphic() {
             return Ok(Rc::clone(resolved));
         }
-        let lookup = self.lookup_method(
-            receiver_class_id,
-            &resolved.name,
-            &resolved.descriptor,
-            MethodLookupMode::Select,
-        );
-        match &*lookup {
+        let mut start = receiver_class_id;
+        loop {
+            let lookup = self.lookup_method(start, &resolved.name, &resolved.descriptor, MethodLookupMode::Select);
+            let found = match &*lookup {
+                MethodLookup::Found(method) => Rc::clone(method),
+                _ => return self.selection_failure(&lookup, resolved),
+            };
+            // A method that does not override the resolved one (a package-private
+            // method from another run-time package) is passed over (JVMS 5.4.6).
+            if self.method_overrides(&found, resolved) {
+                return Ok(found);
+            }
+            match self.superclass_id(found.class_id) {
+                Some(superclass) => start = superclass,
+                None => return Err(self.vm_error("java/lang/AbstractMethodError", resolved.signature())),
+            }
+        }
+    }
+
+    fn selection_failure(&mut self, lookup: &MethodLookup, resolved: &Rc<Method>) -> Result<Rc<Method>, String> {
+        match lookup {
             MethodLookup::Found(method) => Ok(Rc::clone(method)),
             MethodLookup::Conflict(candidates) => {
                 let owners: Vec<&str> = candidates.iter().map(|c| c.class_name.as_str()).collect();
@@ -415,7 +429,7 @@ impl Vm {
 mod tests {
     use crate::class_file::parse;
     use crate::heap::JValue;
-    use crate::interpreter::Vm;
+    use crate::interpreter::{Vm, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC};
 
     /// `RedefineTarget.value()` with its `iconst_1; ireturn` turned into `iconst_2; ireturn`.
     fn redefined_target(v1: &[u8]) -> Vec<u8> {
@@ -423,6 +437,31 @@ mod tests {
         let at = v2.windows(2).position(|w| w == [0x04, 0xac]).expect("iconst_1; ireturn");
         v2[at] = 0x05;
         v2
+    }
+
+    /// SelectCaller calls SelectBase.value() on a SelectSub, whose override is
+    /// given `access_flags` here, as a separately compiled class file could have.
+    fn select_with_sub_flags(access_flags: u16) -> JValue {
+        let mut sub = parse(include_bytes!("../../../test-classes/SelectSub.class")).unwrap();
+        let value = sub
+            .methods
+            .iter_mut()
+            .find(|m| sub.constant_pool.utf8(m.name_index) == "value")
+            .unwrap();
+        value.access_flags = access_flags;
+        let mut vm = Vm::new();
+        crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap());
+        vm.load_class(sub);
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap());
+        vm.invoke_static("SelectCaller", "call", "()I", vec![]).unwrap()
+    }
+
+    #[test]
+    fn selection_passes_over_private_and_static_methods_of_a_subclass() {
+        assert!(matches!(select_with_sub_flags(ACC_PUBLIC), JValue::Int(2)));
+        assert!(matches!(select_with_sub_flags(ACC_PRIVATE), JValue::Int(1)));
+        assert!(matches!(select_with_sub_flags(ACC_PUBLIC | ACC_STATIC), JValue::Int(1)));
     }
 
     #[test]
