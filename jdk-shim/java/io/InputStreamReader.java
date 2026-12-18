@@ -28,74 +28,150 @@ package java.io;
 import java.nio.charset.Charset;
 
 /**
- * An InputStreamReader is a bridge from byte streams to character streams.
+ * An InputStreamReader is a bridge from byte streams to character streams: It
+ * reads bytes and decodes them into characters using a specified {@link
+ * Charset charset}.  The charset that it uses
+ * may be specified by name or may be given explicitly, or the
+ * {@link Charset#defaultCharset() default charset} may be used.
  *
- * <p>199xVM shim: simplified — delegates to underlying InputStream
- * treating each byte as a Latin-1 character. For UTF-8 multibyte,
- * full CharsetDecoder support would be needed.
+ * <p> Each invocation of one of an InputStreamReader's read() methods may
+ * cause one or more bytes to be read from the underlying byte-input stream.
+ * To enable the efficient conversion of bytes to characters, more bytes may
+ * be read ahead from the underlying stream than are necessary to satisfy the
+ * current read operation.
+ *
+ * <p> For top efficiency, consider wrapping an InputStreamReader within a
+ * BufferedReader.  For example:
+ *
+ * {@snippet lang=java :
+ *     BufferedReader in = new BufferedReader(new InputStreamReader(anInputStream));
+ * }
+ *
+ * <P>To read from {@link System#in}, use the system property value
+ * {@link System##stdin.encoding stdin.encoding} as the {@code Charset}:
+ *
+ * {@snippet lang=java :
+ *     new InputStreamReader(System.in, System.getProperty("stdin.encoding"));
+ * }
+ *
+ * @see BufferedReader
+ * @see InputStream
+ * @see Charset
+ * @see System##stdin.encoding stdin.encoding
  *
  * @author      Mark Reinhold
  * @since       1.1
  */
+
 public class InputStreamReader extends Reader {
+    private final StreamDecoder sd;
 
-    private final InputStream in;
-    private final String charsetName;
-    private boolean closed = false;
-
+    /**
+     * Creates an InputStreamReader that uses the
+     * {@link Charset#defaultCharset() default charset}.
+     *
+     * @param  in   An InputStream
+     *
+     * @see Charset#defaultCharset()
+     */
+    @SuppressWarnings("this-escape")
     public InputStreamReader(InputStream in) {
         super(in);
-        this.in = in;
-        this.charsetName = Charset.defaultCharset().name();
+        Charset cs = Charset.defaultCharset();
+        sd = StreamDecoder.forInputStreamReader(in, this, cs);
     }
 
+    /**
+     * Creates an InputStreamReader that uses the named charset.
+     *
+     * @param  in
+     *         An InputStream
+     *
+     * @param  charsetName
+     *         The name of a supported {@link Charset charset}
+     *
+     * @throws     UnsupportedEncodingException
+     *             If the named charset is not supported
+     */
+    @SuppressWarnings("this-escape")
     public InputStreamReader(InputStream in, String charsetName)
-            throws UnsupportedEncodingException {
+        throws UnsupportedEncodingException
+    {
         super(in);
-        if (charsetName == null) throw new NullPointerException("charsetName");
-        this.in = in;
-        this.charsetName = charsetName;
+        if (charsetName == null)
+            throw new NullPointerException("charsetName");
+        sd = StreamDecoder.forInputStreamReader(in, this, charsetName);
     }
 
+    /**
+     * Creates an InputStreamReader that uses the given charset.
+     *
+     * @param  in       An InputStream
+     * @param  cs       A charset
+     *
+     * @since 1.4
+     */
+    @SuppressWarnings("this-escape")
     public InputStreamReader(InputStream in, Charset cs) {
         super(in);
-        this.in = in;
-        this.charsetName = cs.name();
+        if (cs == null)
+            throw new NullPointerException("charset");
+        sd = StreamDecoder.forInputStreamReader(in, this, cs);
     }
 
+    /**
+     * Returns the name of the character encoding being used by this stream.
+     *
+     * <p> If the encoding has an historical name then that name is returned;
+     * otherwise the encoding's canonical name is returned.
+     *
+     * <p> If this instance was created with the {@link
+     * #InputStreamReader(InputStream, String)} constructor then the returned
+     * name, being unique for the encoding, may differ from the name passed to
+     * the constructor. This method will return {@code null} if the
+     * stream has been closed.
+     * </p>
+     * @return The historical name of this encoding, or
+     *         {@code null} if the stream has been closed
+     *
+     * @see Charset
+     */
     public String getEncoding() {
-        return closed ? null : charsetName;
+        return sd.getEncoding();
     }
 
+    /**
+     * Reads a single character.
+     *
+     * @return The character read, or -1 if the end of the stream has been
+     *         reached
+     *
+     * @throws     IOException  If an I/O error occurs
+     */
     public int read() throws IOException {
-        if (closed) throw new IOException("Stream closed");
-        return in.read();
+        return sd.read();
     }
 
+    /**
+     * {@inheritDoc}
+     * @throws     IndexOutOfBoundsException  {@inheritDoc}
+     */
     public int read(char[] cbuf, int off, int len) throws IOException {
-        if (closed) throw new IOException("Stream closed");
-        if (len == 0) return 0;
-        int count = 0;
-        for (int i = 0; i < len; i++) {
-            // Block for the first char only, as Reader.read specifies.
-            if (i > 0 && in.available() <= 0) break;
-            int b = in.read();
-            if (b == -1) return count == 0 ? -1 : count;
-            cbuf[off + i] = (char) b;
-            count++;
-        }
-        return count;
+        return sd.read(cbuf, off, len);
     }
 
+    /**
+     * Tells whether this stream is ready to be read.  An InputStreamReader is
+     * ready if its input buffer is not empty, or if bytes are available to be
+     * read from the underlying byte stream.
+     *
+     * @throws     IOException  If an I/O error occurs
+     */
     public boolean ready() throws IOException {
-        if (closed) throw new IOException("Stream closed");
-        return in.available() > 0;
+        return sd.ready();
     }
 
     public void close() throws IOException {
-        if (!closed) {
-            closed = true;
-            in.close();
-        }
+        sd.close();
     }
 }

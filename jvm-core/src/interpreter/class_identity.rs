@@ -147,6 +147,15 @@ impl ClassIdentityRegistry {
         self.new_record(internal_name.into(), defining_loader, ClassKind::Class)
     }
 
+    /// Whether `class_id` is a hidden class: a class that its defining loader
+    /// does not know by its name.
+    pub(crate) fn is_hidden(&self, class_id: ClassId) -> bool {
+        self.class_records.get(&class_id).is_some_and(|record| {
+            record.kind == ClassKind::Class
+                && self.defined_classes.get(&(record.defining_loader, record.internal_name.clone())) != Some(&class_id)
+        })
+    }
+
     /// The class of the primitive type or `void` named `name` (`int`, ...).
     pub(crate) fn primitive_class(&mut self, name: &str) -> ClassId {
         if let Some(class_id) = self.primitive_classes.get(name) {
@@ -365,5 +374,7 @@ mod tests {
 
         assert_ne!(hidden, named);
         assert_eq!(registry.class_id_for_defined(LoaderId::SYSTEM, "pkg/Thing$$Lambda$1"), Some(named));
+        assert!(registry.is_hidden(hidden));
+        assert!(!registry.is_hidden(named));
     }
 }

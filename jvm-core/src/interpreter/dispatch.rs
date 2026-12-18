@@ -60,9 +60,8 @@ impl Vm {
         self.require_instance_method(&method, "invokespecial")?;
         let args = pop_args(frame, method.param_types.len());
         let this = pop_receiver(frame, "invokespecial", &method)?;
-        if method.name == "<init>" && method.class_name == "java/lang/String" {
-            let s = self.string_from_init_args(&method.descriptor, &args, &this);
-            this.borrow_mut().native = NativePayload::JavaString(s);
+        if method.class_name == "java/lang/String" && method.name == "<init>" && method.descriptor == "([CIILjava/lang/Void;)V" {
+            this.borrow_mut().native = NativePayload::JavaString(Self::string_from_chars(&args));
             return Ok(());
         }
         let invoked = self.invoke_method(&method, Some(this), args, method.returns_value)?;

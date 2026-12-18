@@ -43,13 +43,87 @@ public final class Class<T> implements Type {
 
     public native String getName();
 
-    static native Class<?> getPrimitiveClass(String name);
+    static native <T> Class<T> getPrimitiveClass(String name);
 
     public String getSimpleName() {
-        String n = getName();
-        int lastDot = n.lastIndexOf((int) '.');
-        return (lastDot >= 0) ? n.substring(lastDot + 1) : n;
+        if (isArray()) {
+            return getComponentType().getSimpleName().concat("[]");
+        }
+        String simpleName = getSimpleBinaryName();
+        if (simpleName == null) { // top level class
+            simpleName = getName();
+            simpleName = simpleName.substring(simpleName.lastIndexOf('.') + 1); // strip the package name
+        }
+        return simpleName;
     }
+
+    public String getCanonicalName() {
+        if (isArray()) {
+            String canonicalName = getComponentType().getCanonicalName();
+            if (canonicalName != null)
+                return canonicalName.concat("[]");
+            else
+                return null;
+        }
+        if (isHidden() || isLocalOrAnonymousClass())
+            return null;
+        Class<?> enclosingClass = getEnclosingClass();
+        if (enclosingClass == null) { // top level class
+            return getName();
+        } else {
+            String enclosingName = enclosingClass.getCanonicalName();
+            if (enclosingName == null)
+                return null;
+            String simpleName = getSimpleName();
+            return new StringBuilder(enclosingName.length() + simpleName.length() + 1)
+                    .append(enclosingName)
+                    .append('.')
+                    .append(simpleName)
+                    .toString();
+        }
+    }
+
+    public boolean isAnonymousClass() {
+        return !isArray() && isLocalOrAnonymousClass() &&
+                getSimpleBinaryName0() == null;
+    }
+
+    public boolean isLocalClass() {
+        return isLocalOrAnonymousClass() &&
+                (isArray() || getSimpleBinaryName0() != null);
+    }
+
+    public boolean isMemberClass() {
+        return !isLocalOrAnonymousClass() && getDeclaringClass0() != null;
+    }
+
+    private String getSimpleBinaryName() {
+        if (isTopLevelClass())
+            return null;
+        String name = getSimpleBinaryName0();
+        if (name == null) // anonymous class
+            return "";
+        return name;
+    }
+
+    private native String getSimpleBinaryName0();
+
+    private boolean isTopLevelClass() {
+        return !isLocalOrAnonymousClass() && getDeclaringClass0() == null;
+    }
+
+    private boolean isLocalOrAnonymousClass() {
+        // JVM Spec 4.7.7: A class must have an EnclosingMethod
+        // attribute if and only if it is a local class or an
+        // anonymous class.
+        return hasEnclosingMethodInfo();
+    }
+
+    private boolean hasEnclosingMethodInfo() {
+        return getEnclosingMethod0() != null;
+    }
+
+    private native Object[] getEnclosingMethod0();
 
     public String getPackageName() {
         Class<?> c = this;
@@ -69,6 +143,8 @@ public final class Class<T> implements Type {
     public native boolean isAssignableFrom(Class<?> cls);
 
     public native boolean isInterface();
+
+    public native boolean isHidden();
 
     public native int getModifiers();
 
@@ -97,22 +173,79 @@ public final class Class<T> implements Type {
 
     public native Class<?>[] getInterfaces();
 
-    public native Object[] getEnumConstants();
+    public T[] getEnumConstants() {
+        T[] values = getEnumConstantsShared();
+        return (values != null) ? values.clone() : null;
+    }
+
+    T[] getEnumConstantsShared() {
+        T[] constants = enumConstants;
+        if (constants == null) {
+            if (!isEnum()) return null;
+            try {
+                final Method values = getMethod("values");
+                values.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                T[] temporaryConstants = (T[])values.invoke(null);
+                enumConstants = constants = temporaryConstants;
+            }
+            // These can happen when users concoct enum-like classes
+            // that don't comply with the enum spec.
+            catch (java.lang.reflect.InvocationTargetException | NoSuchMethodException |
+                   IllegalAccessException | NullPointerException |
+                   ClassCastException ex) { return null; }
+        }
+        return constants;
+    }
+    private transient volatile T[] enumConstants;
+
+    java.util.Map<String, T> enumConstantDirectory() {
+        java.util.Map<String, T> directory = enumConstantDirectory;
+        if (directory == null) {
+            T[] universe = getEnumConstantsShared();
+            if (universe == null)
+                throw new IllegalArgumentException(
+                    getName() + " is not an enum class");
+            directory = java.util.HashMap.newHashMap(universe.length);
+            for (T constant : universe) {
+                directory.put(((Enum<?>)constant).name(), constant);
+            }
+            enumConstantDirectory = directory;
+        }
+        return directory;
+    }
+    private transient volatile java.util.Map<String, T> enumConstantDirectory;
 
     public Class<?> getEnclosingClass() {
-        return null;
+        // A local or anonymous class has an EnclosingMethod attribute
+        // (JVMS 4.7.7) whose class is the enclosing class; any other class
+        // is enclosed by the class it is a member of, if any.
+        Object[] enclosingInfo = getEnclosingMethod0();
+        if (enclosingInfo == null) {
+            return getDeclaringClass0();
+        }
+        Class<?> enclosingClass = (Class<?>) enclosingInfo[0];
+        if (enclosingClass == this || enclosingClass == null)
+            throw new InternalError("Malformed enclosing method information");
+        return enclosingClass;
     }
 
     public Class<?> getDeclaringClass() {
-        return null;
+        return getDeclaringClass0();
     }
+
+    private native Class<?> getDeclaringClass0();
 
     public native boolean isRecord();
 
     public native RecordComponent[] getRecordComponents();
 
     public boolean isEnum() {
-        return (getModifiers() & 0x4000) != 0;
+        // An enum must both directly extend java.lang.Enum and have
+        // the ENUM bit set; classes for specialized enum constants
+        // don't do the former.
+        return (this.getModifiers() & 0x4000) != 0 &&
+        this.getSuperclass() == java.lang.Enum.class;
     }
 
     public boolean isAnnotation() {
@@ -406,6 +539,17 @@ public final class Class<T> implements Type {
     }
 
     public String getTypeName() {
+        if (isArray()) {
+            try {
+                Class<?> cl = this;
+                int dimensions = 0;
+                do {
+                    dimensions++;
+                    cl = cl.getComponentType();
+                } while (cl.isArray());
+                return cl.getName().concat("[]".repeat(dimensions));
+            } catch (Throwable e) { /*FALLTHRU*/ }
+        }
         return getName();
     }
 
@@ -415,6 +559,7 @@ public final class Class<T> implements Type {
 
     @Override
     public String toString() {
-        return "class " + getName();
+        String kind = isInterface() ? "interface " : isPrimitive() ? "" : "class ";
+        return kind.concat(getName());
     }
 }

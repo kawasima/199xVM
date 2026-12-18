@@ -36,8 +36,7 @@ public final class Double extends Number implements Comparable<Double> {
     public static final double MIN_VALUE = 0x0.0000000000001P-1022; // 4.9E-324
     public static final int BYTES = 8;
     public static final int PRECISION = 53;
-    @SuppressWarnings("unchecked")
-    public static final Class<Double> TYPE = (Class<Double>) Class.getPrimitiveClass("double");
+    public static final Class<Double> TYPE = Class.getPrimitiveClass("double");
     private final double value;
 
     public Double(double value) { this.value = value; }

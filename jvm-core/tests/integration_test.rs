@@ -897,6 +897,42 @@ fn class_objects_model_primitive_and_array_kinds() {
 }
 
 #[test]
+fn new_threads_inherit_the_context_class_loader() {
+    let result = run_jar_test("ThreadContextClassLoaderTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "true,true,true,true,null,null");
+}
+
+#[test]
+fn lambda_sites_link_to_their_own_hidden_classes() {
+    let result = run_jar_test("LambdaLinkageTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "abother,true,true,true,true,CNFE,BootstrapMethodError");
+}
+
+// Expected values from JDK 25 (Unicode 16.0).
+#[test]
+fn character_properties_follow_unicode_data() {
+    let result = run_jar_test("UnicodeCharacterDataTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "24:-----33/33/-1/13 2:L--J-65/97/10/0 1:L--J-90/122/-1/0 9:-D--E53/53/5/3 12:--W--32/32/-1/12 2:L--J-201/233/-1/0 1:L--J-304/105/-1/0 3:L--J-452/454/-1/0 9:-D---1635/1635/3/6 13:--W--8232/8232/-1/12 5:L--J-12354/12354/-1/0 5:L--J-19968/19968/-1/0 1:L--J-65313/65345/10/0 1:L--J-119808/119808/-1/0 28:----E128512/128512/-1/13 5:L--J-131072/131072/-1/0 16:-----917505/917505/-1/9 18:-----983040/983040/-1/0 |true,true,false,true,true,true,true,2"
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn strings_readers_and_writers_code_with_their_charset() {
+    let result = run_jar_test("CharsetCodingTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "UTF-8=[97, -61, -87, -29, -127, -126, -16, -97, -104, -128]>61,e9,3042,d83d,de00 ISO-8859-1=[97, -23, 63, 63]>61,e9,3f,3f US-ASCII=[97, 63, 63, 63]>61,3f,3f,3f UTF-16=[-2, -1, 0, 97, 0, -23, 48, 66, -40, 61, -34, 0]>61,e9,3042,d83d,de00 UTF-16BE=[0, 97, 0, -23, 48, 66, -40, 61, -34, 0]>61,e9,3042,d83d,de00 UTF-16LE=[97, 0, -23, 0, 66, 48, 61, -40, 0, -34]>61,e9,3042,d83d,de00 |78,fffd,79,fffd|fffd,fffd|[63, 120]|4|sbsbuf|12353|true|SIOOBE|UEE|[-16, -97, -104, -128, -61, -87]|true|UTF8|true|e9,20,3042");
+}
+
+// Expected values from JDK 25.
+#[test]
+fn class_names_and_nesting_follow_inner_classes_attributes() {
+    let result = run_jar_test("ClassNestingTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "ClassNestingTest;ClassNestingTest;ClassNestingTest;class ClassNestingTest;-;-;---- | Member;ClassNestingTest.Member;ClassNestingTest$Member;class ClassNestingTest$Member;ClassNestingTest;ClassNestingTest;M--- | Shape;ClassNestingTest.Shape;ClassNestingTest$Shape;interface ClassNestingTest$Shape;ClassNestingTest;ClassNestingTest;M--- | Local;null;ClassNestingTest$1Local;class ClassNestingTest$1Local;ClassNestingTest;-;-L-- | ;null;ClassNestingTest$1;class ClassNestingTest$1;ClassNestingTest;-;--A- | Member[][];ClassNestingTest.Member[][];ClassNestingTest$Member[][];class [[LClassNestingTest$Member;;-;-;---- | int;int;int;int;-;-;---- | int[];int[];int[];class [I;-;-;---- | ;null;ClassNestingTest$Color$1;class ClassNestingTest$Color$1;Color;-;--A- | null,g,RED,2,null,No enum constant ClassNestingTest.Color.BLUE,Name is null");
+}
+
+#[test]
 fn pattern_switch_constant_and_enum_labels() {
     let result = run_jar_test("PatternSwitchLabelsTest", "run", "()Ljava/lang/String;");
     assert_eq!(result, "A,long,other,one,big,other,red,color,box,r,g");

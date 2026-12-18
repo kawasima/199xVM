@@ -241,6 +241,40 @@ impl super::Vm {
                 }
                 Some(JValue::Ref(Some(self.mirror(class_id))))
             }
+            ("java/io/FileOutputStream", "writeBytes", "([BIIZ)V") => {
+                // FileOutputStream checks the bounds and the descriptor.
+                let off = _args.get(1).map_or(0, JValue::as_int) as usize;
+                let len = _args.get(2).map_or(0, JValue::as_int) as usize;
+                let is_err = _args.get(3).map_or(0, JValue::as_int) != 0;
+                let bytes: Vec<u8> = match _args.first().and_then(JValue::as_ref) {
+                    Some(array) => match &array.borrow().native {
+                        NativePayload::ByteArray(bytes) => bytes[off..off + len].to_vec(),
+                        NativePayload::Array(values) => values[off..off + len].iter().map(|v| v.as_int() as u8).collect(),
+                        _ => Vec::new(),
+                    },
+                    None => Vec::new(),
+                };
+                self.write_printstream_bytes(is_err, &bytes);
+                Some(JValue::Void)
+            }
+            ("java/io/FileOutputStream", "flush0", "(Z)V") => {
+                let is_err = _args.first().map_or(0, JValue::as_int) != 0;
+                if matches!(if is_err { self.stderr_mode } else { self.stdout_mode }, super::StdioMode::Inherit) {
+                    self.flush_printstreams();
+                }
+                Some(JValue::Void)
+            }
+            ("java/lang/System", name @ ("setIn0" | "setOut0" | "setErr0"), _) => {
+                let field = match name {
+                    "setIn0" => "in",
+                    "setOut0" => "out",
+                    _ => "err",
+                };
+                if let Some(system) = self.system_class_id("java/lang/System") {
+                    self.set_static_field(system, field, _args.first().cloned().unwrap_or(JValue::Ref(None)));
+                }
+                Some(JValue::Void)
+            }
             ("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;") => {
                 let cl = self.get_or_create_system_classloader();
                 Some(JValue::Ref(Some(cl)))

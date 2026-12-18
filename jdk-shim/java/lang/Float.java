@@ -36,8 +36,7 @@ public final class Float extends Number implements Comparable<Float> {
     public static final float MIN_VALUE = 0x0.000002P-126f; // 1.4E-45f
     public static final int BYTES = 4;
     public static final int PRECISION = 24;
-    @SuppressWarnings("unchecked")
-    public static final Class<Float> TYPE = (Class<Float>) Class.getPrimitiveClass("float");
+    public static final Class<Float> TYPE = Class.getPrimitiveClass("float");
     private final float value;
 
     public Float(float value) { this.value = value; }

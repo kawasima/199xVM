@@ -230,8 +230,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      *
      * @since   1.1
      */
-    @SuppressWarnings("unchecked")
-    public static final Class<Character> TYPE = (Class<Character>) Class.getPrimitiveClass("char");
+    public static final Class<Character> TYPE = Class.getPrimitiveClass("char");
 
     /*
      * Normative general types
@@ -9266,7 +9265,6 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @return a {@code Character} instance representing {@code c}.
      * @since  1.5
      */
-
     public static Character valueOf(char c) {
         if (c <= 127) { // must cache
             return CharacterCache.cache[(int)c];
@@ -9279,7 +9277,6 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @return  the primitive {@code char} value represented by
      *          this object.
      */
-
     public char charValue() {
         return value;
     }
@@ -10170,7 +10167,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static boolean isLowerCase(int codePoint) {
-        return (codePoint >= 'a' && codePoint <= 'z') || (codePoint >= 0xFF41 && codePoint <= 0xFF5A);
+        return CharacterData.of(codePoint).isLowerCase(codePoint);
     }
 
     /**
@@ -10235,7 +10232,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static boolean isUpperCase(int codePoint) {
-        return (codePoint >= 'A' && codePoint <= 'Z') || (codePoint >= 0xFF21 && codePoint <= 0xFF3A);
+        return CharacterData.of(codePoint).isUpperCase(codePoint);
     }
 
     /**
@@ -10385,7 +10382,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static boolean isDigit(int codePoint) {
-        return codePoint >= '0' && codePoint <= '9';
+        return CharacterData.of(codePoint).isDigit(codePoint);
     }
 
     /**
@@ -10662,12 +10659,13 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.7
      */
     public static boolean isAlphabetic(int codePoint) {
-        return ((((1 << Character.UPPERCASE_LETTER) |
+        return (((((1 << Character.UPPERCASE_LETTER) |
             (1 << Character.LOWERCASE_LETTER) |
             (1 << Character.TITLECASE_LETTER) |
             (1 << Character.MODIFIER_LETTER) |
             (1 << Character.OTHER_LETTER) |
-            (1 << Character.LETTER_NUMBER)) >> getType(codePoint)) & 1) != 0;
+            (1 << Character.LETTER_NUMBER)) >> getType(codePoint)) & 1) != 0) ||
+            CharacterData.of(codePoint).isOtherAlphabetic(codePoint);
     }
 
     /**
@@ -10681,7 +10679,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.7
      */
     public static boolean isIdeographic(int codePoint) {
-        return codePoint >= 0x4E00 && codePoint <= 0x9FFF;
+        return CharacterData.of(codePoint).isIdeographic(codePoint);
     }
 
     /**
@@ -10743,7 +10741,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      */
     @SuppressWarnings("doclint:reference") // cross-module links
     public static boolean isJavaIdentifierStart(int codePoint) {
-        return isLetter(codePoint) || codePoint == '_' || codePoint == '$';
+        return CharacterData.of(codePoint).isJavaIdentifierStart(codePoint);
     }
 
     /**
@@ -10815,7 +10813,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      */
     @SuppressWarnings("doclint:reference") // cross-module links
     public static boolean isJavaIdentifierPart(int codePoint) {
-        return isLetterOrDigit(codePoint) || codePoint == '_' || codePoint == '$';
+        return CharacterData.of(codePoint).isJavaIdentifierPart(codePoint);
     }
 
     /**
@@ -10897,7 +10895,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static boolean isUnicodeIdentifierStart(int codePoint) {
-        return isLetter(codePoint);
+        return CharacterData.of(codePoint).isUnicodeIdentifierStart(codePoint);
     }
 
     /**
@@ -10998,7 +10996,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static boolean isUnicodeIdentifierPart(int codePoint) {
-        return isLetterOrDigit(codePoint) || codePoint == '_';
+        return CharacterData.of(codePoint).isUnicodeIdentifierPart(codePoint);
     }
 
     /**
@@ -11063,7 +11061,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static boolean isIdentifierIgnorable(int codePoint) {
-        return (codePoint >= 0x0000 && codePoint <= 0x0008) || (codePoint >= 0x000E && codePoint <= 0x001B) || (codePoint >= 0x007F && codePoint <= 0x009F);
+        return CharacterData.of(codePoint).isIdentifierIgnorable(codePoint);
     }
 
     /**
@@ -11081,7 +11079,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   21
      */
     public static boolean isEmoji(int codePoint) {
-        return false;
+        return CharacterData.of(codePoint).isEmoji(codePoint);
     }
 
     /**
@@ -11100,7 +11098,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   21
      */
     public static boolean isEmojiPresentation(int codePoint) {
-        return false;
+        return CharacterData.of(codePoint).isEmojiPresentation(codePoint);
     }
 
     /**
@@ -11119,7 +11117,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   21
      */
     public static boolean isEmojiModifier(int codePoint) {
-        return false;
+        return CharacterData.of(codePoint).isEmojiModifier(codePoint);
     }
 
     /**
@@ -11138,7 +11136,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   21
      */
     public static boolean isEmojiModifierBase(int codePoint) {
-        return false;
+        return CharacterData.of(codePoint).isEmojiModifierBase(codePoint);
     }
 
     /**
@@ -11157,7 +11155,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   21
      */
     public static boolean isEmojiComponent(int codePoint) {
-        return false;
+        return CharacterData.of(codePoint).isEmojiComponent(codePoint);
     }
 
     /**
@@ -11176,7 +11174,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   21
      */
     public static boolean isExtendedPictographic(int codePoint) {
-        return false;
+        return CharacterData.of(codePoint).isExtendedPictographic(codePoint);
     }
 
     /**
@@ -11236,9 +11234,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static int toLowerCase(int codePoint) {
-        if (codePoint >= 'A' && codePoint <= 'Z') return codePoint + 32;
-        if (codePoint >= 0xFF21 && codePoint <= 0xFF3A) return codePoint + 32;
-        return codePoint;
+        return CharacterData.of(codePoint).toLowerCase(codePoint);
     }
 
     /**
@@ -11298,9 +11294,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static int toUpperCase(int codePoint) {
-        if (codePoint >= 'a' && codePoint <= 'z') return codePoint - 32;
-        if (codePoint >= 0xFF41 && codePoint <= 0xFF5A) return codePoint - 32;
-        return codePoint;
+        return CharacterData.of(codePoint).toUpperCase(codePoint);
     }
 
     /**
@@ -11359,7 +11353,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static int toTitleCase(int codePoint) {
-        return toUpperCase(codePoint);
+        return CharacterData.of(codePoint).toTitleCase(codePoint);
     }
 
     /**
@@ -11465,15 +11459,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static int digit(int codePoint, int radix) {
-        int val;
-        if (codePoint >= '0' && codePoint <= '9') val = codePoint - '0';
-        else if (codePoint >= 'a' && codePoint <= 'z') val = codePoint - 'a' + 10;
-        else if (codePoint >= 'A' && codePoint <= 'Z') val = codePoint - 'A' + 10;
-        else if (codePoint >= 0xFF10 && codePoint <= 0xFF19) val = codePoint - 0xFF10;
-        else if (codePoint >= 0xFF41 && codePoint <= 0xFF5A) val = codePoint - 0xFF41 + 10;
-        else if (codePoint >= 0xFF21 && codePoint <= 0xFF3A) val = codePoint - 0xFF21 + 10;
-        else return -1;
-        return (radix >= MIN_RADIX && radix <= MAX_RADIX && val < radix) ? val : -1;
+        return CharacterData.of(codePoint).digit(codePoint, radix);
     }
 
     /**
@@ -11546,7 +11532,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static int getNumericValue(int codePoint) {
-        return digit(codePoint, 10) >= 0 ? digit(codePoint, 10) : -1;
+        return CharacterData.of(codePoint).getNumericValue(codePoint);
     }
 
     /**
@@ -11708,7 +11694,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static boolean isWhitespace(int codePoint) {
-        return codePoint == ' ' || codePoint == '\t' || codePoint == '\n' || codePoint == '\r' || codePoint == '\f' || codePoint == 0x1C || codePoint == 0x1D || codePoint == 0x1E || codePoint == 0x1F;
+        return CharacterData.of(codePoint).isWhitespace(codePoint);
     }
 
     /**
@@ -11841,57 +11827,9 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @see     Character#UNASSIGNED UNASSIGNED
      * @see     Character#UPPERCASE_LETTER UPPERCASE_LETTER
      * @since   1.5
-     *
-     * <p><b>Shim note:</b> This implementation covers ASCII, Latin-1 Supplement,
-     * Latin Extended-A/B, Greek, Cyrillic, CJK Unified Ideographs, Hiragana,
-     * Katakana, Hangul syllables, and fullwidth forms. Characters outside these
-     * ranges return {@link #UNASSIGNED}.
      */
     public static int getType(int codePoint) {
-        // ASCII
-        if (codePoint >= 'a' && codePoint <= 'z') return LOWERCASE_LETTER;
-        if (codePoint >= 'A' && codePoint <= 'Z') return UPPERCASE_LETTER;
-        if (codePoint >= '0' && codePoint <= '9') return DECIMAL_DIGIT_NUMBER;
-        if (codePoint == ' ') return SPACE_SEPARATOR;
-        if (codePoint >= 0x0000 && codePoint <= 0x001F) return CONTROL;
-        if (codePoint >= 0x007F && codePoint <= 0x009F) return CONTROL;
-        // Latin-1 Supplement uppercase (À–Ö, Ø–Þ)
-        if ((codePoint >= 0x00C0 && codePoint <= 0x00D6) ||
-            (codePoint >= 0x00D8 && codePoint <= 0x00DE)) return UPPERCASE_LETTER;
-        // Latin-1 Supplement lowercase (à–ö, ø–ÿ) + ß
-        if (codePoint == 0x00DF ||
-            (codePoint >= 0x00E0 && codePoint <= 0x00F6) ||
-            (codePoint >= 0x00F8 && codePoint <= 0x00FF)) return LOWERCASE_LETTER;
-        // Latin Extended-A/B (U+0100–U+024F): alternating upper/lower pairs
-        if (codePoint >= 0x0100 && codePoint <= 0x024F) {
-            if (codePoint == 0x0131 || codePoint == 0x0138 || codePoint == 0x0149 ||
-                codePoint == 0x017F) return LOWERCASE_LETTER;
-            return (codePoint & 1) == 0 ? UPPERCASE_LETTER : LOWERCASE_LETTER;
-        }
-        // Greek and Coptic uppercase (Α–Ω)
-        if (codePoint >= 0x0391 && codePoint <= 0x03A9) return UPPERCASE_LETTER;
-        // Greek lowercase (α–ω)
-        if (codePoint >= 0x03B1 && codePoint <= 0x03C9) return LOWERCASE_LETTER;
-        // Cyrillic uppercase (А–Я)
-        if (codePoint >= 0x0410 && codePoint <= 0x042F) return UPPERCASE_LETTER;
-        // Cyrillic lowercase (а–я + ё)
-        if (codePoint >= 0x0430 && codePoint <= 0x044F) return LOWERCASE_LETTER;
-        if (codePoint == 0x0451) return LOWERCASE_LETTER;
-        // CJK Unified Ideographs
-        if (codePoint >= 0x4E00 && codePoint <= 0x9FFF) return OTHER_LETTER;
-        if (codePoint >= 0x3400 && codePoint <= 0x4DBF) return OTHER_LETTER;
-        if (codePoint >= 0xF900 && codePoint <= 0xFAFF) return OTHER_LETTER;
-        // Hiragana / Katakana
-        if (codePoint >= 0x3041 && codePoint <= 0x3096) return OTHER_LETTER;
-        if (codePoint >= 0x30A1 && codePoint <= 0x30FA) return OTHER_LETTER;
-        // Hangul syllables
-        if (codePoint >= 0xAC00 && codePoint <= 0xD7A3) return OTHER_LETTER;
-        // Fullwidth digits (０–９)
-        if (codePoint >= 0xFF10 && codePoint <= 0xFF19) return DECIMAL_DIGIT_NUMBER;
-        // Fullwidth Latin uppercase (Ａ–Ｚ) / lowercase (ａ–ｚ)
-        if (codePoint >= 0xFF21 && codePoint <= 0xFF3A) return UPPERCASE_LETTER;
-        if (codePoint >= 0xFF41 && codePoint <= 0xFF5A) return LOWERCASE_LETTER;
-        return UNASSIGNED;
+        return CharacterData.of(codePoint).getType(codePoint);
     }
 
     /**
@@ -12014,7 +11952,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since    1.5
      */
     public static byte getDirectionality(int codePoint) {
-        return DIRECTIONALITY_UNDEFINED;
+        return CharacterData.of(codePoint).getDirectionality(codePoint);
     }
 
     /**
@@ -12056,7 +11994,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      * @since   1.5
      */
     public static boolean isMirrored(int codePoint) {
-        return false;
+        return CharacterData.of(codePoint).isMirrored(codePoint);
     }
 
     /**
@@ -12111,7 +12049,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      */
     static int toUpperCaseEx(int codePoint) {
         assert isValidCodePoint(codePoint);
-        return toUpperCase(codePoint);
+        return CharacterData.of(codePoint).toUpperCaseEx(codePoint);
     }
 
     /**
@@ -12128,7 +12066,7 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
     static char[] toUpperCaseCharArray(int codePoint) {
         // As of Unicode 6.0, 1:M uppercasings only happen in the BMP.
         assert isBmpCodePoint(codePoint);
-        return null;
+        return CharacterData.of(codePoint).toUpperCaseCharArray(codePoint);
     }
 
     /**
@@ -12156,7 +12094,6 @@ class Character implements java.io.Serializable, Comparable<Character>, Constabl
      *     the bytes in the specified {@code char} value.
      * @since 1.5
      */
-
     public static char reverseBytes(char ch) {
         return (char) (((ch & 0xFF00) >> 8) | (ch << 8));
     }

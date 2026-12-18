@@ -61,7 +61,8 @@ public class Thread implements Runnable {
     private int priority = NORM_PRIORITY;
     private boolean daemon;
     private Runnable target;
-    private ClassLoader contextClassLoader;
+    // The VM sets the main thread's to the system class loader.
+    private volatile ClassLoader contextClassLoader;
     // null only for the main thread, whose object the VM makes without a constructor
     private ThreadGroup group;
 
@@ -135,6 +136,10 @@ public class Thread implements Runnable {
             if (parentMap != null && parentMap.size() > 0) {
                 this.inheritableThreadLocals = ThreadLocal.createInheritedMap(parentMap);
             }
+            this.contextClassLoader = parent.getContextClassLoader();
+        } else {
+            // default CCL to the system class loader when not inheriting
+            this.contextClassLoader = ClassLoader.getSystemClassLoader();
         }
     }
 
@@ -325,12 +330,12 @@ public class Thread implements Runnable {
         }
     }
 
-    public final ClassLoader getContextClassLoader() {
-        return contextClassLoader != null ? contextClassLoader : ClassLoader.getSystemClassLoader();
+    public ClassLoader getContextClassLoader() {
+        return contextClassLoader;
     }
 
     public void setContextClassLoader(ClassLoader cl) {
-        this.contextClassLoader = cl;
+        contextClassLoader = cl;
     }
 
     public static boolean interrupted() {

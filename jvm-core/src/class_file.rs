@@ -10,23 +10,9 @@ use crate::interpreter::cp_cache::{self, CpCache};
 /// Magic number that starts every `.class` file.
 const MAGIC: u32 = 0xCAFE_BABE;
 
-fn utf16_units_to_string(utf16: &[u16]) -> Result<String, String> {
-    let mut out = String::new();
-    for decoded in std::char::decode_utf16(utf16.iter().copied()) {
-        match decoded {
-            Ok(ch) => out.push(ch),
-            Err(err) => {
-                return Err(format!(
-                    "Modified UTF-8 contains unpaired surrogate: 0x{:04X}",
-                    err.unpaired_surrogate()
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn decode_modified_utf8(bytes: &[u8]) -> Result<String, String> {
+/// The UTF-16 code units of a Modified UTF-8 byte sequence (JVMS 4.4.7),
+/// which may hold unpaired surrogates.
+fn decode_modified_utf8(bytes: &[u8]) -> Result<Vec<u16>, String> {
     let mut utf16 = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
@@ -70,7 +56,7 @@ fn decode_modified_utf8(bytes: &[u8]) -> Result<String, String> {
         }
         return Err(format!("Unsupported Modified UTF-8 leading byte: 0x{b0:02X}"));
     }
-    utf16_units_to_string(&utf16)
+    Ok(utf16)
 }
 
 /// A parsed Java class file.
@@ -164,6 +150,9 @@ pub enum ConstantPoolEntry {
     /// Placeholder for the second slot of Long/Double (spec §4.4.5).
     Placeholder,
     Utf8(String),
+    /// A CONSTANT_Utf8 whose characters are not valid UTF-16: a string
+    /// constant with an unpaired surrogate. It names no class or member.
+    Utf16(Rc<[u16]>),
     Integer(i32),
     Float(f32),
     Long(i64),
@@ -462,7 +451,7 @@ pub fn parse_class_name(data: &[u8]) -> Option<String> {
 
     // Decode only the single target Utf8 entry.
     let (start, len) = utf8_spans[name_index]?;
-    decode_modified_utf8(&data[start..start + len]).ok()
+    decode_modified_utf8(&data[start..start + len]).ok().and_then(|units| String::from_utf16(&units).ok())
 }
 
 /// Parse a `.class` file from raw bytes.
@@ -549,9 +538,11 @@ fn parse_constant_pool(r: &mut Reader, count: u16) -> Result<ConstantPool, Strin
             1 => {
                 let length = r.u16() as usize;
                 let bytes = r.bytes(length);
-                // Modified UTF-8 — for ASCII-heavy Java class names this is fine.
-                let s = decode_modified_utf8(&bytes)?;
-                ConstantPoolEntry::Utf8(s)
+                let units = decode_modified_utf8(&bytes)?;
+                match String::from_utf16(&units) {
+                    Ok(s) => ConstantPoolEntry::Utf8(s),
+                    Err(_) => ConstantPoolEntry::Utf16(units.into()),
+                }
             }
             3 => ConstantPoolEntry::Integer(r.i32()),
             4 => ConstantPoolEntry::Float(r.f32()),
@@ -861,13 +852,13 @@ mod tests {
     #[test]
     fn test_decode_modified_utf8_supplementary_scalar() {
         let bytes = [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80];
-        assert_eq!(decode_modified_utf8(&bytes).as_deref(), Ok("😀"));
+        assert_eq!(decode_modified_utf8(&bytes), Ok("😀".encode_utf16().collect()));
     }
 
+    // JVMS 4.4.7: a string constant may hold an unpaired surrogate.
     #[test]
-    fn test_decode_modified_utf8_rejects_unpaired_surrogate() {
-        let bytes = [0xED, 0xA0, 0xBD];
-        let err = decode_modified_utf8(&bytes).expect_err("must reject lone surrogate");
-        assert!(err.contains("unpaired surrogate"), "unexpected error: {err}");
+    fn test_decode_modified_utf8_keeps_unpaired_surrogate() {
+        let bytes = [0xED, 0xA0, 0xBD, b'x'];
+        assert_eq!(decode_modified_utf8(&bytes), Ok(vec![0xD83D, u16::from(b'x')]));
     }
 }

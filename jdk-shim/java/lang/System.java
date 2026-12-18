@@ -25,17 +25,48 @@
 
 package java.lang;
 
+import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.io.ProcessPipeInputStream;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.Properties;
 
 public final class System {
-    // These are resolved natively by the VM (resolve_static_field).
-    public static PrintStream out;
-    public static PrintStream err;
-    public static InputStream in;
-
     private static Properties props;
+
+    // The standard streams, made as System.initPhase1 makes them in JDK 25,
+    // without its BufferedOutputStream: the VM keeps what is written until
+    // a line ends or the stream is flushed. The VM implements only the file
+    // descriptors under them.
+    public static final InputStream in = new ProcessPipeInputStream();
+    public static final PrintStream out = newPrintStream(FileDescriptor.out, "stdout.encoding");
+    public static final PrintStream err = newPrintStream(FileDescriptor.err, "stderr.encoding");
+
+    private static PrintStream newPrintStream(FileDescriptor fd, String encodingProperty) {
+        String enc = getProperty(encodingProperty);
+        Charset cs = enc != null ? Charset.forName(enc, StandardCharsets.UTF_8) : Charset.defaultCharset();
+        return new PrintStream(new FileOutputStream(fd), true, cs);
+    }
+
+    public static void setIn(InputStream in) {
+        setIn0(in);
+    }
+
+    public static void setOut(PrintStream out) {
+        setOut0(out);
+    }
+
+    public static void setErr(PrintStream err) {
+        setErr0(err);
+    }
+
+    // The fields are final, as in JDK 25: the VM sets them.
+    private static native void setIn0(InputStream in);
+    private static native void setOut0(PrintStream out);
+    private static native void setErr0(PrintStream err);
 
     private System() {}
 

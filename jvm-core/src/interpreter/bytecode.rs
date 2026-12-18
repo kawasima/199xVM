@@ -992,11 +992,7 @@ impl Vm {
             ConstantPoolEntry::Long(v) => frame.stack.push(JValue::Long(*v)),
             ConstantPoolEntry::Double(v) => frame.stack.push(JValue::Double(*v)),
             ConstantPoolEntry::String { string_index } => {
-                let s: &str = match &cp[*string_index as usize] {
-                    ConstantPoolEntry::Utf8(s) => s.as_str(),
-                    _ => "",
-                };
-                let obj = self.intern_string(s);
+                let obj = self.string_constant(cp, *string_index)?;
                 frame.stack.push(JValue::Ref(Some(obj)));
             }
             ConstantPoolEntry::Class { .. } => {
@@ -1014,35 +1010,9 @@ impl Vm {
     }
 
     fn read_static_field_target(&mut self, target: &ResolvedFieldTarget) -> JValue {
-        if let Some(v) = self.static_field(target.owner_class_id, &target.name).cloned() {
-            if target.owner_class == "java/lang/System" && target.name == "in" {
-                if let Some(r) = v.as_ref() {
-                    self.system_stdin = Some(r.clone());
-                }
-            }
-            return v;
-        }
-
-        match (target.owner_class.as_str(), target.name.as_str()) {
-            ("java/lang/System", "out") => {
-                let v = JValue::Ref(Some(JObject::new_print_stream(false)));
-                self.write_static_field_target(target, v.clone());
-                v
-            }
-            ("java/lang/System", "err") => {
-                let v = JValue::Ref(Some(JObject::new_print_stream(true)));
-                self.write_static_field_target(target, v.clone());
-                v
-            }
-            ("java/lang/System", "in") => {
-                let stdin = JObject::new_process_pipe_input_stream();
-                let v = JValue::Ref(Some(stdin.clone()));
-                self.system_stdin = Some(stdin);
-                self.write_static_field_target(target, v.clone());
-                v
-            }
-            _ => default_value_for_descriptor(&target.descriptor),
-        }
+        self.static_field(target.owner_class_id, &target.name)
+            .cloned()
+            .unwrap_or_else(|| default_value_for_descriptor(&target.descriptor))
     }
 
     fn write_static_field_target(&mut self, target: &ResolvedFieldTarget, value: JValue) {

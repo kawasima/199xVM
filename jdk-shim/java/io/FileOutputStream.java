@@ -47,18 +47,54 @@ public class FileOutputStream extends OutputStream {
         throw new FileNotFoundException("199xVM: no filesystem — " + file.getPath());
     }
 
+    // The descriptor of a stream made from one: the VM writes to standard
+    // output and standard error; there is no file system.
+    private FileDescriptor fd;
+
     public FileOutputStream(FileDescriptor fdObj) {
-        // Allow construction with fd for stdout/stderr
+        if (fdObj == null) {
+            throw new NullPointerException();
+        }
+        this.fd = fdObj;
+    }
+
+    public final FileDescriptor getFD() throws IOException {
+        if (fd != null) {
+            return fd;
+        }
+        throw new IOException();
     }
 
     public void write(int b) throws IOException {
-        throw new IOException("199xVM: FileOutputStream not supported");
+        write(new byte[] { (byte) b }, 0, 1);
+    }
+
+    public void write(byte[] b) throws IOException {
+        write(b, 0, b.length);
     }
 
     public void write(byte[] b, int off, int len) throws IOException {
-        throw new IOException("199xVM: FileOutputStream not supported");
+        java.util.Objects.checkFromIndexSize(off, len, b.length);
+        if (fd != FileDescriptor.out && fd != FileDescriptor.err) {
+            throw new IOException("Bad file descriptor");
+        }
+        writeBytes(b, off, len, fd == FileDescriptor.err);
     }
 
+    /** Writes to standard output, or standard error when {@code err}. */
+    private static native void writeBytes(byte[] b, int off, int len, boolean err);
+
+    /**
+     * The VM passes standard output and standard error to its host a line at
+     * a time; flushing passes on a partial line.
+     */
+    public void flush() throws IOException {
+        if (fd == FileDescriptor.out || fd == FileDescriptor.err) {
+            flush0(fd == FileDescriptor.err);
+        }
+    }
+
+    private static native void flush0(boolean err);
+
     public void close() throws IOException {}
-    public void flush() throws IOException {}
 }

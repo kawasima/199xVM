@@ -28,8 +28,7 @@ package java.lang;
 public final class Byte extends Number implements Comparable<Byte> {
     public static final int SIZE = 8;
     public static final int BYTES = 1;
-    @SuppressWarnings("unchecked")
-    public static final Class<Byte> TYPE = (Class<Byte>) Class.getPrimitiveClass("byte");
+    public static final Class<Byte> TYPE = Class.getPrimitiveClass("byte");
     private final byte value;
     public Byte(byte value) { this.value = value; }
     public static Byte valueOf(byte b) { return new Byte(b); }

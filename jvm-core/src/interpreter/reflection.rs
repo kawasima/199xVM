@@ -1,4 +1,6 @@
-use crate::class_file::Attribute;
+use std::rc::Rc;
+
+use crate::class_file::{Attribute, ConstantPoolEntry, InnerClassEntry};
 use crate::heap::{JObject, JRef, JValue, NativePayload};
 
 use super::class_identity::ClassId;
@@ -242,5 +244,116 @@ impl Vm {
             Some(attrs) => self.parse_runtime_visible_annotations(&attrs, &cp, owner),
             None => Vec::new(),
         }
+    }
+
+    /// The InnerClasses entry (JVMS 4.7.6) of a class's own class file that
+    /// describes the class itself, with that class file's constant pool;
+    /// `None` for a top-level class, an array class or a primitive type.
+    fn own_inner_class_entry(&mut self, class_id: ClassId) -> Option<(Rc<Vec<ConstantPoolEntry>>, InnerClassEntry)> {
+        let cf = self.resolve_class_by_id(class_id)?;
+        let own_name = cf.constant_pool.class_name(cf.this_class);
+        let entry = cf.attributes.iter().find_map(|attr| match attr {
+            Attribute::InnerClasses(entries) => entries
+                .iter()
+                .find(|e| cf.constant_pool.class_name(e.inner_class_info_index) == own_name)
+                .cloned(),
+            _ => None,
+        })?;
+        Some((Rc::clone(&cf.constant_pool.entries), entry))
+    }
+
+    /// `Class.getDeclaringClass0` (HotSpot `JVM_GetDeclaringClass`): the
+    /// class of which this class is a member, resolved from its own
+    /// InnerClasses entry; the outer class must list it the same way.
+    pub(super) fn declaring_class(&mut self, class_id: ClassId) -> Result<Option<ClassId>, String> {
+        let Some((cp, entry)) = self.own_inner_class_entry(class_id) else {
+            return Ok(None);
+        };
+        if entry.outer_class_info_index == 0 {
+            return Ok(None);
+        }
+        let outer = self.resolve_symbolic_class(class_id, &cp, entry.outer_class_info_index)?;
+        let agrees = self
+            .own_inner_class_listing(outer, class_id)
+            .is_some_and(|listed_outer| listed_outer == Some(outer));
+        if !agrees {
+            let outer_name = self.class_record(outer).map(|r| r.binary_name.clone()).unwrap_or_default();
+            let inner_name = self.class_record(class_id).map(|r| r.binary_name.clone()).unwrap_or_default();
+            return Err(self.vm_error(
+                "java/lang/IncompatibleClassChangeError",
+                format!("{outer_name} and {inner_name} disagree on InnerClasses attribute"),
+            ));
+        }
+        Ok(Some(outer))
+    }
+
+    /// The outer class that `outer`'s InnerClasses attribute gives for
+    /// `inner` (HotSpot `Reflection::check_for_inner_class`): `None` when it
+    /// does not list `inner`.
+    fn own_inner_class_listing(&mut self, outer: ClassId, inner: ClassId) -> Option<Option<ClassId>> {
+        let inner_name = self.class_record(inner)?.internal_name.clone();
+        let (cp, entries) = {
+            let cf = self.resolve_class_by_id(outer)?;
+            let entries: Vec<InnerClassEntry> = cf
+                .attributes
+                .iter()
+                .filter_map(|attr| match attr {
+                    Attribute::InnerClasses(entries) => Some(entries.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|e| cf.constant_pool.class_name(e.inner_class_info_index) == inner_name)
+                .collect();
+            (Rc::clone(&cf.constant_pool.entries), entries)
+        };
+        let entry = entries.into_iter().next()?;
+        if entry.outer_class_info_index == 0 {
+            return Some(None);
+        }
+        Some(self.resolve_symbolic_class(outer, &cp, entry.outer_class_info_index).ok())
+    }
+
+    /// `Class.getSimpleBinaryName0` (HotSpot `JVM_GetSimpleBinaryName`): the
+    /// simple name in the class's own InnerClasses entry; null for a
+    /// top-level or an anonymous class.
+    pub(super) fn simple_binary_name(&mut self, class_id: ClassId) -> Option<String> {
+        let (cp, entry) = self.own_inner_class_entry(class_id)?;
+        match cp.get(entry.inner_name_index as usize) {
+            Some(ConstantPoolEntry::Utf8(name)) if entry.inner_name_index != 0 => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// `Class.getEnclosingMethod0` (HotSpot `JVM_GetEnclosingMethodInfo`):
+    /// for a local or anonymous class, its EnclosingMethod attribute as
+    /// `[enclosing class, method name or null, descriptor or null]`.
+    pub(super) fn enclosing_method_info(&mut self, class_id: ClassId) -> Result<Option<JRef>, String> {
+        let Some((cp, class_index, method_index)) = self.resolve_class_by_id(class_id).and_then(|cf| {
+            cf.attributes.iter().find_map(|attr| match attr {
+                Attribute::EnclosingMethod { class_index, method_index } => {
+                    Some((Rc::clone(&cf.constant_pool.entries), *class_index, *method_index))
+                }
+                _ => None,
+            })
+        }) else {
+            return Ok(None);
+        };
+        let enclosing = self.resolve_symbolic_class(class_id, &cp, class_index)?;
+        let (name, descriptor) = match cp.get(method_index as usize) {
+            Some(ConstantPoolEntry::NameAndType { name_index, descriptor_index }) if method_index != 0 => {
+                let utf8 = |i: u16| match cp.get(i as usize) {
+                    Some(ConstantPoolEntry::Utf8(s)) => Some(JObject::new_string(s.clone())),
+                    _ => None,
+                };
+                (utf8(*name_index), utf8(*descriptor_index))
+            }
+            _ => (None, None),
+        };
+        let object = self
+            .system_class_id("java/lang/Object")
+            .ok_or_else(|| self.vm_error("java/lang/NoClassDefFoundError", "java.lang.Object".to_owned()))?;
+        let array_class = self.array_class_of(object);
+        let values = vec![JValue::Ref(Some(self.mirror(enclosing))), JValue::Ref(name), JValue::Ref(descriptor)];
+        self.new_array_for_class_id(array_class, values).map(Some)
     }
 }

@@ -288,6 +288,10 @@ enum ClassInit {
 struct ClassRuntimeState {
     init: Option<ClassInit>,
     static_fields: HashMap<String, JValue>,
+    /// How many instance fields the class and its superclasses declare,
+    /// counted at the first instantiation: a new object's field map is
+    /// allocated with room for them.
+    instance_field_count: Option<usize>,
 }
 
 /// The direct supertypes of a class, resolved when the class was loaded
@@ -970,12 +974,14 @@ impl Vm {
         }
         // Use tid=0 to avoid collision with Thread.nextId which starts at 1.
         let obj = JObject::new("java/lang/Thread");
+        let system_loader = self.get_or_create_system_classloader();
         {
             let mut b = obj.borrow_mut();
             b.fields.insert("tid".to_owned(), JValue::Int(0));
             b.fields.insert("name".to_owned(), JValue::Ref(Some(self.intern_string("main"))));
             b.fields.insert("priority".to_owned(), JValue::Int(5));
             b.fields.insert("daemon".to_owned(), JValue::Int(0));
+            b.fields.insert("contextClassLoader".to_owned(), JValue::Ref(Some(system_loader)));
         }
         if let Some(main) = self.scheduler.thread_mut(0) {
             main.thread_object = Some(Rc::clone(&obj));
@@ -1357,6 +1363,16 @@ impl Vm {
     /// Intern a Java string (returns same `JRef` for equal UTF-16 content).
     pub fn intern_string(&mut self, s: impl Into<String>) -> JRef {
         self.intern_string_value(JavaStringValue::new(s))
+    }
+
+    /// The interned string of the CONSTANT_Utf8 at `index`, which a
+    /// CONSTANT_String refers to; it may hold unpaired surrogates.
+    pub(crate) fn string_constant(&mut self, cp: &[ConstantPoolEntry], index: u16) -> Result<JRef, String> {
+        match cp.get(index as usize) {
+            Some(ConstantPoolEntry::Utf8(s)) => Ok(self.intern_string(s.as_str())),
+            Some(ConstantPoolEntry::Utf16(units)) => Ok(self.intern_string_utf16(units.to_vec())),
+            _ => Err(self.vm_error("java/lang/ClassFormatError", format!("CONSTANT_String refers to cp[{index}], not a CONSTANT_Utf8"))),
+        }
     }
 
     pub fn intern_string_utf16(&mut self, utf16: Vec<u16>) -> JRef {
@@ -1892,18 +1908,37 @@ impl Vm {
     /// initialized first, and an interface or abstract class has no
     /// instances. Every object of a loaded class is made here.
     pub(in crate::interpreter) fn instantiate(&mut self, class_id: ClassId) -> Result<JRef, String> {
-        let record = self
+        let kind = self
             .class_record(class_id)
-            .cloned()
+            .map(|record| record.kind)
             .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid resolved class".to_owned())?;
         let flags = self.resolve_class_by_id(class_id).map(|class| class.access_flags);
-        if record.kind != ClassKind::Class || flags.is_none_or(|flags| flags & (ACC_INTERFACE | ACC_ABSTRACT) != 0) {
-            return Err(self.vm_error("java/lang/InstantiationError", record.binary_name));
+        if kind != ClassKind::Class || flags.is_none_or(|flags| flags & (ACC_INTERFACE | ACC_ABSTRACT) != 0) {
+            let binary_name = self.class_record(class_id).map(|record| record.binary_name.clone()).unwrap_or_default();
+            return Err(self.vm_error("java/lang/InstantiationError", binary_name));
         }
         self.ensure_class_init(class_id)?;
-        let obj = JObject::new(record.internal_name);
+        let field_count = self.instance_field_count(class_id);
+        let internal_name = self.class_record(class_id).map(|record| record.internal_name.clone()).unwrap_or_default();
+        let obj = JObject::with_field_capacity(internal_name, field_count);
         obj.borrow_mut().class_id = Some(class_id);
         Ok(obj)
+    }
+
+    fn instance_field_count(&mut self, class_id: ClassId) -> usize {
+        if let Some(count) = self.class_runtime.get(&class_id).and_then(|state| state.instance_field_count) {
+            return count;
+        }
+        let mut count = 0;
+        let mut current = Some(class_id);
+        while let Some(id) = current {
+            count += self
+                .get_class_by_id(id)
+                .map_or(0, |class| class.fields.iter().filter(|field| field.access_flags & ACC_STATIC == 0).count());
+            current = self.superclass_id(id);
+        }
+        self.class_runtime.entry(class_id).or_default().instance_field_count = Some(count);
+        count
     }
 
     pub(in crate::interpreter) fn new_array_for_class_id(

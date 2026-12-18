@@ -204,10 +204,6 @@ pub enum NativePayload {
     ByteArray(Vec<u8>),
     IntArray(Vec<i32>),
     LongArray(Vec<i64>),
-    /// `java.io.PrintStream` marker (`false` => stdout, `true` => stderr).
-    PrintStream(bool),
-    /// `java.io.ProcessPipeInputStream` marker for launcher stdin.
-    ProcessPipeInputStream,
     /// A record method handle created by `java/lang/runtime/ObjectMethods` bootstrap.
     ///
     /// Implements `toString`, `equals`, or `hashCode` for a record class by
@@ -233,8 +229,6 @@ impl std::fmt::Debug for NativePayload {
             NativePayload::ByteArray(v) => write!(f, "ByteArray(len={})", v.len()),
             NativePayload::IntArray(v) => write!(f, "IntArray(len={})", v.len()),
             NativePayload::LongArray(v) => write!(f, "LongArray(len={})", v.len()),
-            NativePayload::PrintStream(is_err) => write!(f, "PrintStream(err={is_err})"),
-            NativePayload::ProcessPipeInputStream => write!(f, "ProcessPipeInputStream"),
             NativePayload::RecordMethod {
                 method,
                 class_simple_name,
@@ -249,9 +243,14 @@ impl std::fmt::Debug for NativePayload {
 impl JObject {
     /// Create a plain Java object with the given class name.
     pub fn new(class_name: impl Into<String>) -> JRef {
+        Self::with_field_capacity(class_name, 0)
+    }
+
+    /// An object whose field map has room for `field_count` fields.
+    pub fn with_field_capacity(class_name: impl Into<String>, field_count: usize) -> JRef {
         Rc::new(RefCell::new(JObject {
             class_name: class_name.into(),
-            fields: HashMap::new(),
+            fields: HashMap::with_capacity(field_count),
             native: NativePayload::None,
             class_id: None,
         }))
@@ -288,26 +287,6 @@ impl JObject {
             class_name: class_name.into(),
             fields: HashMap::new(),
             native: NativePayload::Array(elements),
-            class_id: None,
-        }))
-    }
-
-    /// Create a `java.io.PrintStream` marker object.
-    pub fn new_print_stream(is_err: bool) -> JRef {
-        Rc::new(RefCell::new(JObject {
-            class_name: "java/io/PrintStream".to_owned(),
-            fields: HashMap::new(),
-            native: NativePayload::PrintStream(is_err),
-            class_id: None,
-        }))
-    }
-
-    /// Create a `java.io.ProcessPipeInputStream` marker object.
-    pub fn new_process_pipe_input_stream() -> JRef {
-        Rc::new(RefCell::new(JObject {
-            class_name: "java/io/ProcessPipeInputStream".to_owned(),
-            fields: HashMap::new(),
-            native: NativePayload::ProcessPipeInputStream,
             class_id: None,
         }))
     }

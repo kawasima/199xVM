@@ -149,97 +149,21 @@ fn string_index_of_value(haystack: &JavaStringValue, needle: &JavaStringValue, f
 }
 
 impl super::Vm {
-    /// Extract UTF-16-backed string content from `java/lang/String` constructor arguments.
-    pub(super) fn string_from_init_args(&self, descriptor: &str, args: &[JValue], _this: &JRef) -> JavaStringValue {
-        match descriptor {
-            "()V" => JavaStringValue::from_utf16(Vec::new()),
-            "([C)V" => {
-                // String(char[])
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    if let NativePayload::Array(chars) = &r.borrow().native {
-                        JavaStringValue::from_utf16(
-                            chars.iter().map(|v| v.as_int() as u16).collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "([CII)V" => {
-                // String(char[], offset, count)
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    let offset = args.get(1).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    let count = args.get(2).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    if let NativePayload::Array(chars) = &r.borrow().native {
-                        let end = offset.saturating_add(count).min(chars.len());
-                        JavaStringValue::from_utf16(
-                            chars[offset.min(chars.len())..end]
-                                .iter()
-                                .map(|v| v.as_int() as u16)
-                                .collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "([B)V" => {
-                // String(byte[])
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    if let NativePayload::Array(bytes) = &r.borrow().native {
-                        JavaStringValue::from_utf16(
-                            bytes.iter().map(|v| v.as_int() as u8 as u16).collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "([BII)V" | "([BIILjava/lang/String;)V" | "([BIILjava/nio/charset/Charset;)V" => {
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    let offset = args.get(1).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    let count = args.get(2).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    if let NativePayload::Array(bytes) = &r.borrow().native {
-                        let end = offset.saturating_add(count).min(bytes.len());
-                        JavaStringValue::from_utf16(
-                            bytes[offset.min(bytes.len())..end]
-                                .iter()
-                                .map(|v| v.as_int() as u8 as u16)
-                                .collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "([BLjava/lang/String;)V" | "([BLjava/nio/charset/Charset;)V" => {
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    if let NativePayload::Array(bytes) = &r.borrow().native {
-                        JavaStringValue::from_utf16(
-                            bytes.iter().map(|v| v.as_int() as u8 as u16).collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "([BIII)V" => {
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    let _hibyte = args.get(1).map(|a| a.as_int()).unwrap_or(0);
-                    let offset = args.get(2).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    let count = args.get(3).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    if let NativePayload::Array(bytes) = &r.borrow().native {
-                        let end = offset.saturating_add(count).min(bytes.len());
-                        JavaStringValue::from_utf16(
-                            bytes[offset.min(bytes.len())..end]
-                                .iter()
-                                .map(|v| v.as_int() as u8 as u16)
-                                .collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "(Ljava/lang/String;)V" => {
-                // String(String) — copy constructor
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    r.borrow()
-                        .as_java_string_value()
-                        .cloned()
-                        .unwrap_or_else(|| JavaStringValue::from_utf16(Vec::new()))
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            _ => JavaStringValue::from_utf16(Vec::new()),
-        }
+    /// The characters of `String(char[] value, int off, int len, Void sig)`,
+    /// the one String constructor the VM implements: the shim's other
+    /// constructors compute the characters, check the bounds, and call it.
+    pub(super) fn string_from_chars(args: &[JValue]) -> JavaStringValue {
+        let off = args.get(1).map_or(0, |a| a.as_int().max(0) as usize);
+        let len = args.get(2).map_or(0, |a| a.as_int().max(0) as usize);
+        let chars = args
+            .first()
+            .and_then(|a| a.as_ref())
+            .map(|r| match &r.borrow().native {
+                NativePayload::Array(chars) => chars.iter().skip(off).take(len).map(|v| v.as_int() as u16).collect(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        JavaStringValue::from_utf16(chars)
     }
 
     pub(super) fn emit_host_line(is_err: bool, line: &str) {
@@ -535,67 +459,6 @@ impl super::Vm {
                 return Some(JValue::Void);
             }
         }
-        if matches!(this.borrow().native, NativePayload::PrintStream(_)) {
-            let is_err = matches!(this.borrow().native, NativePayload::PrintStream(true));
-            match (method_name, _descriptor) {
-                ("nativeBridgeEnabled", "()Z") => return Some(JValue::Int(1)),
-                ("nativeFlush", "()V") => {
-                    if matches!(
-                        if is_err { self.stderr_mode } else { self.stdout_mode },
-                        super::StdioMode::Inherit
-                    ) {
-                        self.flush_printstreams();
-                    }
-                    return Some(JValue::Void);
-                }
-                ("nativeWriteByte", "(I)V") => {
-                    let byte = _args.first().map(JValue::as_int).unwrap_or(0) as u8;
-                    self.write_printstream_bytes(is_err, &[byte]);
-                    return Some(JValue::Void);
-                }
-                ("nativeWriteBytes", "([BII)V") => {
-                    let array_ref = match _args.first().and_then(JValue::as_ref) {
-                        Some(array_ref) => array_ref,
-                        None => {
-                            self.throw_null_pointer("PrintStream.write: buf is null");
-                            return Some(JValue::Void);
-                        }
-                    };
-                    let bytes = {
-                        let array = array_ref.borrow();
-                        match &array.native {
-                            NativePayload::ByteArray(bytes) => bytes.clone(),
-                            NativePayload::Array(values) => {
-                                values.iter().map(|value| value.as_int() as u8).collect()
-                            }
-                            _ => {
-                                self.throw_null_pointer("PrintStream.write: buf is null");
-                                return Some(JValue::Void);
-                            }
-                        }
-                    };
-                    let off = _args.get(1).map(JValue::as_int).unwrap_or(0);
-                    let len = _args.get(2).map(JValue::as_int).unwrap_or(0);
-                    if off < 0 || len < 0 || (off as usize).saturating_add(len as usize) > bytes.len() {
-                        let exc = self.new_vm_exception_message("java/lang/IndexOutOfBoundsException", format!(
-                            "PrintStream.write: off={off}, len={len}, array length={}",
-                            bytes.len()
-                        ));
-                        *self.pending_exception_mut() = Some(exc);
-                        return Some(JValue::Void);
-                    }
-                    self.write_printstream_bytes(
-                        is_err,
-                        &bytes[off as usize..off as usize + len as usize],
-                    );
-                    return Some(JValue::Void);
-                }
-                _ => {}
-            }
-        }
-        if _class_name == "java/io/PrintStream" && method_name == "nativeBridgeEnabled" {
-            return Some(JValue::Int(0));
-        }
         // ----- java.lang.Thread native methods -----
         // They are declared by Thread, which `_class_name` names for any
         // receiver, so no subtype check is needed.
@@ -703,6 +566,10 @@ impl super::Vm {
                 let is_class = self.class_record(class_id).is_some_and(|r| r.kind == super::ClassKind::Class);
                 Some(JValue::Int((is_class && self.class_is_interface_by_id(class_id)) as i32))
             }
+            ("java/lang/Class", "isHidden") => {
+                let class_id = self.class_id_from_class_object(this)?;
+                Some(JValue::Int(self.class_identities.is_hidden(class_id) as i32))
+            }
             ("java/lang/Class", "getComponentType") => {
                 let class_id = self.class_id_from_class_object(this)?;
                 match self.class_record(class_id).map(|r| r.kind) {
@@ -727,26 +594,23 @@ impl super::Vm {
                 let mirrors = interfaces.iter().map(|&i| self.mirror(i)).collect();
                 self.reflection_result(|vm| vm.reflect_array("java/lang/Class", mirrors))
             }
-            ("java/lang/Class", "getEnumConstants") => {
+            ("java/lang/Class", "getDeclaringClass0") => {
                 let class_id = self.class_id_from_class_object(this)?;
-                if self.ensure_class_init(class_id).is_err() {
-                    return Some(JValue::Void);
-                }
-                if let Some(JValue::Ref(Some(arr))) = self.static_field(class_id, "$VALUES").cloned() {
-                    let cloned = match self.invoke_virtual(
-                        arr.clone(),
-                        "java/lang/Object",
-                        "clone",
-                        "()Ljava/lang/Object;",
-                        vec![],
-                    ) {
-                        Ok(v) => v,
-                        Err(_) => JValue::Ref(Some(arr)),
-                    };
-                    Some(cloned)
-                } else {
-                    Some(JValue::Ref(None))
-                }
+                Some(match self.declaring_class(class_id) {
+                    Ok(outer) => JValue::Ref(outer.map(|o| self.mirror(o))),
+                    Err(_) => JValue::Void,
+                })
+            }
+            ("java/lang/Class", "getSimpleBinaryName0") => {
+                let class_id = self.class_id_from_class_object(this)?;
+                Some(JValue::Ref(self.simple_binary_name(class_id).map(JObject::new_string)))
+            }
+            ("java/lang/Class", "getEnclosingMethod0") => {
+                let class_id = self.class_id_from_class_object(this)?;
+                Some(match self.enclosing_method_info(class_id) {
+                    Ok(info) => JValue::Ref(info),
+                    Err(_) => JValue::Void,
+                })
             }
             ("java/lang/Class", "isRecord") => {
                 let is_record = self
@@ -1354,14 +1218,6 @@ impl super::Vm {
                     .unwrap_or_default();
                 Some(JValue::Ref(Some(JObject::new_array("[C", chars))))
             }
-            ("java/lang/String", "getBytes") => {
-                let s = this
-                    .borrow()
-                    .java_string_to_string_lossy()
-                    .unwrap_or_default();
-                let bytes: Vec<JValue> = s.bytes().map(|b| JValue::Int(b as i32)).collect();
-                Some(JValue::Ref(Some(JObject::new_array("[B", bytes))))
-            }
             ("java/lang/String", "replace") => {
                 let s = this
                     .borrow()
@@ -1411,8 +1267,6 @@ impl super::Vm {
                     NativePayload::ByteArray(v) => NativePayload::ByteArray(v.clone()),
                     NativePayload::IntArray(v) => NativePayload::IntArray(v.clone()),
                     NativePayload::LongArray(v) => NativePayload::LongArray(v.clone()),
-                    NativePayload::PrintStream(is_err) => NativePayload::PrintStream(*is_err),
-                    NativePayload::ProcessPipeInputStream => NativePayload::ProcessPipeInputStream,
                     NativePayload::RecordMethod { method, class_simple_name, component_names, getters } =>
                         NativePayload::RecordMethod {
                             method: method.clone(),
@@ -1430,6 +1284,9 @@ impl super::Vm {
                 Some(JValue::Ref(Some(cloned)))
             }
             ("java/io/ProcessPipeInputStream", "read0") if _descriptor == "()I" => {
+                // A reader that finds no byte waits on this stream, which
+                // write_stdin and close_stdin notify.
+                self.system_stdin = Some(Rc::clone(this));
                 Some(JValue::Int(self.stdin_read_byte()))
             }
             ("java/io/ProcessPipeInputStream", "available0") if _descriptor == "()I" => {

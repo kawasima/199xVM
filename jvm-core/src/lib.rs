@@ -6,6 +6,8 @@
 
 mod class_file;
 mod class_writer;
+#[cfg(test)]
+mod shim_closure;
 pub mod heap;
 pub mod interpreter;
 
