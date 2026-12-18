@@ -132,26 +132,37 @@ impl Vm {
 
     /// Append `value` as `String.valueOf` formats it.
     fn append_concat_arg(&mut self, out: &mut Vec<u16>, kind: ArgKind, value: JValue) -> Result<(), String> {
-        let push = |out: &mut Vec<u16>, s: &str| out.extend(s.encode_utf16());
-        let formatted = match kind {
-            ArgKind::Int => return Ok(push(out, &value.as_int().to_string())),
-            ArgKind::Boolean => return Ok(push(out, if value.as_int() != 0 { "true" } else { "false" })),
-            ArgKind::Char => return Ok(out.push(value.as_int() as u16)),
-            ArgKind::Long => return Ok(push(out, &value.as_long().to_string())),
+        let valueof = match kind {
+            ArgKind::Int => {
+                out.extend(value.as_int().to_string().encode_utf16());
+                return Ok(());
+            }
+            ArgKind::Long => {
+                out.extend(value.as_long().to_string().encode_utf16());
+                return Ok(());
+            }
+            ArgKind::Boolean => {
+                out.extend((if value.as_int() != 0 { "true" } else { "false" }).encode_utf16());
+                return Ok(());
+            }
+            ArgKind::Char => {
+                out.push(value.as_int() as u16);
+                return Ok(());
+            }
+            ArgKind::Reference if value.as_ref().is_some_and(|r| r.borrow().as_java_string_value().is_some()) => value,
             ArgKind::Float => self.invoke_static("java/lang/String", "valueOf", "(F)Ljava/lang/String;", vec![value])?,
             ArgKind::Double => self.invoke_static("java/lang/String", "valueOf", "(D)Ljava/lang/String;", vec![value])?,
-            ArgKind::Reference => match &value {
-                JValue::Ref(Some(r)) if r.borrow().as_java_string_value().is_some() => value,
-                _ => self.invoke_static("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;", vec![value])?,
-            },
+            ArgKind::Reference => {
+                self.invoke_static("java/lang/String", "valueOf", "(Ljava/lang/Object;)Ljava/lang/String;", vec![value])?
+            }
         };
-        match formatted {
+        match valueof {
             JValue::Ref(Some(r)) => match r.borrow().as_java_string_value() {
                 Some(s) => out.extend_from_slice(s.utf16()),
                 None => return Err(format!("java/lang/InternalError: String.valueOf returned a {}", r.borrow().class_name)),
             },
             // String.valueOf(Object) of an object whose toString returns null.
-            _ => push(out, "null"),
+            _ => out.extend("null".encode_utf16()),
         }
         Ok(())
     }

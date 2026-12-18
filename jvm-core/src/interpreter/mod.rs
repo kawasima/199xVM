@@ -2020,7 +2020,7 @@ impl Vm {
         };
         let (name, descriptor) = cp.name_and_type(name_and_type_index);
         let referenced_class_id = self.resolve_symbolic_class(caller_class_id, cp, class_index)?;
-        self.find_field_owner_by_class_id(referenced_class_id, &name, &descriptor)
+        self.find_field_owner_by_class_id(referenced_class_id, name, descriptor)
             .ok_or_else(|| {
                 let referenced_class = self
                     .class_record(referenced_class_id)
@@ -2065,10 +2065,10 @@ impl Vm {
         }
 
         let target = if is_interface_ref {
-            self.find_interface_method_owner_by_class_id(referenced_class_id, &name, &descriptor)
+            self.find_interface_method_owner_by_class_id(referenced_class_id, name, descriptor)
         } else {
-            self.signature_polymorphic_method(referenced_class_id, &name, &descriptor)
-                .or_else(|| self.find_method_owner_by_class_id(referenced_class_id, &name, &descriptor))
+            self.signature_polymorphic_method(referenced_class_id, name, descriptor)
+                .or_else(|| self.find_method_owner_by_class_id(referenced_class_id, name, descriptor))
         };
         target.ok_or_else(|| {
             let referenced_class = self
