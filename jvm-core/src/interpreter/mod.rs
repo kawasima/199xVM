@@ -1107,8 +1107,11 @@ impl Vm {
         let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
         let class_id = self.register_defined_class(defining_loader, name.clone());
         self.record_initiating_loader(defining_loader, name.clone(), class_id);
-        // A redefinition can replace the bytes behind an existing ClassId.
-        self.method_lookup_cache.clear();
+        // A redefinition replaces the bytes behind an existing ClassId, so
+        // every resolution made against the old bytes is dropped.
+        if self.classes_by_id.contains_key(&class_id) {
+            self.forget_resolutions();
+        }
         self.classes_by_id.insert(class_id, LazyClass::Ready(class_file.clone()));
         self.class_ids_by_name.insert(name.clone(), class_id);
         self.classes.insert(name, LazyClass::Ready(class_file));
@@ -1117,6 +1120,18 @@ impl Vm {
     /// Register raw `.class` bytes for lazy parsing.
     /// The class is parsed only when first accessed via [`Self::ensure_class_ready`].
     /// If the class is already registered (e.g., as `Ready`), the existing entry is kept.
+    /// Drop every cached method table, method lookup and constant pool
+    /// resolution, so later code resolves against the classes now loaded.
+    fn forget_resolutions(&mut self) {
+        self.method_lookup_cache.clear();
+        self.method_tables.clear();
+        for class in self.classes_by_id.values().chain(self.classes.values()) {
+            if let LazyClass::Ready(cf) = class {
+                cf.constant_pool.cache.borrow_mut().iter_mut().for_each(|entry| *entry = None);
+            }
+        }
+    }
+
     pub fn load_lazy(&mut self, name: String, bytes: Vec<u8>) {
         self.load_lazy_with_loader(LoaderId::SYSTEM, name, bytes);
     }
@@ -2001,7 +2016,8 @@ impl Vm {
         let target = if is_interface_ref {
             self.find_interface_method_owner_by_class_id(referenced_class_id, &name, &descriptor)
         } else {
-            self.find_method_owner_by_class_id(referenced_class_id, &name, &descriptor)
+            self.signature_polymorphic_method(referenced_class_id, &name, &descriptor)
+                .or_else(|| self.find_method_owner_by_class_id(referenced_class_id, &name, &descriptor))
         };
         target.ok_or_else(|| {
             let referenced_class = self

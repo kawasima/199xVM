@@ -23,7 +23,7 @@ pub(crate) struct FrameInfo {
     /// For lambda SAM frames: (sam_descriptor, impl_descriptor) for return-type boxing.
     /// When present, the return value will be adapted (e.g., int → Integer) before
     /// being pushed onto the caller's stack.
-    pub lambda_return_adapt: Option<(String, String)>,
+    pub return_adapt: Option<(String, String)>,
     /// For ACC_SYNCHRONIZED methods: the monitor object to release on method exit.
     /// Instance methods use `this`, static methods use the class object.
     pub synchronized_monitor: Option<JRef>,
@@ -83,7 +83,7 @@ impl Vm {
                     // Method returned a value — pop frame.
                     let popped = call_stack.pop().unwrap();
                     self.release_synchronized_monitor(&popped)?;
-                    let ret = self.adapt_lambda_return_if_needed(&popped, ret)?;
+                    let ret = self.adapt_return_if_needed(&popped, ret)?;
                     if call_stack.is_empty() {
                         return Ok(ret);
                     }
@@ -160,7 +160,7 @@ impl Vm {
                 Ok(Some(ret)) => {
                     let popped = call_stack.pop().unwrap();
                     self.release_synchronized_monitor(&popped)?;
-                    let ret = self.adapt_lambda_return_if_needed(&popped, ret)?;
+                    let ret = self.adapt_return_if_needed(&popped, ret)?;
                     if call_stack.is_empty() {
                         return Ok(Some(ret));
                     }
@@ -384,18 +384,13 @@ impl Vm {
         Ok(())
     }
 
-    /// Apply lambda return-type adaptation (boxing) if the popped frame was a
-    /// lambda SAM frame with mismatched return types.
-    fn adapt_lambda_return_if_needed(
-        &mut self,
-        popped: &FrameInfo,
-        ret: JValue,
-    ) -> Result<JValue, String> {
-        let Some((ref sam_desc, ref impl_desc)) = popped.lambda_return_adapt else {
-            return Ok(ret);
-        };
-        // Delegate to the same adaptation logic used by invoke_virtual's SAM path.
-        self.adapt_lambda_return(sam_desc, impl_desc, ret)
+    /// Convert what the popped frame returned to its call site's return type,
+    /// when the frame runs a method other than the one the call site named.
+    fn adapt_return_if_needed(&mut self, popped: &FrameInfo, ret: JValue) -> Result<JValue, String> {
+        match &popped.return_adapt {
+            Some((call_site, callee)) => self.adapt_return(call_site, callee, ret),
+            None => Ok(ret),
+        }
     }
 
     /// Continue a StringConcatFactory recipe. May push new frames for toString().

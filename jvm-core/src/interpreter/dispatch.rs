@@ -200,14 +200,14 @@ impl Vm {
                         self.invoke_method(&target, None, full_args, push_return)?
                     }
                 };
-                // A SAM returning a reference boxes a primitive returned by the
-                // implementation method.
+                // The implementation's result is boxed or unboxed to the SAM's
+                // return type, as LambdaMetafactory adapts it.
                 Ok(match invoked {
                     Invoked::Frame(mut fi) => {
-                        fi.lambda_return_adapt = Some((call_desc.to_owned(), impl_desc));
+                        fi.return_adapt = Some((call_desc.to_owned(), impl_desc));
                         Invoked::Frame(fi)
                     }
-                    Invoked::Returned(value) => Invoked::Returned(self.adapt_lambda_return(call_desc, &impl_desc, value)?),
+                    Invoked::Returned(value) => Invoked::Returned(self.adapt_return(call_desc, &impl_desc, value)?),
                 })
             }
         }

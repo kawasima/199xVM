@@ -1086,7 +1086,7 @@ fn clojure_bootstrap_shims() {
 #[test]
 fn method_handle_shims() {
     let result = run_jar_test("MethodHandleShimTest", "run", "()Ljava/lang/String;");
-    assert_eq!(result, "canAccess|()V|(I[Ljava/lang/Object;)Ljava/lang/String;|(Ljava/lang/Object;J)I");
+    assert_eq!(result, "canAccess|()V|(I[Ljava/lang/Object;)Ljava/lang/String;|(Ljava/lang/Object;J)I|ab|y|cd");
 }
 
 #[test]
@@ -1292,6 +1292,28 @@ fn launcher_process_pipe_roundtrip() {
     let exit = process.exit().expect("process exit");
     assert_eq!(exit.exit_code, 0);
     assert_eq!(exit.uncaught_exception, None);
+}
+
+/// The main class is initialized once the process runs, so its `<clinit>` can
+/// read input written after launching.
+#[test]
+fn launcher_main_class_initializer_reads_stdin_written_after_launch() {
+    let jar_data = framed_jars(&[test_jar()]);
+    let mut process = jvm_core::launch_classpath_main_native(
+        shim_bundle(),
+        &jar_data,
+        "ProcessLauncherClinitStdinMain",
+        &[],
+        jvm_core::StdioMode::Pipe,
+        jvm_core::StdioMode::Pipe,
+        jvm_core::StdioMode::Pipe,
+    )
+    .expect("launch classpath main");
+    process.write_stdin(b"hello\n");
+
+    let exit = pump_process_to_exit(&mut process, 128, 64);
+    assert_eq!(exit.uncaught_exception, None);
+    assert_eq!(String::from_utf8(process.take_stdout()).unwrap(), "first=hello");
 }
 
 #[test]

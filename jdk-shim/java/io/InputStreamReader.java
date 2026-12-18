@@ -77,6 +77,8 @@ public class InputStreamReader extends Reader {
         if (len == 0) return 0;
         int count = 0;
         for (int i = 0; i < len; i++) {
+            // Block for the first char only, as Reader.read specifies.
+            if (i > 0 && in.available() <= 0) break;
             int b = in.read();
             if (b == -1) return count == 0 ? -1 : count;
             cbuf[off + i] = (char) b;

@@ -23,7 +23,17 @@ public class MethodHandleShimTest {
         listArgs.add(long.class);
         String listDesc = MethodType.methodType(int.class, listArgs).toMethodDescriptorString();
 
-        return "canAccess|" + noArgs + "|" + arrayArgs + "|" + listDesc;
+        // Signature polymorphic call sites pass their own types: a cast result,
+        // a primitive argument and result, and invokeExact.
+        MethodHandle concat = MethodHandles.lookup()
+                .findVirtual(String.class, "concat", MethodType.methodType(String.class, String.class));
+        String joined = (String) concat.invoke("a", "b");
+        MethodHandle charAt = MethodHandles.lookup()
+                .findVirtual(String.class, "charAt", MethodType.methodType(char.class, int.class));
+        char second = (char) charAt.invoke("xyz", 1);
+        String exact = (String) concat.invokeExact("c", "d");
+
+        return "canAccess|" + noArgs + "|" + arrayArgs + "|" + listDesc + "|" + joined + "|" + second + "|" + exact;
     }
 
     public static String sample(String value) {

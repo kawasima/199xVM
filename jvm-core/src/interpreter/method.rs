@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::class_file::{Attribute, BootstrapMethod, ConstantPoolEntry, ExceptionTableEntry};
-use crate::heap::{JRef, JValue};
+use crate::heap::{JObject, JRef, JValue};
 
 use super::class_identity::ClassId;
 use super::cp_cache::CpCache;
@@ -17,6 +17,15 @@ use super::trampoline::FrameInfo;
 use super::{MethodLookup, MethodLookupMode, Vm, ACC_ABSTRACT, ACC_PRIVATE, ACC_STATIC};
 
 const ACC_SYNCHRONIZED: u16 = 0x0020;
+const ACC_VARARGS: u16 = 0x0080;
+const ACC_NATIVE: u16 = 0x0100;
+
+/// The classes that may declare signature polymorphic methods (JVMS 2.9.3).
+const SIGNATURE_POLYMORPHIC_OWNERS: [&str; 2] = ["java/lang/invoke/MethodHandle", "java/lang/invoke/VarHandle"];
+
+/// What a signature polymorphic invocation runs: the arguments packed into an
+/// array, as `MethodHandle.invokeWithArguments` takes them.
+const SIGNATURE_POLYMORPHIC_IMPL: (&str, &str) = ("invokeWithArguments", "([Ljava/lang/Object;)Ljava/lang/Object;");
 
 /// A method declared by a loaded class. The VM builds the methods of a class
 /// once, the first time any of them is looked up.
@@ -47,7 +56,21 @@ pub(crate) struct MethodCode {
     pub exception_table: Vec<ExceptionTableEntry>,
 }
 
+/// The parts of a `Method` that follow from its descriptor.
+struct MethodShape {
+    descriptor: String,
+    param_types: Vec<String>,
+    arg_slots: usize,
+    returns_value: bool,
+}
+
 impl Method {
+    fn shape(descriptor: &str) -> MethodShape {
+        let (param_types, return_type) = Vm::parse_method_descriptor_tokens(descriptor);
+        let arg_slots = param_types.iter().map(|t| if t == "J" || t == "D" { 2 } else { 1 }).sum();
+        MethodShape { descriptor: descriptor.to_owned(), param_types, arg_slots, returns_value: return_type != "V" }
+    }
+
     pub fn is_static(&self) -> bool {
         self.access_flags & ACC_STATIC != 0
     }
@@ -58,6 +81,13 @@ impl Method {
 
     pub fn is_abstract(&self) -> bool {
         self.access_flags & ACC_ABSTRACT != 0
+    }
+
+    /// A signature polymorphic method (JVMS 2.9.3), as declared or as resolved
+    /// for one call site's descriptor.
+    pub fn is_signature_polymorphic(&self) -> bool {
+        self.access_flags & (ACC_NATIVE | ACC_VARARGS) == ACC_NATIVE | ACC_VARARGS
+            && SIGNATURE_POLYMORPHIC_OWNERS.contains(&self.class_name.as_str())
     }
 
     /// `Class.name(descriptor)`, as stack traces print a method.
@@ -98,21 +128,17 @@ impl Vm {
             .methods
             .iter()
             .map(|m| {
-                let descriptor = cp.utf8(m.descriptor_index).to_owned();
-                let (param_types, return_type) = Self::parse_method_descriptor_tokens(&descriptor);
-                let arg_slots = param_types
-                    .iter()
-                    .map(|t| if t == "J" || t == "D" { 2 } else { 1 })
-                    .sum();
+                let MethodShape { descriptor, param_types, arg_slots, returns_value } =
+                    Method::shape(cp.utf8(m.descriptor_index));
                 Rc::new(Method {
                     class_id,
-                    class_name: class_name.clone(),
-                    name: cp.utf8(m.name_index).to_owned(),
                     descriptor,
-                    access_flags: m.access_flags,
                     param_types,
                     arg_slots,
-                    returns_value: return_type != "V",
+                    returns_value,
+                    class_name: class_name.clone(),
+                    name: cp.utf8(m.name_index).to_owned(),
+                    access_flags: m.access_flags,
                     code: m.code().map(|code| MethodCode {
                         max_locals: code.max_locals as usize,
                         bytes: code.code.clone(),
@@ -155,6 +181,73 @@ impl Vm {
         self.find_method_owner_by_class_id(class_id, name, descriptor)
     }
 
+    /// Method lookup step for signature polymorphic methods (JVMS 5.4.3.3): if
+    /// `class_id` declares exactly one method `name` and it is signature
+    /// polymorphic, it resolves for any `descriptor`. The result carries the
+    /// call site's descriptor, which says how to pass arguments and the result.
+    pub(super) fn signature_polymorphic_method(
+        &mut self,
+        class_id: ClassId,
+        name: &str,
+        descriptor: &str,
+    ) -> Option<Rc<Method>> {
+        let methods = self.declared_methods(class_id);
+        let mut named = methods.iter().filter(|m| m.name == name);
+        let declared = named.next()?;
+        if named.next().is_some()
+            || !declared.is_signature_polymorphic()
+            || declared.param_types != ["[Ljava/lang/Object;"]
+        {
+            return None;
+        }
+        let MethodShape { descriptor, param_types, arg_slots, returns_value } = Method::shape(descriptor);
+        Some(Rc::new(Method {
+            class_id,
+            class_name: declared.class_name.clone(),
+            name: declared.name.clone(),
+            descriptor,
+            access_flags: declared.access_flags,
+            param_types,
+            arg_slots,
+            returns_value,
+            code: None,
+            cp: Rc::clone(&declared.cp),
+            cache: Rc::clone(&declared.cache),
+            bootstrap_methods: Rc::clone(&declared.bootstrap_methods),
+            class_initialized: Cell::new(false),
+        }))
+    }
+
+    /// Invoke a signature polymorphic `method`: box the arguments as its call
+    /// site typed them, pass them as one array to the Java implementation, and
+    /// convert the result to the call site's return type.
+    fn invoke_signature_polymorphic(
+        &mut self,
+        method: &Rc<Method>,
+        receiver: Option<JRef>,
+        args: Vec<JValue>,
+        push_return: bool,
+    ) -> Result<Invoked, String> {
+        let (impl_name, impl_desc) = SIGNATURE_POLYMORPHIC_IMPL;
+        let target = self
+            .find_method_owner_by_class_id(method.class_id, impl_name, impl_desc)
+            .ok_or_else(|| format!("Native stub not found for: {}", method.signature()))?;
+        let mut boxed = Vec::with_capacity(args.len());
+        for (arg, ty) in args.into_iter().zip(&method.param_types) {
+            boxed.push(self.box_value(ty, arg)?);
+        }
+        let packed = JValue::Ref(Some(JObject::new_array("[Ljava/lang/Object;", boxed)));
+        Ok(match self.invoke_method(&target, receiver, vec![packed], push_return)? {
+            Invoked::Frame(mut frame) => {
+                frame.return_adapt = Some((method.descriptor.clone(), target.descriptor.clone()));
+                Invoked::Frame(frame)
+            }
+            Invoked::Returned(value) => {
+                Invoked::Returned(self.adapt_return(&method.descriptor, &target.descriptor, value)?)
+            }
+        })
+    }
+
     /// Method selection (JVMS 5.4.6) of `resolved` for a receiver whose class
     /// is `receiver_class_id`.
     pub(super) fn select_method(
@@ -162,7 +255,9 @@ impl Vm {
         receiver_class_id: ClassId,
         resolved: &Rc<Method>,
     ) -> Result<Rc<Method>, String> {
-        if resolved.is_private() {
+        // A private method is not selected; a signature polymorphic one is
+        // final and was resolved for its call site.
+        if resolved.is_private() || resolved.is_signature_polymorphic() {
             return Ok(Rc::clone(resolved));
         }
         let lookup = self.lookup_method(
@@ -217,6 +312,9 @@ impl Vm {
     ) -> Result<Invoked, String> {
         if method.is_abstract() {
             return Err(self.vm_error("java/lang/AbstractMethodError", method.signature()));
+        }
+        if method.is_signature_polymorphic() {
+            return self.invoke_signature_polymorphic(method, receiver, args, push_return);
         }
         if method.code.is_some() {
             let frame = self.new_frame(Rc::clone(method), receiver, args, push_return);
@@ -282,7 +380,7 @@ impl Vm {
             frame: Frame { locals, stack: Vec::new(), pc: 0 },
             push_return,
             concat_state: None,
-            lambda_return_adapt: None,
+            return_adapt: None,
             synchronized_monitor,
         }
     }
@@ -310,5 +408,36 @@ impl Vm {
         let exc = self.new_vm_exception_message(class, detail.clone());
         *self.pending_exception_mut() = Some(exc);
         format!("{class}: {detail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::class_file::parse;
+    use crate::heap::JValue;
+    use crate::interpreter::Vm;
+
+    /// `RedefineTarget.value()` with its `iconst_1; ireturn` turned into `iconst_2; ireturn`.
+    fn redefined_target(v1: &[u8]) -> Vec<u8> {
+        let mut v2 = v1.to_vec();
+        let at = v2.windows(2).position(|w| w == [0x04, 0xac]).expect("iconst_1; ireturn");
+        v2[at] = 0x05;
+        v2
+    }
+
+    #[test]
+    fn redefining_a_class_drops_resolutions_made_against_it() {
+        let target = include_bytes!("../../../test-classes/RedefineTarget.class");
+        let caller = include_bytes!("../../../test-classes/RedefineCaller.class");
+        let mut vm = Vm::new();
+        crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_class(parse(target).unwrap());
+        vm.load_class(parse(caller).unwrap());
+        let call = |vm: &mut Vm| vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap();
+        assert!(matches!(call(&mut vm), JValue::Int(1)));
+
+        vm.load_class(parse(&redefined_target(target)).unwrap());
+        assert!(matches!(call(&mut vm), JValue::Int(2)));
+        assert!(matches!(vm.invoke_static("RedefineTarget", "value", "()I", vec![]).unwrap(), JValue::Int(2)));
     }
 }

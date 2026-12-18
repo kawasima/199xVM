@@ -186,36 +186,44 @@ impl Vm {
         }
     }
 
-    pub(in crate::interpreter) fn adapt_lambda_return(
+    /// Convert `value`, returned by a method whose descriptor is `callee`, to
+    /// the return type of the call site's descriptor `call_site`: box a
+    /// primitive as the callee typed it, or unbox and widen a wrapper.
+    pub(in crate::interpreter) fn adapt_return(
         &mut self,
-        sam_descriptor: &str,
-        impl_descriptor: &str,
+        call_site: &str,
+        callee: &str,
         value: JValue,
     ) -> Result<JValue, String> {
-        let Some(sam_ret) = method_return_descriptor(sam_descriptor) else {
+        let (Some(want), Some(got)) = (method_return_descriptor(call_site), method_return_descriptor(callee)) else {
             return Ok(value);
         };
-        if !is_reference_descriptor(sam_ret) || matches!(value, JValue::Ref(_) | JValue::Void) {
-            return Ok(value);
+        match value {
+            JValue::Void => Ok(value),
+            JValue::Ref(_) if !is_reference_descriptor(want) && want != "V" => {
+                Ok(self.adapt_value_for_descriptor(want, value))
+            }
+            JValue::Ref(_) => Ok(value),
+            primitive if is_reference_descriptor(want) => self.box_value(got, primitive),
+            primitive => Ok(primitive),
         }
-        let Some(impl_ret) = method_return_descriptor(impl_descriptor) else {
-            return Ok(value);
-        };
-        self.box_primitive_for_lambda(impl_ret, value)
     }
 
-    fn box_primitive_for_lambda(&mut self, impl_return_desc: &str, value: JValue) -> Result<JValue, String> {
-        match impl_return_desc {
-            "Z" => self.invoke_static("java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", vec![value]),
-            "B" => self.invoke_static("java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;", vec![value]),
-            "S" => self.invoke_static("java/lang/Short", "valueOf", "(S)Ljava/lang/Short;", vec![value]),
-            "C" => self.invoke_static("java/lang/Character", "valueOf", "(C)Ljava/lang/Character;", vec![value]),
-            "I" => self.invoke_static("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", vec![value]),
-            "J" => self.invoke_static("java/lang/Long", "valueOf", "(J)Ljava/lang/Long;", vec![value]),
-            "F" => self.invoke_static("java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", vec![value]),
-            "D" => self.invoke_static("java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", vec![value]),
-            _ => Ok(value),
-        }
+    /// Box `value` into the wrapper class of the primitive descriptor `desc`;
+    /// references pass through.
+    pub(in crate::interpreter) fn box_value(&mut self, desc: &str, value: JValue) -> Result<JValue, String> {
+        let (wrapper, value_of) = match desc {
+            "Z" => ("java/lang/Boolean", "(Z)Ljava/lang/Boolean;"),
+            "B" => ("java/lang/Byte", "(B)Ljava/lang/Byte;"),
+            "S" => ("java/lang/Short", "(S)Ljava/lang/Short;"),
+            "C" => ("java/lang/Character", "(C)Ljava/lang/Character;"),
+            "I" => ("java/lang/Integer", "(I)Ljava/lang/Integer;"),
+            "J" => ("java/lang/Long", "(J)Ljava/lang/Long;"),
+            "F" => ("java/lang/Float", "(F)Ljava/lang/Float;"),
+            "D" => ("java/lang/Double", "(D)Ljava/lang/Double;"),
+            _ => return Ok(value),
+        };
+        self.invoke_static(wrapper, "valueOf", value_of, vec![value])
     }
 
     // ------------------------------------------------------------------
