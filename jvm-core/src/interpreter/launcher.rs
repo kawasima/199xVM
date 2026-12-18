@@ -3,7 +3,7 @@ use std::rc::Rc;
 use crate::heap::{JObject, JValue};
 
 use super::method::{Invoked, Method};
-use super::{StdioMode, ThreadState, Vm, TIME_SLICE};
+use super::{StdioMode, Vm};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessExit {
@@ -109,45 +109,12 @@ impl JvmProcess {
         while rounds < max_rounds {
             rounds += 1;
             let current_id = self.vm.scheduler.current_thread().id;
-            let state = self.vm.scheduler.current_thread().state;
-
-            match state {
-                ThreadState::Runnable => {
-                    let mut call_stack =
-                        std::mem::take(&mut self.vm.scheduler.current_thread_mut().call_stack);
-                    let result = self.vm.run_trampoline_steps(&mut call_stack, TIME_SLICE);
-                    self.vm.scheduler.current_thread_mut().call_stack = call_stack;
-
-                    match result {
-                        Ok(Some(_)) => {
-                            self.vm.scheduler.current_thread_mut().state = ThreadState::Terminated;
-                        }
-                        Ok(None) => {
-                            let thread = self.vm.scheduler.current_thread_mut();
-                            match thread.state {
-                                ThreadState::Yielded | ThreadState::Sleeping => {
-                                    thread.state = ThreadState::Runnable;
-                                }
-                                _ => {}
-                            }
-                        }
-                        Err(e) => {
-                            self.vm.scheduler.current_thread_mut().state = ThreadState::Terminated;
-                            if current_id == 0 {
-                                let exit = self.exit_for_main_thread_error(e);
-                                self.finish(exit);
-                                return ProcessState::Exited;
-                            }
-                        }
-                    }
+            if let Some(Err(e)) = self.vm.take_turn() {
+                if current_id == 0 {
+                    let exit = self.exit_for_main_thread_error(e);
+                    self.finish(exit);
+                    return ProcessState::Exited;
                 }
-                ThreadState::Terminated => {}
-                ThreadState::Yielded | ThreadState::Sleeping => {
-                    self.vm.scheduler.current_thread_mut().state = ThreadState::Runnable;
-                }
-                ThreadState::Joining(_)
-                | ThreadState::WaitingOnMonitor(_)
-                | ThreadState::WaitingOnCondition(_) => {}
             }
 
             self.vm.scheduler.wake_joiners();

@@ -861,6 +861,16 @@ fn lambda_is_an_instance_of_a_class_implementing_its_interface() {
 }
 
 #[test]
+fn thread_lifecycle_dispatches_uncaught_exceptions() {
+    let result = run_jar_test("ThreadLifecycleTest", "run", "()Ljava/lang/String;");
+    // Same output as JDK 25 on the host.
+    assert_eq!(
+        result,
+        "main<system;NEW,true,failing:own,TERMINATED,null;default:plain:group;true,false"
+    );
+}
+
+#[test]
 fn inheritable_thread_local_values_follow_the_creating_thread() {
     let result = run_jar_test(
         "InheritableThreadLocalTest",

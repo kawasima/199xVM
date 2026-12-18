@@ -979,18 +979,17 @@ impl Vm {
             return Err("java/lang/IllegalThreadStateException: thread already started".to_owned());
         }
 
+        // The thread runs Thread.runThread(), which runs run() and handles
+        // what the VM handles around it in the JDK.
+        let body = self
+            .find_method_by_name("java/lang/Thread", "runThread", "()V")
+            .ok_or_else(|| "java/lang/NoSuchMethodError: java.lang.Thread.runThread()V".to_owned())?;
         let id = self.scheduler.spawn(Some(Rc::clone(&thread_obj)));
-
-        // Build a frame for `run()V` on the Thread object.
-        let class_name = thread_obj.borrow().class_name.clone();
-        match self.invoke_by_name(thread_obj, &class_name, "run", "()V", vec![], false)? {
+        match self.invoke_method(&body, Some(thread_obj), vec![], false)? {
             method::Invoked::Frame(frame_info) => {
                 self.scheduler.thread_mut(id).unwrap().call_stack.push(frame_info);
             }
-            method::Invoked::Returned(_) => {
-                // A native run() already finished.
-                self.scheduler.thread_mut(id).unwrap().state = ThreadState::Terminated;
-            }
+            method::Invoked::Returned(_) => unreachable!("Thread.runThread() is bytecode"),
         }
         Ok(id)
     }
@@ -1008,12 +1007,20 @@ impl Vm {
     }
 
     /// Get the java.lang.Thread object for the current thread.
-    /// Creates one lazily for the main thread if it doesn't exist.
     pub(in crate::interpreter) fn current_thread_object(&mut self) -> JRef {
         if let Some(ref obj) = self.scheduler.current_thread().thread_object {
             return Rc::clone(obj);
         }
-        // Main thread — create a Thread object lazily.
+        self.main_thread_object()
+    }
+
+    /// The main thread's java.lang.Thread object, made on first use: the VM
+    /// starts the main thread without one. Every other thread is started
+    /// from its object.
+    fn main_thread_object(&mut self) -> JRef {
+        if let Some(obj) = self.scheduler.thread(0).and_then(|t| t.thread_object.clone()) {
+            return obj;
+        }
         // Use tid=0 to avoid collision with Thread.nextId which starts at 1.
         let obj = JObject::new("java/lang/Thread");
         {
@@ -1023,13 +1030,46 @@ impl Vm {
             b.fields.insert("priority".to_owned(), JValue::Int(5));
             b.fields.insert("daemon".to_owned(), JValue::Int(0));
         }
-        self.scheduler.current_thread_mut().thread_object = Some(Rc::clone(&obj));
+        if let Some(main) = self.scheduler.thread_mut(0) {
+            main.thread_object = Some(Rc::clone(&obj));
+        }
         obj
     }
 
     /// Find the thread ID associated with a java.lang.Thread object.
     pub(in crate::interpreter) fn find_thread_id_by_object(&self, thread_obj: &JRef) -> Option<ThreadId> {
         self.scheduler.find_thread_id_by_object(thread_obj)
+    }
+
+    /// The ordinal of the `Thread.State` of a thread.
+    pub(in crate::interpreter) fn thread_status(&self, thread_obj: &JRef) -> i32 {
+        // Thread.State: NEW, RUNNABLE, BLOCKED, WAITING, TIMED_WAITING, TERMINATED.
+        let Some(id) = self.find_thread_id_by_object(thread_obj) else { return 0 };
+        match self.scheduler.thread(id).map(|t| t.state) {
+            Some(ThreadState::Runnable | ThreadState::Yielded) => 1,
+            Some(ThreadState::WaitingOnMonitor(_)) => 2,
+            Some(ThreadState::WaitingOnCondition(_) | ThreadState::Joining(_)) => 3,
+            Some(ThreadState::Sleeping) => 4,
+            Some(ThreadState::Terminated) | None => 5,
+        }
+    }
+
+    /// The java.lang.Thread objects of the threads that have not terminated.
+    pub(in crate::interpreter) fn live_thread_objects(&mut self) -> Vec<JValue> {
+        self.main_thread_object();
+        self.scheduler
+            .threads
+            .iter()
+            .filter(|t| t.state != ThreadState::Terminated)
+            .filter_map(|t| t.thread_object.clone())
+            .map(|t| JValue::Ref(Some(t)))
+            .collect()
+    }
+
+    /// Whether the current thread holds the monitor of `obj`.
+    pub(in crate::interpreter) fn holds_lock(&self, obj: &JRef) -> bool {
+        let thread_id = self.scheduler.current_thread().id;
+        self.monitors.get(&Self::object_id(obj)).is_some_and(|m| m.owner == Some(thread_id))
     }
 
     /// Check if a thread (identified by its java.lang.Thread object) is alive.

@@ -191,99 +191,67 @@ impl Vm {
         }
     }
 
+    /// Give the current thread its turn: a time slice, if it can run. Returns
+    /// `Some` when the thread terminated in that turn, with the value its
+    /// bottom frame returned or the exception that ended it.
+    pub(crate) fn take_turn(&mut self) -> Option<Result<JValue, String>> {
+        use super::{ThreadState, TIME_SLICE};
+
+        if self.scheduler.current_thread().state != ThreadState::Runnable {
+            return None;
+        }
+        let mut call_stack = std::mem::take(&mut self.scheduler.current_thread_mut().call_stack);
+        let result = self.run_trampoline_steps(&mut call_stack, TIME_SLICE);
+        let thread = self.scheduler.current_thread_mut();
+        thread.call_stack = call_stack;
+        match result {
+            Ok(None) => {
+                // The slice ran out, or the thread yielded or slept: it can run
+                // again once the other threads have had their turn.
+                if matches!(thread.state, ThreadState::Yielded | ThreadState::Sleeping) {
+                    thread.state = ThreadState::Runnable;
+                }
+                None
+            }
+            Ok(Some(value)) => {
+                thread.state = ThreadState::Terminated;
+                Some(Ok(value))
+            }
+            Err(e) => {
+                thread.state = ThreadState::Terminated;
+                Some(Err(e))
+            }
+        }
+    }
+
     /// Run all green threads to completion using cooperative scheduling.
     /// The main thread (id=0) call_stack must already be populated.
     /// Returns the final return value from the main thread.
     pub(crate) fn run_all_threads(&mut self) -> Result<JValue, String> {
-        use super::ThreadState;
-        use super::TIME_SLICE;
-
         let mut iter_count = 0usize;
         loop {
             iter_count += 1;
-            let current_id = self.scheduler.current_thread().id;
-            let state = self.scheduler.current_thread().state;
-
             if iter_count > 500_000 {
                 return Err(format!("Scheduler timeout: {} iterations, {}", iter_count, self.scheduler.alive_thread_summary()));
             }
-
-            match state {
-                ThreadState::Runnable => {
-                    // Take the call_stack out of ThreadContext for borrowing.
-                    let mut call_stack = std::mem::take(
-                        &mut self.scheduler.current_thread_mut().call_stack
-                    );
-
-                    let result = self.run_trampoline_steps(&mut call_stack, TIME_SLICE);
-
-                    // Put the call_stack back.
-                    self.scheduler.current_thread_mut().call_stack = call_stack;
-
-                    match result {
-                        Ok(Some(val)) => {
-                            // Thread completed.
-                            self.scheduler.current_thread_mut().state = ThreadState::Terminated;
-                            if current_id == 0 {
-                                // Main thread finished — drain remaining threads
-                                // then return the result.
-                                self.drain_non_main_threads()?;
-                                // Restore current thread to main so that
-                                // subsequent VM calls (pending_exception,
-                                // Thread.currentThread, monitors) see the
-                                // correct context.
-                                self.scheduler.reset_to_main();
-                                return Ok(val);
-                            }
-                        }
-                        Ok(None) => {
-                            // Time slice exhausted or voluntary yield/sleep.
-                            // Normalize Yielded/Sleeping back to Runnable so
-                            // this thread can be scheduled again after other
-                            // threads get a turn.
-                            let thread = self.scheduler.current_thread_mut();
-                            match thread.state {
-                                ThreadState::Yielded | ThreadState::Sleeping => {
-                                    thread.state = ThreadState::Runnable;
-                                }
-                                _ => {}
-                            }
-                        }
-                        Err(e) => {
-                            // Unhandled exception — terminate thread.
-                            self.scheduler.current_thread_mut().state = ThreadState::Terminated;
-                            if current_id == 0 {
-                                return Err(e);
-                            }
-                            // Non-main thread terminated with unhandled exception — silently ignore.
-                            // (In a real JVM this would invoke UncaughtExceptionHandler.)
-                        }
-                    }
-                }
-                ThreadState::Terminated => {
-                    // Skip terminated threads.
-                }
-                ThreadState::Yielded | ThreadState::Sleeping => {
-                    // Voluntary yield — set back to Runnable so this thread
-                    // can be scheduled again after other threads get a turn.
-                    self.scheduler.current_thread_mut().state = ThreadState::Runnable;
-                }
-                ThreadState::Joining(_)
-                | ThreadState::WaitingOnMonitor(_) | ThreadState::WaitingOnCondition(_) => {
-                    // Blocked — skip to next thread.
+            let current_id = self.scheduler.current_thread().id;
+            if let Some(end) = self.take_turn() {
+                if current_id == 0 {
+                    let value = end?;
+                    // Main thread finished: run the remaining threads, then
+                    // return to the main thread's context so that later VM
+                    // calls (pending_exception, Thread.currentThread,
+                    // monitors) see it.
+                    self.drain_non_main_threads()?;
+                    self.scheduler.reset_to_main();
+                    return Ok(value);
                 }
             }
-
-            // Wake joiners/sleeping threads before trying to advance.
             self.scheduler.wake_joiners();
-
-            // Advance to next runnable thread.
             if !self.scheduler.advance() {
-                // No runnable threads — check for deadlock or all terminated.
                 if self.scheduler.all_terminated() {
                     return Ok(JValue::Void);
                 }
-                // Check if only blocked threads remain (potential deadlock).
                 if self.scheduler.runnable_count() == 0 {
                     return Err("Deadlock: no runnable threads".to_owned());
                 }
@@ -294,42 +262,16 @@ impl Vm {
     /// After the main thread finishes, run remaining non-daemon threads
     /// to completion (or timeout).
     fn drain_non_main_threads(&mut self) -> Result<(), String> {
-        use super::ThreadState;
-        use super::TIME_SLICE;
-
         // Simple bound to prevent infinite drain.
         let max_iterations = 100_000;
         let mut iterations = 0;
-
         while !self.scheduler.only_main_alive() && iterations < max_iterations {
             iterations += 1;
             self.scheduler.wake_joiners();
-
             if !self.scheduler.advance() {
                 break;
             }
-
-            let state = self.scheduler.current_thread().state;
-            match state {
-                ThreadState::Yielded | ThreadState::Sleeping => {
-                    self.scheduler.current_thread_mut().state = ThreadState::Runnable;
-                }
-                ThreadState::Runnable => {}
-                _ => continue,
-            }
-
-            let mut call_stack = std::mem::take(
-                &mut self.scheduler.current_thread_mut().call_stack
-            );
-            let result = self.run_trampoline_steps(&mut call_stack, TIME_SLICE);
-            self.scheduler.current_thread_mut().call_stack = call_stack;
-
-            match result {
-                Ok(Some(_)) | Err(_) => {
-                    self.scheduler.current_thread_mut().state = ThreadState::Terminated;
-                }
-                Ok(None) => {}
-            }
+            self.take_turn();
         }
         if !self.scheduler.only_main_alive() {
             let summary = self.scheduler.alive_thread_summary();

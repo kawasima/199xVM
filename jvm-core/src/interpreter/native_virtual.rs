@@ -679,6 +679,9 @@ impl super::Vm {
                     let alive = self.thread_is_alive(this);
                     return Some(JValue::Int(if alive { 1 } else { 0 }));
                 }
+                ("threadStatus", "()I") => {
+                    return Some(JValue::Int(self.thread_status(this)));
+                }
                 _ => {}
             }
         }

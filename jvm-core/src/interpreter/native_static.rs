@@ -699,6 +699,19 @@ impl super::Vm {
                 let obj = self.current_thread_object();
                 Some(JValue::Ref(Some(obj)))
             }
+            ("java/lang/Thread", "holdsLock", "(Ljava/lang/Object;)Z") => {
+                match _args.first().and_then(|v| v.as_ref()) {
+                    Some(obj) => Some(JValue::Int(self.holds_lock(obj) as i32)),
+                    None => {
+                        self.throw_null_pointer("holdsLock: obj is null");
+                        Some(JValue::Int(0))
+                    }
+                }
+            }
+            ("java/lang/Thread", "getThreads", "()[Ljava/lang/Thread;") => {
+                let threads = self.live_thread_objects();
+                Some(JValue::Ref(Some(JObject::new_array("[Ljava/lang/Thread;", threads))))
+            }
             ("java/lang/Thread", "yield", "()V") => {
                 // Cooperative yield — force immediate context switch by
                 // temporarily marking the thread as non-Runnable. The scheduler
