@@ -32,8 +32,6 @@ export interface GenericEnv {
   resolve(className: string): string;
   /** Generic shape of a class, or undefined when the class is unknown. */
   genericClass(className: string): GenericClass | undefined;
-  /** `sub` is a subtype of `sup`, compared by erasure. */
-  isSubtype(sup: Type, sub: Type): boolean;
 }
 
 /** Type arguments for type variables, which are told apart by the type parameters that declare them. */
@@ -151,7 +149,7 @@ export function boundOf(p: TypeParam): ClassType {
 /** The class and interface types whose members `t` has: itself, an intersection's types, or a type variable's bound's (JLS 4.4, 4.9). */
 export function memberTypes(t: ClassType): ClassType[] {
   if (t.typeVar) return memberTypes(boundOf(t.typeVar));
-  return t.bounds ?? [t];
+  return t.bounds ? t.bounds.flatMap(memberTypes) : [t];
 }
 
 /** Whether `a` and `b` are the same type or type argument, type arguments included (JLS 4.3.4, 4.9). */
@@ -217,61 +215,6 @@ export function asSuper(env: GenericEnv, t: ClassType, target: string, seen = ne
     if (found) return found;
   }
   return undefined;
-}
-
-/**
- * Infer bindings for the type variables in `vars` so that `arg` is compatible
- * with `param` (JLS 18.2.2, simplified). A variable bound twice keeps the more
- * general of the two types, or Object when neither is a subtype of the other,
- * so that a cast the compiler inserts for it can never fail on a value that
- * javac's inference would have allowed. Primitives are boxed; parameterized
- * types are matched argument by argument through `asSuper`. A `? super`
- * argument gives only a lower bound, which this inference does not use.
- */
-export function unify(env: GenericEnv, param: Type, arg: Type, vars: Set<TypeParam>, out: Bindings): void {
-  const p = typeof param === "object" && "className" in param ? param : undefined;
-  if (p?.typeVar && vars.has(p.typeVar)) {
-    bind(env, out, p.typeVar, boxed(arg));
-    return;
-  }
-  if (typeof param === "object" && "array" in param) {
-    if (typeof arg === "object" && "array" in arg && typeof arg.array === "object") unify(env, param.array, arg.array, vars, out);
-    return;
-  }
-  const pc = classTypeOf(param);
-  const ac = classTypeOf(arg);
-  if (!pc?.typeArgs?.length || !ac) return;
-  const view = asSuper(env, ac, pc.className);
-  if (!view?.typeArgs || view.typeArgs.length !== pc.typeArgs.length) return;
-  pc.typeArgs.forEach((pa, i) => {
-    const va = view.typeArgs![i];
-    if (isWildcard(pa) && pa.wildcard !== "extends") return;
-    const pt = isWildcard(pa) ? pa.bound : pa;
-    const vt = isWildcard(va) ? (va.wildcard === "extends" ? va.bound : undefined) : va;
-    if (pt && vt) unify(env, pt, vt, vars, out);
-  });
-}
-
-function bind(env: GenericEnv, out: Bindings, p: TypeParam, t: Type): void {
-  const prev = out.get(p);
-  out.set(p, prev === undefined ? t : leastGeneral(env, upperBound(prev), t));
-}
-
-/**
- * A type both `a` and `b` belong to: the one that is a supertype of the
- * other, without type arguments the other does not share, else Object.
- */
-function leastGeneral(env: GenericEnv, a: Type, b: Type): Type {
-  if (identicalTypes(a, b)) return a;
-  for (const [sup, sub] of [[a, b], [b, a]]) {
-    if (!env.isSubtype(sup, sub)) continue;
-    const supClass = classTypeOf(sup);
-    if (!supClass?.typeArgs) return sup;
-    const subClass = classTypeOf(sub);
-    const view = subClass && asSuper(env, subClass, supClass.className);
-    return view && identicalTypes(view, supClass) ? sup : { className: supClass.className };
-  }
-  return OBJECT;
 }
 
 // ----------------------------------------------------------------------------
