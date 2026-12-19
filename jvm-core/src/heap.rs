@@ -5,7 +5,6 @@
 //! decoder invocations like Raoh.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -180,12 +179,16 @@ impl JValue {
 pub type JRef = Rc<RefCell<JObject>>;
 
 /// A heap-allocated Java object.
+/// The instance fields of an object. Field names come from class files the
+/// VM runs, so a fast hash serves better than one resistant to collisions.
+pub type Fields = rustc_hash::FxHashMap<String, JValue>;
+
 #[derive(Debug)]
 pub struct JObject {
     /// The fully-qualified internal class name (e.g. `"java/lang/String"`).
     pub class_name: String,
-    /// Instance fields keyed by field name.
-    pub fields: HashMap<String, JValue>,
+    /// Instance fields keyed by field name (see `Vm::instance_field_key`).
+    pub fields: Fields,
     /// Underlying native payload for special types (String content, arrays, etc.).
     pub native: NativePayload,
     /// Loader-scoped identity of the object's class when the VM created the
@@ -229,7 +232,7 @@ impl JObject {
     pub fn with_field_capacity(class_name: impl Into<String>, field_count: usize) -> JRef {
         Rc::new(RefCell::new(JObject {
             class_name: class_name.into(),
-            fields: HashMap::with_capacity(field_count),
+            fields: Fields::with_capacity_and_hasher(field_count, Default::default()),
             native: NativePayload::None,
             class_id: None,
         }))
@@ -239,7 +242,7 @@ impl JObject {
     pub fn new_string(s: impl Into<String>) -> JRef {
         Rc::new(RefCell::new(JObject {
             class_name: "java/lang/String".to_owned(),
-            fields: HashMap::new(),
+            fields: Fields::default(),
             native: NativePayload::JavaString(JavaStringValue::new(s)),
             class_id: None,
         }))
@@ -254,7 +257,7 @@ impl JObject {
     pub fn new_string_value(value: JavaStringValue) -> JRef {
         Rc::new(RefCell::new(JObject {
             class_name: "java/lang/String".to_owned(),
-            fields: HashMap::new(),
+            fields: Fields::default(),
             native: NativePayload::JavaString(value),
             class_id: None,
         }))
@@ -264,7 +267,7 @@ impl JObject {
     pub fn new_array(class_name: impl Into<String>, elements: Vec<JValue>) -> JRef {
         Rc::new(RefCell::new(JObject {
             class_name: class_name.into(),
-            fields: HashMap::new(),
+            fields: Fields::default(),
             native: NativePayload::Array(elements),
             class_id: None,
         }))

@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::class_file::Attribute;
@@ -1260,10 +1259,7 @@ impl super::Vm {
             }
             (c, "clone") if c == "java/lang/Object" || c.starts_with('[') => {
                 let src = this.borrow();
-                let mut fields = HashMap::new();
-                for (k, v) in &src.fields {
-                    fields.insert(k.clone(), v.clone());
-                }
+                let fields = src.fields.clone();
                 let native = match &src.native {
                     NativePayload::None => NativePayload::None,
                     NativePayload::JavaString(s) => NativePayload::JavaString(s.clone()),

@@ -19,6 +19,7 @@ use crate::class_file::{
 };
 use cp_cache::{Resolved, ResolvedFieldEntry};
 use crate::heap::{JavaStringValue, JObject, JRef, JValue};
+use rustc_hash::FxHashMap;
 use class_identity::{ClassId, ClassIdentityRegistry, ClassKind, ClassRecord, DefineClassError, LoaderId};
 pub(crate) use method::Method;
 
@@ -51,7 +52,7 @@ pub(super) struct ResolvedFieldTarget {
 /// ClassId → method name → descriptor → result per [`MethodLookupMode`].
 /// Nested so that a hit is found with `&str` keys, without allocating.
 type MethodLookupCache =
-    HashMap<ClassId, HashMap<String, HashMap<String, [Option<Rc<MethodLookup>>; 2]>>>;
+    FxHashMap<ClassId, FxHashMap<String, FxHashMap<String, [Option<Rc<MethodLookup>>; 2]>>>;
 
 /// Whether a method lookup implements resolution (JVMS 5.4.3.3) or
 /// selection (JVMS 5.4.6).
@@ -527,6 +528,11 @@ pub struct Vm {
     method_tables: HashMap<ClassId, Rc<[Rc<Method>]>>,
     /// Positive method lookup results keyed by loader-scoped class identity.
     method_lookup_cache: MethodLookupCache,
+    /// The method selected (JVMS 5.4.6) for a receiver class and a resolved
+    /// method, by the resolved method's identity. Each entry holds the
+    /// resolved method too, so its address names no other method while the
+    /// entry exists.
+    selections: FxHashMap<(ClassId, *const Method), (Rc<Method>, Rc<Method>)>,
     /// Every superclass and superinterface of a class, built on its first
     /// subtype check.
     supertypes: HashMap<ClassId, Rc<HashSet<ClassId>>>,
@@ -597,7 +603,8 @@ impl Vm {
         Vm {
             classes_by_id: HashMap::new(),
             method_tables: HashMap::new(),
-            method_lookup_cache: HashMap::new(),
+            method_lookup_cache: FxHashMap::default(),
+            selections: FxHashMap::default(),
             supertypes: HashMap::new(),
             class_links: HashMap::new(),
             linking: HashSet::new(),
@@ -1148,6 +1155,7 @@ impl Vm {
     fn forget_resolutions_against(&mut self, class_id: ClassId) {
         self.method_tables.remove(&class_id);
         self.method_lookup_cache.clear();
+        self.selections.clear();
         for class in self.classes_by_id.values() {
             if let LazyClass::Ready(cf) = class {
                 cf.constant_pool.cache.borrow_mut().iter_mut().filter(|entry| cp_cache::is_method(entry)).for_each(|entry| *entry = None);

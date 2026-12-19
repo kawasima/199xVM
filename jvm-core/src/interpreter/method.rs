@@ -261,6 +261,16 @@ impl Vm {
         if resolved.is_private() || resolved.is_signature_polymorphic() {
             return Ok(Rc::clone(resolved));
         }
+        let key = (receiver_class_id, Rc::as_ptr(resolved));
+        if let Some((_, selected)) = self.selections.get(&key) {
+            return Ok(Rc::clone(selected));
+        }
+        let selected = self.select_uncached(receiver_class_id, resolved)?;
+        self.selections.insert(key, (Rc::clone(resolved), Rc::clone(&selected)));
+        Ok(selected)
+    }
+
+    fn select_uncached(&mut self, receiver_class_id: ClassId, resolved: &Rc<Method>) -> Result<Rc<Method>, String> {
         let mut start = receiver_class_id;
         loop {
             let lookup = self.lookup_method(start, &resolved.name, &resolved.descriptor, MethodLookupMode::Select);
