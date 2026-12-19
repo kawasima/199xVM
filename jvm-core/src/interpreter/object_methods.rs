@@ -3,7 +3,7 @@
 //! what the method handle JDK 25 builds does, over the record's components.
 
 use crate::class_file::{ConstantPoolEntry, ConstantPoolRefs};
-use crate::class_writer::{split_method_type, ClassWriter, Code, CodeBuilder};
+use crate::class_writer::{ClassWriter, Code, CodeBuilder};
 use crate::heap::JValue;
 
 use super::call_site::{BootstrapCall, CallSite};
@@ -56,17 +56,28 @@ impl Component {
 impl Vm {
     /// Link an `ObjectMethods.bootstrap` call site, whose static arguments
     /// are the record class, its component names separated by `;`, and a
-    /// getter for each component.
+    /// getter for each component. The checks and their exceptions are those
+    /// of JDK 25 `ObjectMethods.bootstrap`.
     pub(super) fn link_object_method(&mut self, call: &BootstrapCall) -> Result<CallSite, String> {
         let cp: &[ConstantPoolEntry] = &call.caller.cp;
         let (record_index, names_index, getters) = match call.arguments {
             [record, names, getters @ ..] => (*record, *names, getters),
-            _ => return Err(self.bootstrap_error("ObjectMethods.bootstrap needs the record class and its names".to_owned())),
+            _ => return Err(self.bootstrap_arguments_error("ObjectMethods.bootstrap needs the record class and its names".to_owned())),
         };
         let (ConstantPoolEntry::Class { .. }, ConstantPoolEntry::String { string_index }) = (cp.entry(record_index), cp.entry(names_index))
         else {
-            return Err(self.bootstrap_error("ObjectMethods.bootstrap needs a Class and a String".to_owned()));
+            return Err(self.bootstrap_arguments_error("ObjectMethods.bootstrap needs a Class and a String".to_owned()));
         };
+        let mut components = Vec::with_capacity(getters.len());
+        for &getter in getters {
+            if !matches!(cp.entry(getter), ConstantPoolEntry::MethodHandle { .. }) {
+                return Err(self.bootstrap_arguments_error(format!("the getter {:?} is not a MethodHandle", cp.entry(getter))));
+            }
+            let (kind, owner, name, descriptor) = cp.method_handle(getter);
+            components.push((kind, owner.to_owned(), name.to_owned(), descriptor.to_owned()));
+        }
+        // The static arguments are resolved before the bootstrap method runs.
+        let record_class = self.resolve_symbolic_class(call.caller.class_id, cp, record_index)?;
         let record = cp.class_name(record_index).to_owned();
         let names = cp.string_value(*string_index);
         let names: Vec<Vec<u16>> = if names.utf16().is_empty() {
@@ -74,16 +85,20 @@ impl Vm {
         } else {
             names.utf16().split(|&unit| unit == u16::from(b';')).map(<[u16]>::to_vec).collect()
         };
-        let mut components = Vec::with_capacity(getters.len());
-        for &getter in getters {
-            if !matches!(cp.entry(getter), ConstantPoolEntry::MethodHandle { .. }) {
-                return Err(self.bootstrap_error(format!("the getter {:?} is not a MethodHandle", cp.entry(getter))));
-            }
-            let (kind, owner, name, descriptor) = cp.method_handle(getter);
-            components.push((kind, owner.to_owned(), name.to_owned(), descriptor.to_owned()));
+
+        let object = self.core_class_id("java/lang/Object")?;
+        let expected_type = match call.name {
+            "equals" => vec![record_class, object, self.primitive_class("boolean")],
+            "hashCode" => vec![record_class, self.primitive_class("int")],
+            "toString" => vec![record_class, self.core_class_id("java/lang/String")?],
+            name => return Err(self.vm_error("java/lang/IllegalArgumentException", name.to_owned())),
+        };
+        if call.invocation_type != expected_type.as_slice() {
+            let detail = format!("Bad method type: {}", self.method_type_text(call.invocation_type)?);
+            return Err(self.vm_error("java/lang/IllegalArgumentException", detail));
         }
         if call.name == "toString" && names.len() != components.len() {
-            let detail = format!("{} names for {} getters", names.len(), components.len());
+            let detail = "Name list and accessor list do not match".to_owned();
             return Err(self.vm_error("java/lang/IllegalArgumentException", detail));
         }
         let components: Vec<Component> = components
@@ -92,11 +107,10 @@ impl Vm {
             .map(|(i, getter)| Component { name: names.get(i).cloned().unwrap_or_default(), getter })
             .collect();
 
-        let record_class = self.resolve_symbolic_class(call.caller.class_id, cp, record_index)?;
         let class_name = self.spun_class_name(call.caller, "ObjectMethods");
         let mut class = ClassWriter::new(ACC_FINAL | ACC_SUPER | ACC_SYNTHETIC, &class_name, "java/lang/Object", &[]);
-        let code = match (call.name, call.method_type) {
-            ("toString", _) if is_type(call.method_type, &record, "Ljava/lang/String;", 1) => {
+        let code = match call.name {
+            "toString" => {
                 let mirror = self.mirror(record_class);
                 let simple = self.invoke_virtual(mirror, "java/lang/Class", "getSimpleName", "()Ljava/lang/String;", vec![])?;
                 let simple = match simple {
@@ -105,28 +119,13 @@ impl Vm {
                 };
                 to_string(&mut class, &record, &simple, &components)
             }
-            ("hashCode", _) if is_type(call.method_type, &record, "I", 1) => hash_code(&mut class, &record, &components),
-            ("equals", _) if is_type(call.method_type, &record, "Z", 2) => equals(&mut class, &record, &components),
-            (name, method_type) => {
-                let detail = format!("Illegal method name {name} or type {method_type}");
-                return Err(self.vm_error("java/lang/IllegalArgumentException", detail));
-            }
+            "hashCode" => hash_code(&mut class, &record, &components),
+            _ => equals(&mut class, &record, &components),
         };
         class.method(ACC_STATIC, call.name, call.method_type, code);
         let target = self.define_call_site_target(call.caller, &class.finish(), call.name, call.method_type)?;
         Ok(CallSite::Invoke(target))
     }
-}
-
-/// Whether `method_type` takes the record (and, with `arity` 2, an
-/// `Object`) and returns `returns`.
-fn is_type(method_type: &str, record: &str, returns: &str, arity: usize) -> bool {
-    let (params, ret) = split_method_type(method_type);
-    let record = format!("L{record};");
-    ret == returns
-        && params.len() == arity
-        && params[0] == record
-        && params.get(1).is_none_or(|p| p == "Ljava/lang/Object;")
 }
 
 /// `SimpleName[a=1, b=x]`, each value as `String.valueOf` formats it.

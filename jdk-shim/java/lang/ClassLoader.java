@@ -49,6 +49,19 @@ public abstract class ClassLoader {
 
     public static native ClassLoader getSystemClassLoader();
 
+    /**
+     * Returns the platform class loader.  All
+     * <a href="#builtinLoaders">platform classes</a> are visible to
+     * the platform class loader.
+     *
+     * @return  The platform {@code ClassLoader}.
+     *
+     * @since 9
+     */
+    public static ClassLoader getPlatformClassLoader() {
+        return jdk.internal.loader.ClassLoaders.platformClassLoader();
+    }
+
     public static URL getSystemResource(String name) {
         return getSystemClassLoader().getResource(name);
     }

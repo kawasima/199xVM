@@ -63,7 +63,6 @@ public class Thread implements Runnable {
     private Runnable target;
     // The VM sets the main thread's to the system class loader.
     private volatile ClassLoader contextClassLoader;
-    // null only for the main thread, whose object the VM makes without a constructor
     private ThreadGroup group;
 
     // null unless explicitly set
@@ -307,7 +306,7 @@ public class Thread implements Runnable {
         if (isTerminated()) {
             return null;
         }
-        return (group != null) ? group : ThreadGroup.MAIN;
+        return group;
     }
 
     /**

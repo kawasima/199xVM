@@ -35,37 +35,80 @@ pub(crate) struct SwitchSite {
 }
 
 impl Vm {
-    /// Link a `typeSwitch` or (`is_enum`) `enumSwitch` call site.
+    /// Link a `typeSwitch` or (`is_enum`) `enumSwitch` call site. The checks
+    /// and their messages are those of JDK 25 `SwitchBootstraps`; each
+    /// failure is an `IllegalArgumentException`.
     pub(super) fn link_switch(&mut self, call: &BootstrapCall, is_enum: bool) -> Result<CallSite, String> {
         let caller = call.caller;
         let cp: &[ConstantPoolEntry] = &caller.cp;
-        // enumSwitch names the constants of the enum its selector has.
-        let enum_class = if is_enum {
-            let (params, _) = Self::parse_method_descriptor_tokens(call.method_type);
-            let selector_type = params.first().cloned().unwrap_or_default();
-            Some(self.resolve_descriptor_class(caller.class_id, &selector_type)?)
-        } else {
-            None
+        let int = self.primitive_class("int");
+        let enum_class = self.core_class_id("java/lang/Enum")?;
+        let valid_type = match call.invocation_type {
+            [selector, index, ret] if *index == int && *ret == int => {
+                !is_enum || (*selector != enum_class && self.is_subtype_of(*selector, enum_class))
+            }
+            _ => false,
         };
+        if !valid_type {
+            let detail = format!("Illegal invocation type {}", self.method_type_text(call.invocation_type)?);
+            return Err(self.vm_error("java/lang/IllegalArgumentException", detail));
+        }
+        // enumSwitch names the constants of the enum its selector has.
+        let selector_enum = is_enum.then(|| call.invocation_type[0]);
         let mut labels = Vec::with_capacity(call.arguments.len());
         for &index in call.arguments {
-            let label = match (cp.entry(index), enum_class) {
-                (ConstantPoolEntry::Class { .. }, _) => SwitchLabel::Class(self.resolve_symbolic_class(caller.class_id, cp, index)?),
+            let label = match (cp.entry(index), selector_enum) {
+                (ConstantPoolEntry::Class { .. }, None) => SwitchLabel::Class(self.resolve_symbolic_class(caller.class_id, cp, index)?),
+                (ConstantPoolEntry::Class { .. }, Some(selector)) => {
+                    let class = self.resolve_symbolic_class(caller.class_id, cp, index)?;
+                    if class != selector {
+                        let label = self.class_text(class)?;
+                        let expected = self.class_text(selector)?;
+                        let detail = format!("the Class label: {label}, expected the provided enum class: {expected}");
+                        return Err(self.vm_error("java/lang/IllegalArgumentException", detail));
+                    }
+                    SwitchLabel::Class(class)
+                }
                 (ConstantPoolEntry::String { string_index }, None) => SwitchLabel::String(cp.string_value(*string_index)),
                 (ConstantPoolEntry::String { string_index }, Some(class)) => {
                     SwitchLabel::Enum { class, name: cp.string_value(*string_index) }
                 }
                 (ConstantPoolEntry::Integer(value), None) => SwitchLabel::Int(*value),
-                (ConstantPoolEntry::Dynamic { .. }, _) => self.enum_desc_label(caller, index)?,
-                (other, _) => {
-                    let detail = format!("label with illegal type found: {other:?}");
-                    return Err(self.bootstrap_error(detail));
+                (ConstantPoolEntry::Dynamic { .. }, None) => self.enum_desc_label(caller, index)?,
+                (entry, _) => {
+                    // A label of another type, which JDK 25 rejects without
+                    // preview features. The constant is loaded first, as the
+                    // JVM resolves every static argument.
+                    let value = self.loadable_constant(caller.class_id, cp, index)?;
+                    let boxed = match (entry, value) {
+                        (_, JValue::Int(_)) => "class java.lang.Integer".to_owned(),
+                        (_, JValue::Long(_)) => "class java.lang.Long".to_owned(),
+                        (_, JValue::Float(_)) => "class java.lang.Float".to_owned(),
+                        (_, JValue::Double(_)) => "class java.lang.Double".to_owned(),
+                        (_, value) => {
+                            let class = value.as_ref().and_then(|r| self.object_class_id(r)).expect("a loaded constant has a class");
+                            self.class_text(class)?
+                        }
+                    };
+                    let detail = if is_enum {
+                        format!("label with illegal type found: {boxed}, expected label of type either String or Class")
+                    } else {
+                        format!("label with illegal type found: {boxed}")
+                    };
+                    return Err(self.vm_error("java/lang/IllegalArgumentException", detail));
                 }
             };
             labels.push(label);
         }
         let null_first = is_enum && !labels.is_empty() && labels.iter().all(|l| matches!(l, SwitchLabel::Enum { .. }));
         Ok(CallSite::Switch(Rc::new(SwitchSite { labels, null_first })))
+    }
+
+    /// A class as `Class.toString` writes it: `class java.lang.Long`.
+    fn class_text(&mut self, class: ClassId) -> Result<String, String> {
+        let mirror = self.mirror(class);
+        let text = self.invoke_virtual(mirror, "java/lang/Class", "toString", "()Ljava/lang/String;", vec![])?;
+        Ok(text.as_ref().and_then(|r| r.borrow().java_string_to_string_lossy()).unwrap_or_default())
     }
 
     /// The case index for the selector and restart index in `args`: the
@@ -119,8 +162,9 @@ impl Vm {
             Some((string(*class_name)?, string(*name)?))
         });
         let Some((class_name, name)) = label else {
-            let detail = format!("label with illegal type found: {:?}", cp.entry(index));
-            return Err(self.bootstrap_error(detail));
+            // A dynamic constant other than an EnumDesc, which the VM cannot
+            // load.
+            return Err(self.unsupported_constant(cp.entry(index)));
         };
         let class_name = class_name.to_string_lossy().replace('.', "/");
         let class = self.resolve_symbolic_class_name(caller.class_id, &class_name)?;

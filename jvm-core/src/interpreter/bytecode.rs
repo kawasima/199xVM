@@ -1,5 +1,5 @@
 
-use crate::class_file::ConstantPoolEntry;
+use crate::class_file::{ConstantPoolEntry, ConstantPoolRefs};
 use crate::heap::{JObject, JValue, NativePayload};
 
 use super::class_identity::ClassId;
@@ -67,6 +67,17 @@ impl Vm {
         // No handler found — do NOT clear pending_exception here; it must survive
         // propagation through intermediate frames until a handler is found upstream.
         HandlerSearch::NotFound
+    }
+
+    /// The exception object `err` reports: the pending exception, taken, or
+    /// a new one of the class `err` names. Control flow that depends on what
+    /// was thrown asks this object, never the text of `err`, which also
+    /// describes the exception's causes.
+    pub(super) fn thrown_exception(&mut self, err: &str) -> crate::heap::JRef {
+        match self.take_or_create_exception(exception_class_of(err), err) {
+            JValue::Ref(Some(thrown)) => thrown,
+            _ => unreachable!("take_or_create_exception returns an exception object"),
+        }
     }
 
     /// Take the pending exception object if set, or create a new one.
@@ -986,27 +997,38 @@ impl Vm {
         caller_class_id: ClassId,
         idx: u16,
     ) -> Result<(), String> {
-        match &cp[idx as usize] {
-            ConstantPoolEntry::Integer(v) => frame.stack.push(JValue::Int(*v)),
-            ConstantPoolEntry::Float(v) => frame.stack.push(JValue::Float(*v)),
-            ConstantPoolEntry::Long(v) => frame.stack.push(JValue::Long(*v)),
-            ConstantPoolEntry::Double(v) => frame.stack.push(JValue::Double(*v)),
-            ConstantPoolEntry::String { string_index } => {
-                let obj = self.string_constant(cp, *string_index);
-                frame.stack.push(JValue::Ref(Some(obj)));
-            }
+        let value = self.loadable_constant(caller_class_id, cp, idx)?;
+        frame.stack.push(value);
+        Ok(())
+    }
+
+    /// The value of the loadable constant at `idx` (JVMS 4.4, 5.4.3), as
+    /// `ldc` pushes it and a bootstrap method receives it. The VM has no
+    /// `MethodHandle`, `MethodType` or dynamic constant objects, and says so
+    /// rather than giving null.
+    pub(super) fn loadable_constant(
+        &mut self,
+        caller_class_id: ClassId,
+        cp: &[ConstantPoolEntry],
+        idx: u16,
+    ) -> Result<JValue, String> {
+        Ok(match cp.entry(idx) {
+            ConstantPoolEntry::Integer(v) => JValue::Int(*v),
+            ConstantPoolEntry::Float(v) => JValue::Float(*v),
+            ConstantPoolEntry::Long(v) => JValue::Long(*v),
+            ConstantPoolEntry::Double(v) => JValue::Double(*v),
+            ConstantPoolEntry::String { string_index } => JValue::Ref(Some(self.string_constant(cp, *string_index))),
             ConstantPoolEntry::Class { .. } => {
                 let class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
-                let obj = self.class_object_for_id(class_id)
-                    .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid ldc Class mirror".to_owned())?;
-                frame.stack.push(JValue::Ref(Some(obj)));
+                JValue::Ref(Some(self.mirror(class_id)))
             }
-            _other => {
-                // MethodHandle, MethodType — push null as placeholder.
-                frame.stack.push(JValue::Ref(None));
-            }
-        }
-        Ok(())
+            other => return Err(self.unsupported_constant(other)),
+        })
+    }
+
+    /// The error of loading a constant the VM has no object for.
+    pub(super) fn unsupported_constant(&mut self, entry: &ConstantPoolEntry) -> String {
+        self.vm_error("java/lang/InternalError", format!("loading the constant {entry:?} is not supported"))
     }
 
     fn read_static_field_target(&mut self, target: &ResolvedFieldTarget) -> JValue {

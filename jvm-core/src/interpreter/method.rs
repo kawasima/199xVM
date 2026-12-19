@@ -424,6 +424,8 @@ impl Vm {
 mod tests {
     use crate::class_file::parse;
     use crate::heap::JValue;
+    use std::rc::Rc;
+
     use crate::interpreter::{Vm, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC};
 
     /// `RedefineTarget.value()` with its `iconst_1; ireturn` turned into `iconst_2; ireturn`.
@@ -473,6 +475,59 @@ mod tests {
         vm.load_class(parse(&redefined_target(target)).unwrap()).unwrap();
         assert!(matches!(call(&mut vm), JValue::Int(2)));
         assert!(matches!(vm.invoke_static("RedefineTarget", "value", "()I", vec![]).unwrap(), JValue::Int(2)));
+    }
+
+    #[test]
+    fn redefinition_keeps_the_methods_of_other_classes() {
+        let target = include_bytes!("../../../test-classes/RedefineTarget.class");
+        let caller = include_bytes!("../../../test-classes/RedefineCaller.class");
+        let mut vm = Vm::new();
+        crate::load_boot_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_class(parse(target).unwrap()).unwrap();
+        vm.load_class(parse(caller).unwrap()).unwrap();
+        assert!(matches!(vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap(), JValue::Int(1)));
+        let caller_id = vm.entry_class_id("RedefineCaller").unwrap();
+        let call = vm.declared_method(caller_id, "call", "()I").unwrap();
+
+        vm.load_class(parse(&redefined_target(target)).unwrap()).unwrap();
+        // The caller's Method, and so the call sites it has linked, is the
+        // same object; what it resolved against the old target is not.
+        assert!(Rc::ptr_eq(&call, &vm.declared_method(caller_id, "call", "()I").unwrap()));
+        assert!(matches!(vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap(), JValue::Int(2)));
+    }
+
+    #[test]
+    fn redefinition_changes_only_method_bodies() {
+        let target = || parse(include_bytes!("../../../test-classes/RedefineTarget.class")).unwrap();
+        let mut vm = Vm::new();
+        crate::load_boot_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_class(target()).unwrap();
+
+        let mut with_field = target();
+        let value = with_field.methods[0].clone();
+        with_field.fields.push(crate::class_file::FieldInfo {
+            access_flags: ACC_PRIVATE,
+            name_index: value.name_index,
+            descriptor_index: value.descriptor_index,
+            attributes: Vec::new(),
+        });
+        let error = vm.load_class(with_field).unwrap_err();
+        assert!(error.ends_with("class redefinition failed: attempted to change the schema (add/remove fields)"), "{error}");
+
+        let mut with_method = target();
+        // value()V beside value()I.
+        let mut added = with_method.methods.iter().find(|m| m.access_flags & ACC_STATIC != 0).unwrap().clone();
+        added.descriptor_index = with_method.methods.iter().find(|m| with_method.constant_pool.utf8(m.name_index) == "<init>").unwrap().descriptor_index;
+        with_method.methods.push(added.clone());
+        let error = vm.load_class(with_method).unwrap_err();
+        assert!(error.ends_with("class redefinition failed: attempted to add a method"), "{error}");
+
+        // A private static method may come and go, as HotSpot allows.
+        let mut with_private = target();
+        added.access_flags = ACC_PRIVATE | ACC_STATIC;
+        with_private.methods.push(added);
+        vm.load_class(with_private).unwrap();
+        assert!(matches!(vm.invoke_static("RedefineTarget", "value", "()I", vec![]).unwrap(), JValue::Int(1)));
     }
 
     #[test]

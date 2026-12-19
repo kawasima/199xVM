@@ -977,6 +977,38 @@ fn a_class_that_is_its_own_supertype_fails_with_class_circularity_error() {
 
 // Expected values from JDK 25.
 #[test]
+fn builtin_loaders_run_class_loader_delegation() {
+    let result = run_jar_test("LoaderContractTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "jdk.internal.loader.ClassLoaders$AppClassLoader,jdk.internal.loader.ClassLoaders$PlatformClassLoader,null,true,true,\
+         LoaderContractUnreferencedToo,CNFE NoSuchClassAnywhere,CNFE LoaderContractTest;main,main,5,false,true;\
+         java.lang.LinkageError: loader failure <- java.lang.ClassNotFoundException: phase0.MissingDependency"
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn bootstrap_method_failures_follow_jvms_5_4_3_6() {
+    let result = run_jar_test("BootstrapFailureTest", "run", "()Ljava/lang/String;");
+    let bme = "java.lang.BootstrapMethodError: bootstrap method initialization exception";
+    let expected = [
+        format!("{bme} <- java.lang.invoke.StringConcatException: Mismatched number of concat constants: recipe wants 0 constants, but only 1 are passed"),
+        format!("{bme} <- null"),
+        format!("{bme} <- java.lang.invoke.StringConcatException: The return type should be compatible with String, but it is int"),
+        format!("{bme} <- null"),
+        format!("{bme} <- java.lang.IllegalArgumentException: clone"),
+        format!("{bme} <- null"),
+        format!("{bme} <- java.lang.IllegalArgumentException: Illegal invocation type (Object)int"),
+        format!("{bme} <- null"),
+        "java.lang.NoClassDefFoundError: phase10/Missing <- java.lang.ClassNotFoundException: phase10.Missing".to_owned(),
+        "java.lang.NoClassDefFoundError: phase10/Missing <- null".to_owned(),
+    ];
+    assert_eq!(result.lines().collect::<Vec<_>>(), expected);
+}
+
+// Expected values from JDK 25.
+#[test]
 fn platform_classes_are_the_bootstrap_loaders() {
     let result = run_jar_test("LoaderHierarchyTest", "run", "()Ljava/lang/String;");
     assert_eq!(result, "null,null,true,true,true,CNFE,CNFE,java.lang.Integer,LoaderHierarchyTest");

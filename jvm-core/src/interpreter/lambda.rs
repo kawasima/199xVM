@@ -65,9 +65,9 @@ impl Vm {
     /// target its factory. A lambda that captures nothing is made once, and
     /// the site returns that one instance, as JDK 25 does.
     pub(super) fn link_lambda(&mut self, call: &BootstrapCall) -> Result<CallSite, String> {
-        let spec = lambda_spec(call)
-            .and_then(|spec| validate_arity(&spec).map(|()| spec))
-            .map_err(|detail| self.bootstrap_error(detail))?;
+        let spec = lambda_spec(call).map_err(|detail| self.bootstrap_arguments_error(detail))?;
+        // The metafactory rejects types that do not fit together.
+        validate_arity(&spec).map_err(|detail| self.vm_error("java/lang/invoke/LambdaConversionException", detail))?;
         let class_name = self.spun_class_name(call.caller, "Lambda");
         let bytes = spin_lambda_class(&class_name, &spec);
         let factory = self.define_call_site_target(call.caller, &bytes, FACTORY, &spec.factory_type)?;
@@ -82,10 +82,14 @@ impl Vm {
 
 /// Check that the call site's types fit together, as JDK 25
 /// `AbstractValidatingLambdaMetafactory.validateMetafactoryArgs` does: the
+/// implementation is a method, the
 /// captured arguments and the interface method's parameters together are
 /// the implementation's parameters (its receiver counted), and every bridge
 /// takes as many parameters as the interface method.
 fn validate_arity(spec: &LambdaSpec) -> Result<(), String> {
+    if matches!(spec.impl_kind, 1..=4) {
+        return Err(format!("Unsupported MethodHandle kind: {} {}.{}:{}", spec.impl_kind, spec.impl_class, spec.impl_name, spec.impl_type));
+    }
     let (captured, _) = split_method_type(&spec.factory_type);
     let (sam_params, _) = split_method_type(&spec.interface_method_type);
     let (impl_params, _) = split_method_type(&spec.impl_type);
@@ -143,9 +147,6 @@ fn lambda_spec(call: &BootstrapCall) -> Result<LambdaSpec, String> {
     };
     let impl_is_interface = matches!(cp.entry(*reference_index), ConstantPoolEntry::InterfaceMethodref { .. });
     let (impl_kind, impl_class, impl_name, impl_type) = cp.method_handle(implementation);
-    if matches!(impl_kind, 1..=4) {
-        return Err(format!("implementation {impl_class}.{impl_name} is a field, not a method"));
-    }
 
     // altMetafactory: flags, then the marker interfaces and bridges they announce.
     let mut marker_interfaces = Vec::new();

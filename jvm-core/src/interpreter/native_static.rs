@@ -279,8 +279,10 @@ impl super::Vm {
                 }
             }
             ("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;") => {
-                let cl = self.get_or_create_system_classloader();
-                Some(JValue::Ref(Some(cl)))
+                match self.system_class_loader() {
+                    Ok(loader) => Some(JValue::Ref(Some(loader))),
+                    Err(_) => Some(JValue::Void),
+                }
             }
             ("java/lang/Double", "doubleToRawLongBits", "(D)J") => {
                 let d = _args.first().map(|v| v.as_double()).unwrap_or(0.0);
@@ -523,8 +525,10 @@ impl super::Vm {
             }
             // ----- java.lang.Thread -----
             ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;") => {
-                let obj = self.current_thread_object();
-                Some(JValue::Ref(Some(obj)))
+                match self.current_thread_object() {
+                    Ok(obj) => Some(JValue::Ref(Some(obj))),
+                    Err(_) => Some(JValue::Void),
+                }
             }
             ("java/lang/Thread", "holdsLock", "(Ljava/lang/Object;)Z") => {
                 match _args.first().and_then(|v| v.as_ref()) {
@@ -536,8 +540,10 @@ impl super::Vm {
                 }
             }
             ("java/lang/Thread", "getThreads", "()[Ljava/lang/Thread;") => {
-                let threads = self.live_thread_objects();
-                Some(JValue::Ref(Some(JObject::new_array("[Ljava/lang/Thread;", threads))))
+                match self.live_thread_objects() {
+                    Ok(threads) => Some(JValue::Ref(Some(JObject::new_array("[Ljava/lang/Thread;", threads)))),
+                    Err(_) => Some(JValue::Void),
+                }
             }
             ("java/lang/Thread", "yield", "()V") => {
                 // Cooperative yield — force immediate context switch by

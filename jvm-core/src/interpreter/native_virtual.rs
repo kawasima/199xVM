@@ -255,9 +255,10 @@ impl super::Vm {
                         return Some(JValue::Void);
                     }
                 };
-                // The classpath a native `findClass` (URLClassLoader's) reads
-                // is the VM's own: it finds the class the system loader
-                // defines. Asking this loader again would only come back here.
+                // The class path a native `findClass` (the application
+                // loader's, URLClassLoader's) reads is the VM's own: it finds
+                // the class the system loader defines. Asking this loader
+                // again would only come back here.
                 let internal = Self::class_internal_name_from_runtime_name(&name_str);
                 match self.load_system_class(&internal) {
                     Ok(Some(class_id)) => Some(JValue::Ref(Some(self.mirror(class_id)))),
@@ -529,12 +530,12 @@ impl super::Vm {
                 Some(JValue::Ref(Some(self.intern_string(Self::class_display_name(&internal)))))
             }
             ("java/lang/Class", "getClassLoader") => {
-                let loader = this
-                    .borrow()
-                    .fields
-                    .get("__class_loader")
-                    .and_then(|v| v.as_ref().cloned());
-                Some(JValue::Ref(loader))
+                let class_id = self.class_id_from_class_object(this)?;
+                let defining_loader = self.class_record(class_id)?.defining_loader;
+                match self.class_loader_object(defining_loader) {
+                    Ok(loader) => Some(JValue::Ref(loader)),
+                    Err(_) => Some(JValue::Void),
+                }
             }
             ("java/lang/Class", "getModifiers") => {
                 let class_id = self.class_id_from_class_object(this)?;

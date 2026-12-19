@@ -27,6 +27,7 @@ const ACC_PUBLIC: u16 = 0x0001;
 const ACC_PRIVATE: u16 = 0x0002;
 const ACC_PROTECTED: u16 = 0x0004;
 const ACC_STATIC: u16 = 0x0008;
+const ACC_FINAL: u16 = 0x0010;
 const ACC_INTERFACE: u16 = 0x0200;
 const ACC_ABSTRACT: u16 = 0x0400;
 
@@ -220,7 +221,6 @@ pub(in crate::interpreter) enum LazyClass {
 mod annotations;
 mod bytecode;
 mod call_site;
-use bytecode::exception_class_of;
 pub(crate) mod class_identity;
 pub(crate) mod cp_cache;
 mod descriptors;
@@ -963,35 +963,53 @@ impl Vm {
     }
 
     /// Get the java.lang.Thread object for the current thread.
-    pub(in crate::interpreter) fn current_thread_object(&mut self) -> JRef {
+    pub(in crate::interpreter) fn current_thread_object(&mut self) -> Result<JRef, String> {
         if let Some(ref obj) = self.scheduler.current_thread().thread_object {
-            return Rc::clone(obj);
+            return Ok(Rc::clone(obj));
         }
         self.main_thread_object()
     }
 
     /// The main thread's java.lang.Thread object, made on first use: the VM
     /// starts the main thread without one. Every other thread is started
-    /// from its object.
-    fn main_thread_object(&mut self) -> JRef {
+    /// from its object. As HotSpot's `create_initial_thread` does, the object
+    /// is the main thread's before `Thread(ThreadGroup, String)` constructs
+    /// it in the main thread group, so the constructor's parent thread is
+    /// itself; then, as `System.initPhase3` does, its context class loader
+    /// is set to the system class loader.
+    fn main_thread_object(&mut self) -> Result<JRef, String> {
         if let Some(obj) = self.scheduler.thread(0).and_then(|t| t.thread_object.clone()) {
-            return obj;
+            return Ok(obj);
         }
-        // Use tid=0 to avoid collision with Thread.nextId which starts at 1.
-        let obj = JObject::new("java/lang/Thread");
-        let system_loader = self.get_or_create_system_classloader();
-        {
-            let mut b = obj.borrow_mut();
-            b.fields.insert("tid".to_owned(), JValue::Int(0));
-            b.fields.insert("name".to_owned(), JValue::Ref(Some(self.intern_string("main"))));
-            b.fields.insert("priority".to_owned(), JValue::Int(5));
-            b.fields.insert("daemon".to_owned(), JValue::Int(0));
-            b.fields.insert("contextClassLoader".to_owned(), JValue::Ref(Some(system_loader)));
+        let thread_class = self.core_class_id("java/lang/Thread")?;
+        let obj = self.instantiate(thread_class)?;
+        self.scheduler.thread_mut(0).expect("the main thread exists").thread_object = Some(Rc::clone(&obj));
+        let constructed = self.construct_main_thread(thread_class, &obj);
+        if constructed.is_err() {
+            self.scheduler.thread_mut(0).expect("the main thread exists").thread_object = None;
         }
-        if let Some(main) = self.scheduler.thread_mut(0) {
-            main.thread_object = Some(Rc::clone(&obj));
-        }
-        obj
+        constructed.map(|()| obj)
+    }
+
+    fn construct_main_thread(&mut self, thread_class: ClassId, obj: &JRef) -> Result<(), String> {
+        let group_class = self.core_class_id("java/lang/ThreadGroup")?;
+        self.ensure_class_init(group_class)?;
+        let main_group = self.static_field(group_class, "MAIN").cloned().unwrap_or(JValue::Ref(None));
+        let name = JValue::Ref(Some(self.intern_string("main")));
+        let constructor = self
+            .declared_method(thread_class, "<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/String;)V")
+            .ok_or_else(|| "java/lang/NoSuchMethodError: java.lang.Thread.<init>(ThreadGroup, String)".to_owned())?;
+        let invoked = self.invoke_method(&constructor, Some(Rc::clone(obj)), vec![main_group, name], true)?;
+        self.complete_invocation(invoked)?;
+        let loader = self.system_class_loader()?;
+        self.invoke_virtual(
+            Rc::clone(obj),
+            "java/lang/Thread",
+            "setContextClassLoader",
+            "(Ljava/lang/ClassLoader;)V",
+            vec![JValue::Ref(Some(loader))],
+        )?;
+        Ok(())
     }
 
     /// Find the thread ID associated with a java.lang.Thread object.
@@ -1013,15 +1031,15 @@ impl Vm {
     }
 
     /// The java.lang.Thread objects of the threads that have not terminated.
-    pub(in crate::interpreter) fn live_thread_objects(&mut self) -> Vec<JValue> {
-        self.main_thread_object();
-        self.scheduler
+    pub(in crate::interpreter) fn live_thread_objects(&mut self) -> Result<Vec<JValue>, String> {
+        self.main_thread_object()?;
+        Ok(self.scheduler
             .threads
             .iter()
             .filter(|t| t.state != ThreadState::Terminated)
             .filter_map(|t| t.thread_object.clone())
             .map(|t| JValue::Ref(Some(t)))
-            .collect()
+            .collect())
     }
 
     /// Whether the current thread holds the monitor of `obj`.
@@ -1100,34 +1118,32 @@ impl Vm {
     }
 
     /// Register a pre-parsed class file with the system loader. A class of
-    /// that name that is already loaded is redefined: it keeps its identity
-    /// and its place in the class hierarchy, so the new class file must name
-    /// the same superclass and interfaces (as JVMTI `RedefineClasses`
-    /// requires), and every resolution made against the old bytes is dropped.
+    /// that name that is already parsed is redefined, as JVMTI
+    /// `RedefineClasses` redefines a class: only its method bodies may
+    /// change, so it keeps its identity, its place in the hierarchy, its
+    /// fields and its static state, and every Method object of every other
+    /// class (with the call sites it has linked) stays as it is.
     pub fn load_class(&mut self, class_file: ClassFile) -> Result<(), String> {
         let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
         let class_id = self.register_defined_class(LoaderId::SYSTEM, name);
-        if self.class_links.contains_key(&class_id) {
-            let old = self.get_class_by_id(class_id).map(direct_supertype_names);
-            if old != Some(direct_supertype_names(&class_file)) {
-                let detail = "class redefinition failed: attempted to change superclass or interfaces".to_owned();
+        if let Some(LazyClass::Ready(old)) = self.classes_by_id.get(&class_id) {
+            if let Some(change) = unsupported_redefinition(old, &class_file) {
+                let detail = format!("class redefinition failed: attempted to {change}");
                 return Err(self.vm_error("java/lang/UnsupportedOperationException", detail));
             }
-            self.forget_resolutions();
+            self.forget_resolutions_against(class_id);
         }
         self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
         Ok(())
     }
 
-    /// Register raw `.class` bytes for lazy parsing.
-    /// The class is parsed only when first accessed via [`Self::ensure_class_ready`].
-    /// If the class is already registered (e.g., as `Ready`), the existing entry is kept.
-    /// Drop every cached method table, method lookup and constant pool
-    /// resolution, so later code resolves against the classes now loaded.
-    fn forget_resolutions(&mut self) {
+    /// Drop what was derived from the bytes of `class_id`, which is being
+    /// redefined: its own methods, and the resolutions that may point at
+    /// them, which are rebuilt on demand. The hierarchy, field layouts and
+    /// other classes' methods do not depend on a method body.
+    fn forget_resolutions_against(&mut self, class_id: ClassId) {
+        self.method_tables.remove(&class_id);
         self.method_lookup_cache.clear();
-        self.method_tables.clear();
-        self.supertypes.clear();
         for class in self.classes_by_id.values() {
             if let LazyClass::Ready(cf) = class {
                 cf.constant_pool.cache.borrow_mut().iter_mut().for_each(|entry| *entry = None);
@@ -1461,16 +1477,35 @@ impl Vm {
     }
 
     /// Return (or lazily create) the singleton system ClassLoader instance.
-    pub(in crate::interpreter) fn get_or_create_system_classloader(&mut self) -> JRef {
-        if let Some(ref cl) = self.system_classloader {
-            return Rc::clone(cl);
+    /// The system class loader, the Java object of `LoaderId::SYSTEM`: JDK
+    /// `ClassLoaders.appClassLoader()`, made by running that class's
+    /// initialization on first use.
+    pub(in crate::interpreter) fn system_class_loader(&mut self) -> Result<JRef, String> {
+        if let Some(loader) = &self.system_classloader {
+            return Ok(Rc::clone(loader));
         }
-        let cl = JObject::new("java/lang/ClassLoader");
-        let object_id = Self::object_id(&cl);
-        self.classloader_ids.insert(object_id, LoaderId::SYSTEM);
-        self.classloader_objects.insert(LoaderId::SYSTEM, Rc::clone(&cl));
-        self.system_classloader = Some(Rc::clone(&cl));
-        cl
+        let loaders = self.core_class_id("jdk/internal/loader/ClassLoaders")?;
+        let app_loader = self
+            .find_method_owner_by_class_id(loaders, "appClassLoader", "()Ljava/lang/ClassLoader;")
+            .ok_or_else(|| "java/lang/NoSuchMethodError: jdk.internal.loader.ClassLoaders.appClassLoader()".to_owned())?;
+        self.ensure_initialized(&app_loader.class_initialized, app_loader.class_id)?;
+        let invoked = self.invoke_method(&app_loader, None, vec![], true)?;
+        let Some(loader) = self.complete_invocation(invoked)?.as_ref().cloned() else {
+            return Err(self.vm_error("java/lang/InternalError", "no application class loader".to_owned()));
+        };
+        self.classloader_ids.insert(Self::object_id(&loader), LoaderId::SYSTEM);
+        self.classloader_objects.insert(LoaderId::SYSTEM, Rc::clone(&loader));
+        self.system_classloader = Some(Rc::clone(&loader));
+        Ok(loader)
+    }
+
+    /// The Java object of `loader`: null for the bootstrap loader.
+    pub(in crate::interpreter) fn class_loader_object(&mut self, loader: LoaderId) -> Result<Option<JRef>, String> {
+        match loader {
+            LoaderId::BOOTSTRAP => Ok(None),
+            LoaderId::SYSTEM => self.system_class_loader().map(Some),
+            _ => Ok(self.classloader_objects.get(&loader).cloned()),
+        }
     }
 
     /// Set `pending_exception` to a `NoClassDefFoundError` for `name`.
@@ -1523,22 +1558,11 @@ impl Vm {
         *self.pending_exception_mut() = Some(exc);
     }
 
-    fn class_loader_ref_for_mirror(&mut self, defining_loader: LoaderId) -> Option<JRef> {
-        if defining_loader == LoaderId::BOOTSTRAP {
-            return None;
-        }
-        if defining_loader == LoaderId::SYSTEM {
-            return Some(self.get_or_create_system_classloader());
-        }
-        self.classloader_objects.get(&defining_loader).cloned()
-    }
-
     pub(crate) fn class_object_for_id(&mut self, class_id: ClassId) -> Option<JRef> {
         if let Some(r) = self.class_pool.get(&class_id) {
             return Some(Rc::clone(r));
         }
         let record = self.class_record(class_id)?.clone();
-        let loader_ref = self.class_loader_ref_for_mirror(record.defining_loader);
         let internal_name = self.intern_string(record.internal_name);
         let binary_name = self.intern_string(record.binary_name);
         let obj = JObject::new("java/lang/Class");
@@ -1550,9 +1574,6 @@ impl Vm {
             obj_ref
                 .fields
                 .insert("__name".to_owned(), JValue::Ref(Some(binary_name)));
-            obj_ref
-                .fields
-                .insert("__class_loader".to_owned(), JValue::Ref(loader_ref));
         }
         self.class_ids_by_mirror.insert(Self::object_id(&obj), class_id);
         self.class_pool.insert(class_id, Rc::clone(&obj));
@@ -1615,9 +1636,19 @@ impl Vm {
         let initiating_loader = record.defining_loader;
         match self.load_class_initiated_by(initiating_loader, internal_name)? {
             Some(class_id) => Ok(class_id),
-            // HotSpot names the missing class by its internal name.
-            None => Err(self.vm_error("java/lang/NoClassDefFoundError", internal_name.to_owned())),
+            None => Err(self.no_class_def_found(internal_name)),
         }
+    }
+
+    /// The error of resolving a class that its loader does not find, as
+    /// HotSpot reports it: a `NoClassDefFoundError` naming the class by its
+    /// internal name, caused by the loader's `ClassNotFoundException`.
+    pub(in crate::interpreter) fn no_class_def_found(&mut self, internal_name: &str) -> String {
+        let cause = self.new_vm_exception_message("java/lang/ClassNotFoundException", internal_name.replace('/', "."));
+        let error = self.new_vm_exception_message("java/lang/NoClassDefFoundError", internal_name.to_owned());
+        error.borrow_mut().fields.insert("cause".to_owned(), JValue::Ref(Some(cause)));
+        *self.pending_exception_mut() = Some(error);
+        format!("java/lang/NoClassDefFoundError: {internal_name}")
     }
 
     /// The class of a field descriptor (`I`, `Ljava/lang/String;`, `[J`, or
@@ -1705,11 +1736,15 @@ impl Vm {
                 }
                 Ok(_) => return Ok(None),
                 Err(err) => {
-                    if !err.contains("java/lang/ClassNotFoundException") {
-                        return Err(err);
+                    // A ClassNotFoundException means the loader has no such
+                    // class; anything else it throws is the error of loading.
+                    let thrown = self.thrown_exception(&err);
+                    let not_found = self.core_class_id("java/lang/ClassNotFoundException")?;
+                    if self.object_is_instance_of(&thrown, not_found) {
+                        return Ok(None);
                     }
-                    *self.pending_exception_mut() = None;
-                    return Ok(None);
+                    *self.pending_exception_mut() = Some(thrown);
+                    return Err(err);
                 }
             }
         };
@@ -1754,7 +1789,7 @@ impl Vm {
     pub(crate) fn entry_class_id(&mut self, internal_name: &str) -> Result<ClassId, String> {
         match self.load_system_class(internal_name)? {
             Some(class_id) => Ok(class_id),
-            None => Err(self.vm_error("java/lang/NoClassDefFoundError", internal_name.to_owned())),
+            None => Err(self.no_class_def_found(internal_name)),
         }
     }
 
@@ -1768,7 +1803,7 @@ impl Vm {
         }
         match self.load_class_initiated_by(LoaderId::BOOTSTRAP, internal_name)? {
             Some(class_id) => Ok(class_id),
-            None => Err(self.vm_error("java/lang/NoClassDefFoundError", internal_name.to_owned())),
+            None => Err(self.no_class_def_found(internal_name)),
         }
     }
 
@@ -2456,9 +2491,7 @@ impl Vm {
                 self.set_class_init(class_id, ClassInit::Failed);
                 // An Error propagates as it is; any other exception is wrapped
                 // in an ExceptionInInitializerError.
-                let JValue::Ref(Some(thrown)) = self.take_or_create_exception(exception_class_of(&e), &e) else {
-                    unreachable!("take_or_create_exception returns an exception object")
-                };
+                let thrown = self.thrown_exception(&e);
                 let error_class = self.core_class_id("java/lang/Error")?;
                 let is_error = self.object_is_instance_of(&thrown, error_class);
                 let error = if is_error {
@@ -2620,11 +2653,47 @@ impl Vm {
     }
 }
 
-/// The names of the superclass and interfaces a class file declares.
-fn direct_supertype_names(class: &ClassFile) -> (Option<String>, Vec<String>) {
-    let cp = &class.constant_pool;
-    let superclass = (class.super_class != 0).then(|| cp.class_name(class.super_class).to_owned());
-    (superclass, class.interfaces.iter().map(|&i| cp.class_name(i).to_owned()).collect())
+/// What redefining `old` as `new` changes beyond method bodies, which
+/// JVMTI `RedefineClasses` refuses, in the words of its
+/// `UnsupportedOperationException`; `None` if it changes nothing else.
+/// As HotSpot allows, a private method that is static or final may be
+/// added or deleted.
+fn unsupported_redefinition(old: &ClassFile, new: &ClassFile) -> Option<&'static str> {
+    fn supertypes(class: &ClassFile) -> (Option<&str>, Vec<&str>) {
+        let cp = &class.constant_pool;
+        let superclass = (class.super_class != 0).then(|| cp.class_name(class.super_class));
+        (superclass, class.interfaces.iter().map(|&i| cp.class_name(i)).collect())
+    }
+    fn fields(class: &ClassFile) -> Vec<(&str, &str, u16)> {
+        let cp = &class.constant_pool;
+        class.fields.iter().map(|f| (cp.utf8(f.name_index), cp.utf8(f.descriptor_index), f.access_flags)).collect()
+    }
+    fn methods(class: &ClassFile) -> HashMap<(&str, &str), u16> {
+        let cp = &class.constant_pool;
+        class.methods.iter().map(|m| ((cp.utf8(m.name_index), cp.utf8(m.descriptor_index)), m.access_flags)).collect()
+    }
+    let may_come_and_go = |flags: u16| flags & ACC_PRIVATE != 0 && flags & (ACC_STATIC | ACC_FINAL) != 0;
+    if supertypes(old) != supertypes(new) {
+        return Some("change superclass or interfaces");
+    }
+    if old.access_flags != new.access_flags {
+        return Some("change the class modifiers");
+    }
+    if fields(old) != fields(new) {
+        return Some("change the schema (add/remove fields)");
+    }
+    let (old_methods, new_methods) = (methods(old), methods(new));
+    for (key, &flags) in &new_methods {
+        match old_methods.get(key) {
+            Some(&old_flags) if old_flags != flags => return Some("change method modifiers"),
+            None if !may_come_and_go(flags) => return Some("add a method"),
+            _ => {}
+        }
+    }
+    if old_methods.iter().any(|(key, &flags)| !new_methods.contains_key(key) && !may_come_and_go(flags)) {
+        return Some("delete a method");
+    }
+    None
 }
 
 /// The name a `CONSTANT_Class` entry names, as Java displays it.

@@ -22,6 +22,7 @@ use crate::class_file::{ConstantPoolEntry, ConstantPoolRefs};
 use crate::heap::{JRef, JValue};
 
 use super::Vm;
+use super::class_identity::ClassId;
 use super::frame::{pop_args, Frame};
 use super::method::Method;
 use super::string_concat::ConcatPart;
@@ -43,7 +44,16 @@ pub(crate) enum CallSite {
 /// The call sites of a method, by the offset of their instruction. A site
 /// whose linking failed keeps the error it threw, which every later
 /// execution throws again (JVMS 5.4.3).
-pub(crate) type CallSites = RefCell<HashMap<usize, Result<CallSite, JRef>>>;
+pub(crate) type CallSites = RefCell<HashMap<usize, Result<CallSite, LinkError>>>;
+
+/// The error a call site failed to link with, as HotSpot's resolution error
+/// table keeps it: its class and message. Each later execution throws a new
+/// error of that class with that message, and without the first one's cause.
+#[derive(Clone)]
+pub(crate) struct LinkError {
+    class: ClassId,
+    message: Option<JRef>,
+}
 
 /// What a bootstrap method is called with.
 pub(super) struct BootstrapCall<'a> {
@@ -52,6 +62,9 @@ pub(super) struct BootstrapCall<'a> {
     pub name: &'a str,
     /// The invocation type, a method descriptor.
     pub method_type: &'a str,
+    /// The invocation type resolved (JVMS 5.4.3.5): the classes of its
+    /// parameters, then of its return type.
+    pub invocation_type: &'a [ClassId],
     /// The static arguments, as constant pool indices.
     pub arguments: &'a [u16],
 }
@@ -63,21 +76,21 @@ impl Vm {
         let linked = caller.call_sites.borrow().get(&pc).cloned();
         let site = match linked {
             Some(Ok(site)) => site,
-            Some(Err(error)) => return Err(self.rethrow(error)),
+            Some(Err(LinkError { class, message })) => {
+                let error = self.instantiate(class)?;
+                self.init_vm_throwable(&error, message);
+                return Err(self.rethrow(error));
+            }
             None => match self.link_call_site(caller, index) {
                 Ok(site) => {
                     caller.call_sites.borrow_mut().insert(pc, Ok(site.clone()));
                     site
                 }
-                Err(detail) => {
-                    let error = match self.pending_exception_mut().clone() {
-                        Some(error) => error,
-                        None => {
-                            self.vm_error("java/lang/BootstrapMethodError", detail);
-                            self.pending_exception_mut().clone().expect("vm_error sets the pending exception")
-                        }
-                    };
-                    caller.call_sites.borrow_mut().insert(pc, Err(error.clone()));
+                Err(err) => {
+                    let error = self.bootstrap_method_error(&err)?;
+                    let class = self.object_class_id(&error).expect("an error object has a class");
+                    let message = error.borrow().fields.get("detailMessage").and_then(|v| v.as_ref().cloned());
+                    caller.call_sites.borrow_mut().insert(pc, Err(LinkError { class, message }));
                     return Err(self.rethrow(error));
                 }
             },
@@ -125,7 +138,8 @@ impl Vm {
         let (name, method_type) = cp.name_and_type(*name_and_type_index);
         let bootstrap = &caller.bootstrap_methods[*bootstrap_method_attr_index as usize];
         let (_, owner, bootstrap_name, _) = cp.method_handle(bootstrap.bootstrap_method_ref);
-        let call = BootstrapCall { caller, name, method_type, arguments: &bootstrap.bootstrap_arguments };
+        let invocation_type = self.resolve_method_type(caller.class_id, method_type)?;
+        let call = BootstrapCall { caller, name, method_type, invocation_type: &invocation_type, arguments: &bootstrap.bootstrap_arguments };
         match (owner, bootstrap_name) {
             ("java/lang/invoke/LambdaMetafactory", "metafactory" | "altMetafactory") => self.link_lambda(&call),
             ("java/lang/invoke/StringConcatFactory", "makeConcatWithConstants") => self.link_string_concat(&call, false),
@@ -138,6 +152,26 @@ impl Vm {
                 Err(self.vm_error("java/lang/BootstrapMethodError", detail))
             }
         }
+    }
+
+    /// The classes of the method type `descriptor` names from `context`:
+    /// its parameters, then its return type.
+    fn resolve_method_type(&mut self, context: ClassId, descriptor: &str) -> Result<Vec<ClassId>, String> {
+        let (params, ret) = Self::parse_method_descriptor_tokens(descriptor);
+        params.iter().chain(std::iter::once(&ret)).map(|d| self.resolve_descriptor_class(context, d)).collect()
+    }
+
+    /// A method type as `MethodType.toString` writes it: `(Object,int)int`,
+    /// with each class's simple name.
+    pub(super) fn method_type_text(&mut self, invocation_type: &[ClassId]) -> Result<String, String> {
+        let mut names = Vec::with_capacity(invocation_type.len());
+        for &class in invocation_type {
+            let mirror = self.mirror(class);
+            let name = self.invoke_virtual(mirror, "java/lang/Class", "getSimpleName", "()Ljava/lang/String;", vec![])?;
+            names.push(name.as_ref().and_then(|r| r.borrow().java_string_to_string_lossy()).unwrap_or_default());
+        }
+        let ret = names.pop().unwrap_or_default();
+        Ok(format!("({}){ret}", names.join(",")))
     }
 
     /// A name for a class spun for a call site of `caller`. It is a hidden
@@ -165,8 +199,25 @@ impl Vm {
             .ok_or_else(|| format!("java/lang/InternalError: spun class lacks {name}{descriptor}"))
     }
 
-    /// `BootstrapMethodError` for a bootstrap method that rejects its arguments.
-    pub(super) fn bootstrap_error(&mut self, detail: String) -> String {
+    /// What linking a call site throws when its bootstrap method threw what
+    /// `err` reports (JVMS 5.4.3.6): an `Error` as it is, any other exception
+    /// as the cause of a `BootstrapMethodError`. Every bootstrap method the
+    /// VM runs throws what the JDK's throws, and this rule is applied here.
+    fn bootstrap_method_error(&mut self, err: &str) -> Result<JRef, String> {
+        let thrown = self.thrown_exception(err);
+        let error_class = self.core_class_id("java/lang/Error")?;
+        if self.object_is_instance_of(&thrown, error_class) {
+            return Ok(thrown);
+        }
+        let error = self.new_vm_exception_message("java/lang/BootstrapMethodError", "bootstrap method initialization exception");
+        error.borrow_mut().fields.insert("cause".to_owned(), JValue::Ref(Some(thrown)));
+        Ok(error)
+    }
+
+    /// The `BootstrapMethodError` of a call site whose static arguments the
+    /// bootstrap method cannot be called with: the JVM's own failure to
+    /// invoke it, before the bootstrap method runs.
+    pub(super) fn bootstrap_arguments_error(&mut self, detail: String) -> String {
         self.vm_error("java/lang/BootstrapMethodError", detail)
     }
 }
