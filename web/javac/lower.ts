@@ -5,6 +5,7 @@
 
 import type { ClassDecl, Expr, FieldDecl, MethodDecl, ParamDecl, Stmt, Type, VarDecl } from "./ast.js";
 import { containsNode, forEachNode, replaceNode, type Node } from "./tree.js";
+import { erasure, identicalTypes } from "./generics.js";
 
 const ident = (name: string): Expr => ({ kind: "ident", name });
 const field = (name: string): Expr => ({ kind: "fieldAccess", object: { kind: "this" }, field: name });
@@ -57,24 +58,27 @@ function accessOf(decl: ClassDecl): Pick<MethodDecl, "isPublic" | "isProtected" 
  * resolved, and what it adds has resolved types.
  */
 export function lowerRecord(decl: ClassDecl): void {
-  checkRecordMembers(decl);
   const components = decl.recordComponents ?? [];
-  const copy = (): ParamDecl[] => components.map(c => ({ name: c.name, type: c.type }));
+  // A constructor is canonical when compact, or when its parameters erase to the components' types (JLS 8.10.4).
+  const isCanonical = (m: MethodDecl) => m.name === "<init>" && (!!m.isCompactConstructor
+    || m.params.length === components.length && m.params.every((p, i) => identicalTypes(erasure(p.type), erasure(components[i].type))));
+  checkRecordMembers(decl, isCanonical);
+  /** The canonical constructor's parameters, which the record header declares (JLS 8.10.4). */
+  const header = (): Pick<MethodDecl, "params" | "isVarargs"> => ({
+    params: components.map(c => ({ name: c.name, type: c.type })), ...(decl.isVarargs ? { isVarargs: true } : {}),
+  });
   const assignAll = (): Stmt[] => components.map(c => assignField(c.name, ident(c.name)));
   decl.fields.unshift(...components.map((c): FieldDecl => ({ name: c.name, type: c.type, isStatic: false, isPrivate: true, isFinal: true })));
-  const sameParams = (m: MethodDecl) => m.params.length === components.length
-    && m.params.every((p, i) => JSON.stringify(p.type) === JSON.stringify(components[i].type));
   /** Whether the record declares an instance method with this signature, which it would otherwise inherit (JLS 8.4.2). */
   const declares = (name: string, params: Type[]) => decl.methods.some(m => m.name === name && !m.isStatic
-    && m.params.length === params.length && m.params.every((p, i) => JSON.stringify(p.type) === JSON.stringify(params[i])));
-  const compact = decl.methods.find(m => m.isCompactConstructor);
-  if (compact) {
-    compact.params = copy();
-    compact.body.push(...assignAll());
-  } else if (!decl.methods.some(m => m.name === "<init>" && sameParams(m))) {
-    decl.methods.unshift({
-      name: "<init>", returnType: "void", params: copy(), body: assignAll(), isStatic: false, ...accessOf(decl), ...(decl.isVarargs ? { isVarargs: true } : {}),
-    });
+    && m.params.length === params.length && m.params.every((p, i) => identicalTypes(p.type, params[i])));
+  for (const m of decl.methods) {
+    if (!m.isCompactConstructor) continue;
+    Object.assign(m, header());
+    m.body.push(...assignAll());
+  }
+  if (!decl.methods.some(isCanonical)) {
+    decl.methods.unshift({ name: "<init>", returnType: "void", ...header(), body: assignAll(), isStatic: false, ...accessOf(decl) });
   }
   for (const c of components) {
     if (decl.methods.some(m => m.name === c.name && m.params.length === 0)) continue;
@@ -127,11 +131,11 @@ export function lowerRecord(decl: ClassDecl): void {
  * nothing (JLS 8.10.3), and the canonical or compact constructor has the
  * components as its parameters, throws nothing, invokes no other
  * constructor, and is as accessible as the record; a compact one does not
- * return or assign the fields, which it assigns itself (JLS 8.10.4).
+ * return or assign the fields, which it assigns itself. Any other
+ * constructor invokes another one (JLS 8.10.4).
  */
-function checkRecordMembers(decl: ClassDecl): void {
+function checkRecordMembers(decl: ClassDecl, isCanonical: (m: MethodDecl) => boolean): void {
   const components = decl.recordComponents ?? [];
-  const same = (a: Type, b: Type) => JSON.stringify(a) === JSON.stringify(b);
   const fail = (what: string, why: string): never => { throw new Error(`Invalid ${what} in record ${decl.simpleName}: ${why}`); };
   for (const c of components) {
     const accessor = decl.methods.find(m => m.name === c.name && m.params.length === 0);
@@ -139,21 +143,25 @@ function checkRecordMembers(decl: ClassDecl): void {
     const what = `accessor method ${c.name}()`;
     if (accessor.isStatic) fail(what, "it must not be static");
     if (!accessor.isPublic) fail(what, "it must be public");
-    if (!same(accessor.returnType, c.type)) fail(what, "its return type must be the type of the component");
+    if (!identicalTypes(accessor.returnType, c.type)) fail(what, "its return type must be the type of the component");
     if (accessor.throwsTypes?.length) fail(what, "it must not throw");
     if (accessor.typeParams) fail(what, "it must not be generic");
   }
   const rank = (a: { isPublic?: boolean; isProtected?: boolean; isPrivate?: boolean }) => a.isPublic ? 3 : a.isProtected ? 2 : a.isPrivate ? 0 : 1;
-  const erased = components.map(c => erasure(c.type));
   for (const m of decl.methods) {
     if (m.name !== "<init>") continue;
+    if (!isCanonical(m)) {
+      if (!m.body.some(s => s.kind === "exprStmt" && s.expr.kind === "ctorCall" && !s.expr.isSuper)) {
+        throw new Error(`constructor is not canonical, so it must invoke another constructor of class ${decl.simpleName}`);
+      }
+      continue;
+    }
     const compact = !!m.isCompactConstructor;
-    if (!compact && !(m.params.length === components.length && m.params.every((p, i) => same(erasure(p.type), erased[i])))) continue;
     const what = compact ? "compact constructor" : "canonical constructor";
     if (!compact) {
       m.params.forEach((p, i) => {
         if (p.name !== components[i].name) fail(what, "its parameter names must be those of the components");
-        if (!same(p.type, components[i].type)) fail(what, "its parameter types must be those of the components");
+        if (!identicalTypes(p.type, components[i].type)) fail(what, "its parameter types must be those of the components");
       });
       if (!!m.isVarargs !== !!decl.isVarargs) fail(what, "it must be of variable arity exactly when the last component is");
     }
@@ -171,12 +179,6 @@ function checkRecordMembers(decl: ClassDecl): void {
       return n.kind !== "lambda" && n.kind !== "localClass" && !(n.kind === "newExpr" && n.body);
     });
   }
-}
-
-/** The erasure of a type (JLS 4.6). */
-function erasure(t: Type): Type {
-  if (typeof t !== "object") return t;
-  return "array" in t ? { array: erasure(t.array) } : { className: t.className };
 }
 
 function wrapperOf(t: Type): string | undefined {

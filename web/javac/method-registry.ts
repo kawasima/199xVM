@@ -3,6 +3,7 @@ import type { Type } from "./ast.js";
 /** Class shape the compiler needs to emit valid member references. */
 export interface KnownClassInfo {
   isInterface: boolean;
+  isFinal?: boolean;
   superClass?: string;
   interfaces: string[];
   /** Field name → declared descriptor, static flag, generic signature, ConstantValue and ACC_ENUM. */
@@ -19,6 +20,9 @@ export interface MethodSig {
   isStatic?: boolean;
   /** Private methods are not inherited (JLS 8.4.8). */
   isPrivate?: boolean;
+  isPublic?: boolean;
+  isProtected?: boolean;
+  isFinal?: boolean;
   isAbstract?: boolean;
   /** ACC_VARARGS: the last parameter is an array that a call may fill from trailing arguments. */
   isVarargs?: boolean;

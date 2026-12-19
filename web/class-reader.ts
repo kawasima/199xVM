@@ -291,6 +291,7 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
     }
     result[cls.name] = {
       isInterface: (cls.accessFlags & 0x0200) !== 0,
+      ...(cls.accessFlags & 0x0010 ? { isFinal: true } : {}),
       ...(cls.superClass ? { superClass: cls.superClass } : {}),
       interfaces: cls.interfaces,
       fields,
@@ -322,6 +323,9 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
 
       const isStatic = (m.accessFlags & 0x0008) !== 0;
       const isPrivate = (m.accessFlags & 0x0002) !== 0;
+      const isPublic = (m.accessFlags & 0x0001) !== 0;
+      const isProtected = (m.accessFlags & 0x0004) !== 0;
+      const isFinal = (m.accessFlags & 0x0010) !== 0;
       const isAbstract = (m.accessFlags & 0x0400) !== 0;
       const isVarargs = (m.accessFlags & 0x0080) !== 0;
       // JVMS 2.9.3: a native varargs method taking Object[] in MethodHandle or VarHandle.
@@ -335,6 +339,9 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
         ...(isInterface ? { isInterface: true } : {}),
         ...(isStatic ? { isStatic: true } : {}),
         ...(isPrivate ? { isPrivate: true } : {}),
+        ...(isPublic ? { isPublic: true } : {}),
+        ...(isProtected ? { isProtected: true } : {}),
+        ...(isFinal ? { isFinal: true } : {}),
         ...(isVarargs ? { isVarargs: true } : {}),
         ...(isSignaturePolymorphic ? { isSignaturePolymorphic: true } : {}),
         ...(m.signature ? { signature: m.signature } : {}),

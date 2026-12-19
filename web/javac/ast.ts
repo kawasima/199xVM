@@ -18,11 +18,9 @@ export interface ClassType {
   typeArgs?: TypeArg[];
   /** Name of a type variable (JLS 4.4); `className` is then the erasure of its bound. */
   typeVar?: string;
-  /**
-   * The types of an intersection type (JLS 4.9): those of an intersection
-   * cast, or the bounds of a type variable that has more than one.
-   * `className` is then the erasure of the first (JLS 4.6).
-   */
+  /** A type variable's bound: a class or interface type, a type variable, or the intersection of its bounds (JLS 4.4). */
+  bound?: ClassType;
+  /** The types of an intersection type (JLS 4.9); `className` is then the erasure of the first (JLS 4.6). */
   bounds?: ClassType[];
 }
 

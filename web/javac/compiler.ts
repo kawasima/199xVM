@@ -28,11 +28,14 @@ import {
   asSuper,
   classBindings,
   classTypeOf,
+  erasure,
   erasureOfParam,
+  identicalTypes,
   typeVariable,
   eraseVars,
   functionTypeArg,
   isWildcard,
+  memberTypes,
   parseClassSignature,
   parseFieldSignature,
   parseMethodSignature,
@@ -42,7 +45,7 @@ import {
   upperBound,
 } from "./generics.js";
 import type { Bindings, GenericClass, GenericEnv, GenericMethod } from "./generics.js";
-import { bindUnit, capturesOf, symOf, typeNameOf } from "./bind.js";
+import { bindUnit, capturesOf, parameterizedTypesOf, symOf, typeNameOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
 import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences } from "./lower.js";
 import { childrenOf, containsNode, forEachNode, type Node } from "./tree.js";
@@ -418,6 +421,8 @@ interface LambdaBootstrap {
   implIsInterface?: boolean;
   /** Further interfaces the function object implements, through altMetafactory. */
   markers?: string[];
+  /** Further descriptors of its method that the function object implements, through altMetafactory. */
+  bridges?: string[];
 }
 
 /** What is shared by every class of one compilation, and by every method of one class. */
@@ -485,31 +490,6 @@ function isPrimitiveType(t: Type): boolean {
     || t === "float" || t === "double" || t === "boolean";
 }
 
-function sameType(a: Type, b: Type): boolean {
-  if (a === b) return true;
-  if (typeof a === "object" && typeof b === "object") {
-    if ("className" in a && "className" in b) return a.className === b.className;
-    if ("array" in a && "array" in b) return sameType(a.array, b.array);
-  }
-  return false;
-}
-
-/** Whether `a` and `b` are the same type or type argument, type arguments included (JLS 4.3.4). */
-function identicalTypes(a: TypeArg, b: TypeArg): boolean {
-  const norm = (t: TypeArg): TypeArg => t === "String" ? { className: "java/lang/String" } : t;
-  a = norm(a);
-  b = norm(b);
-  if (typeof a !== "object" || typeof b !== "object") return a === b;
-  if (isWildcard(a) || isWildcard(b)) {
-    return isWildcard(a) && isWildcard(b) && a.wildcard === b.wildcard
-      && (a.bound === undefined ? b.bound === undefined : b.bound !== undefined && identicalTypes(a.bound, b.bound));
-  }
-  if ("array" in a || "array" in b) return "array" in a && "array" in b && identicalTypes(a.array, b.array);
-  const aArgs = a.typeArgs ?? [];
-  const bArgs = b.typeArgs ?? [];
-  return a.className === b.className && a.typeVar === b.typeVar && aArgs.length === bArgs.length && aArgs.every((x, i) => identicalTypes(x, bArgs[i]));
-}
-
 /**
  * Whether a cast from `type` to `target` is checked, so that testing the
  * erasure decides it (JLS 5.1.6.1, 4.7): `target` is reifiable, a supertype
@@ -569,7 +549,7 @@ const BOX_INFO: Record<string, { wrapper: string; desc: string }> = {
  * that an int constant does not widen a byte, short or char operand.
  */
 function mergeTernaryType(ctx: CompileContext, a: Type, b: Type, aExpr?: Expr, bExpr?: Expr): Type {
-  if (sameType(a, b)) return a;
+  if (identicalTypes(a, b)) return a;
   if (isBooleanType(ctx, a) && isBooleanType(ctx, b)) return "boolean";
   const pa = isPrimitiveType(a) ? a : unboxedType(ctx, a);
   const pb = isPrimitiveType(b) ? b : unboxedType(ctx, b);
@@ -702,7 +682,7 @@ function genericEnv(ctx: CompileContext): GenericEnv {
 
 /** The type of `this` in class `cls`: the class, parameterized by its own type variables. */
 function thisTypeOf(ctx: CompileContext, cls: string): ClassType {
-  const params = ctx.classDecls.get(cls)?.typeParams;
+  const params = genericClassOf(ctx, cls)?.typeParams;
   return params?.length ? { className: cls, typeArgs: params.map(typeVariable) } : { className: cls };
 }
 
@@ -733,12 +713,15 @@ function memberBindings(ctx: CompileContext, receiver: Type, owner: string): Bin
  * erased, as for a raw type (JLS 4.8).
  */
 function memberType(ctx: CompileContext, declared: Type, owner: string, receiver: Type | undefined): Type {
+  return memberTypeIn(ctx, owner, receiver)(declared);
+}
+
+/** How the types `owner` declares read as members of `receiver`, by `memberType`. */
+function memberTypeIn(ctx: CompileContext, owner: string, receiver: Type | undefined): (declared: Type) => Type {
   const bindings = receiver ? memberBindings(ctx, receiver, owner) : undefined;
-  if (!bindings) {
-    const ownerVars = classTypeVarNames(ctx, owner);
-    return ownerVars.length > 0 ? eraseVars(declared, name => !ownerVars.includes(name)) : declared;
-  }
-  return substitute(declared, bindings);
+  if (bindings) return declared => substitute(declared, bindings);
+  const ownerVars = classTypeVarNames(ctx, owner);
+  return ownerVars.length > 0 ? declared => eraseVars(declared, name => !ownerVars.includes(name)) : declared => declared;
 }
 
 /**
@@ -756,12 +739,15 @@ function instantiateMethod(
   receiver: Type | undefined,
   argTypes: Type[],
   args: Expr[],
-): { paramTypes: Type[]; resultType: Type; throwsTypes?: ClassType[] } {
+  typeArgs?: TypeArg[],
+): { paramTypes: Type[]; resultType: Type; throwsTypes?: ClassType[]; withinBounds: boolean } {
   const isCtor = m.name === "<init>";
   const recv = receiver ? classTypeOf(receiver) : undefined;
   const ownerParams = genericClassOf(ctx, m.owner)?.typeParams ?? [];
-  const vars = new Set((m.typeParams ?? []).map(p => p.name));
-  const bindings: Bindings = new Map();
+  // A generic method takes explicit type arguments, one for each of its type parameters, in place of inferred ones (JLS 15.12.2.1).
+  const explicit = typeArgs && m.typeParams?.length ? typeArgs : undefined;
+  const vars = new Set(explicit ? [] : (m.typeParams ?? []).map(p => p.name));
+  const bindings: Bindings = new Map(explicit ? m.typeParams!.map((p, i) => [p.name, explicit[i] ?? OBJECT_TYPE]) : []);
   const diamond = isCtor && recv?.typeArgs?.length === 0;
   if (diamond) {
     for (const p of ownerParams) vars.add(p.name);
@@ -784,7 +770,12 @@ function instantiateMethod(
     : ownerParams.length > 0 && (diamond || recv?.typeArgs?.length)
       ? { className: m.owner, typeArgs: ownerParams.map(p => bindings.get(p.name) ?? erasureOfParam(p)) }
       : { className: m.owner };
-  return { paramTypes: m.paramTypes.map(inst), resultType, throwsTypes: m.throwsTypes?.map(t => inst(t) as ClassType) };
+  // Each inferred type argument is a subtype of its parameter's bounds (JLS 18.3.1).
+  const withinBounds = (!explicit || explicit.length === m.typeParams!.length) && [...m.typeParams ?? [], ...diamond ? ownerParams : []].every(p => {
+    const arg = bindings.get(p.name);
+    return !arg || isWildcard(arg) || p.bounds.every(b => isSubtypeOf(ctx, inst(b), arg));
+  });
+  return { paramTypes: m.paramTypes.map(inst), resultType, throwsTypes: m.throwsTypes?.map(t => inst(t) as ClassType), withinBounds };
 }
 
 function inferTypeArgs(
@@ -830,35 +821,39 @@ interface FunctionType {
   throwsTypes?: ClassType[];
   /** The other interfaces of an intersection type, which its objects also implement (JLS 9.8). */
   markers?: string[];
+  /** Descriptors of the other abstract methods the function type's method overrides, which the object implements too (JLS 9.9). */
+  bridges?: string[];
 }
 
+/**
+ * The function type of `t` (JLS 9.9): that of an interface, or of an
+ * intersection's notional interface, whose abstract methods have one
+ * signature; its method is one whose return type is substitutable for the
+ * others'. An intersection's class may only be Object, which the notional
+ * interface does not name (JLS 4.9).
+ */
 function functionTypeOf(ctx: CompileContext, t: Type): FunctionType | undefined {
   const ct = classTypeOf(t);
-  if (!ct) return undefined;
-  // An intersection of interfaces is functional when one of them is and the others declare no abstract method (JLS 9.8, 9.9).
-  // Its class may only be Object, which the notional interface does not name (JLS 4.9).
-  if (ct.bounds) {
-    const ifaces = ct.bounds.filter(b => b.className !== "java/lang/Object");
-    if (ifaces.some(b => !isInterfaceType(ctx, b.className))) return undefined;
-    const counts = ifaces.map(b => abstractMethods(ctx, b.className).length);
-    const i = counts.findIndex(n => n > 0);
-    if (i < 0 || counts.some((n, j) => j !== i && n > 0)) return undefined;
-    const fn = functionTypeOf(ctx, ifaces[i]);
-    const markers = ifaces.filter((_, j) => j !== i).map(b => b.className);
-    return fn && (markers.length ? { ...fn, markers } : fn);
-  }
-  const iface = ct.className;
-  if (!isInterfaceType(ctx, iface)) return undefined;
-  const abstract = abstractMethods(ctx, iface);
+  if (!ct || ct.typeVar) return undefined;
+  const ifaces = ct.bounds?.filter(b => b.className !== "java/lang/Object") ?? [ct];
+  if (ifaces.length === 0 || ifaces.some(b => !isInterfaceType(ctx, b.className))) return undefined;
+  const abstract = [...inheritedMethods(ctx, ct, ifaces.map(b => b.className)).values()].filter(g => notOverridden(ctx, g).every(x => x.m.isAbstract));
   if (abstract.length !== 1) return undefined;
-  const sam = abstract[0];
+  const group = abstract[0];
+  const inherited = notOverridden(ctx, group);
+  const sam = inherited.find(x => inherited.every(y => returnSubstitutable(ctx, x, y)))?.m;
+  if (!sam) return undefined;
+  const erasedDescriptor = (m: MethodOverload) => `(${m.paramTypes.map(typeToDescriptor).join("")})${typeToDescriptor(m.returnType)}`;
+  const bridges = [...new Set(group.map(x => erasedDescriptor(x.m)))].filter(d => d !== erasedDescriptor(sam));
+  const extra = { ...(ifaces.length > 1 ? { markers: ifaces.slice(1).map(b => b.className) } : {}), ...(bridges.length ? { bridges } : {}) };
+  const iface = ifaces[0].className;
   const bindings = memberBindings(ctx, ct, sam.owner);
   const fnBindings: Bindings = new Map();
   for (const [k, v] of bindings ?? []) fnBindings.set(k, functionTypeArg(v));
   const ownerVars = classTypeVarNames(ctx, sam.owner);
   const keep = (name: string) => !ownerVars.includes(name) || fnBindings.has(name);
   const inst = (x: Type) => substitute(eraseVars(x, keep), fnBindings);
-  return { iface, sam, params: sam.paramTypes.map(inst), returnType: inst(sam.returnType), throwsTypes: sam.throwsTypes?.map(x => inst(x) as ClassType) };
+  return { iface, sam, params: sam.paramTypes.map(inst), returnType: inst(sam.returnType), throwsTypes: sam.throwsTypes?.map(x => inst(x) as ClassType), ...extra };
 }
 
 const OBJECT_PUBLIC_INSTANCE_METHODS = new Set([
@@ -873,27 +868,212 @@ const OBJECT_PUBLIC_INSTANCE_METHODS = new Set([
   "wait(JI)",
 ]);
 
+// ---------------------------------------------------------------------------
+// Supertypes and inherited methods. A class or interface declaration, an
+// intersection type and a type variable's bounds are each checked as a class
+// or interface with those supertypes (JLS 4.9), by the same rules.
+
+/** A method as a member of a type: its parameter, return and thrown types as the type sees them (JLS 8.4.8, 4.8). */
+interface Member {
+  m: MethodOverload;
+  params: Type[];
+  returnType: Type;
+  throwsTypes: ClassType[];
+}
+
+const signatureKey = (name: string, params: Type[]) => `${name}(${params.map(typeToDescriptor).join("")})`;
+const packageOf = (cls: string) => cls.slice(0, cls.lastIndexOf("/") + 1);
+const simpleNameOf = (cls: string) => cls.slice(cls.lastIndexOf("/") + 1).replace(/^.*\$/, "");
+const typeName = (t: Type): string =>
+  typeof t !== "object" ? t : "array" in t ? `${typeName(t.array)}[]` : t.typeVar ?? simpleNameOf(t.className);
+const methodName = (m: MethodOverload) =>
+  `${m.typeParams?.length ? `<${m.typeParams.map(p => p.name).join(",")}>` : ""}${m.name === "<init>" ? simpleNameOf(m.owner) : m.name}(${m.paramTypes.map(typeName).join(",")})`;
+
 /**
- * The abstract methods of interface `iface` (JLS 9.8) other than those of
- * Object. Methods are compared by their parameter types as members of
- * `iface`, so a generic method and its override in a subinterface count
- * once, as do an abstract method and a default one that overrides it.
+ * The methods of the supertypes `supers` of a class or interface of type
+ * `self`, as its members, by signature (JLS 8.4.8, 9.4.1). A static method of
+ * an interface is not inherited, nor a method of another package that is
+ * neither public nor protected.
  */
-function abstractMethods(ctx: CompileContext, iface: string): MethodOverload[] {
-  const self: ClassType = { className: iface, typeArgs: (genericClassOf(ctx, iface)?.typeParams ?? []).map(typeVariable) };
-  const seen = new Map<string, MethodOverload | null>();
-  for (const owner of ownerSearchOrder(ctx, iface)) {
-    if (owner === "java/lang/Object") continue;
-    const bindings = memberBindings(ctx, self, owner) ?? new Map();
+function inheritedMethods(ctx: CompileContext, self: ClassType, supers: string[]): Map<string, Member[]> {
+  const groups = new Map<string, Member[]>();
+  for (const owner of new Set(supers.flatMap(s => ownerSearchOrder(ctx, s)))) {
+    const as = memberTypeIn(ctx, owner, self);
     for (const m of declaredMethods(ctx, owner)) {
-      if (m.isStatic || m.name === "<init>") continue;
-      const erased = `${m.name}(${m.paramTypes.map(typeToDescriptor).join("")})`;
-      if (OBJECT_PUBLIC_INSTANCE_METHODS.has(erased)) continue;
-      const key = `${m.name}(${m.paramTypes.map(p => typeToDescriptor(substitute(p, bindings))).join("")})`;
-      if (!seen.has(key)) seen.set(key, m.isAbstract ? m : null);
+      if (m.isPrivate || m.name === "<init>" || m.name === "<clinit>" || m.isStatic && m.isInterface) continue;
+      if (m.access === 1 && packageOf(owner) !== packageOf(ctx.className)) continue;
+      const params = m.paramTypes.map(as);
+      const key = signatureKey(m.name, params);
+      groups.set(key, [...groups.get(key) ?? [], { m, params, returnType: as(m.returnType), throwsTypes: (m.throwsTypes ?? []).map(t => as(t) as ClassType) }]);
     }
   }
-  return [...seen.values()].filter((m): m is MethodOverload => m !== null);
+  return groups;
+}
+
+/** Of methods with one signature, those that no other overrides: the ones inherited (JLS 8.4.8.1, 9.4.1.1). */
+function notOverridden(ctx: CompileContext, g: Member[]): Member[] {
+  return g.filter(x => !g.some(y => overrides(ctx, y.m, x.m)));
+}
+
+/**
+ * Whether `sub` overrides or hides `sup`, a method with its signature: it is
+ * declared in a subclass or subinterface, and an interface's method does not
+ * override a class's (JLS 8.4.8.1, 9.4.1.1).
+ */
+function overrides(ctx: CompileContext, sub: MethodOverload, sup: MethodOverload): boolean {
+  return sub.owner !== sup.owner && !(sub.isInterface && !sup.isInterface) && isClassSupertype(ctx, sup.owner, sub.owner);
+}
+
+/**
+ * Whether `d`'s return type may stand for `x`'s (JLS 8.4.5): the same
+ * primitive type or void, or a subtype with `x`'s type parameters renamed to
+ * `d`'s, or of the erasure when `d` is not generic (JLS 8.4.4).
+ */
+function returnSubstitutable(ctx: CompileContext, d: Member, x: Member): boolean {
+  const [r1, r2] = [d.returnType, x.returnType];
+  if (!isRefType(r1) || !isRefType(r2)) return r1 === r2;
+  const [dp, xp] = [d.m.typeParams ?? [], x.m.typeParams ?? []];
+  const renamed = dp.length && dp.length === xp.length ? substitute(r2, new Map(xp.map((p, i) => [p.name, typeVariable(dp[i])])))
+    : xp.length ? erasure(r2) : r2;
+  return isSubtypeOf(ctx, renamed, r1);
+}
+
+/** That `d` may override or hide `x` (JLS 8.4.8.1–3). */
+function checkOverride(ctx: CompileContext, d: Member, x: Member): void {
+  const verb = x.m.isInterface && !d.m.isInterface ? "implement" : "override";
+  const fail = (why: string): never => {
+    throw new Error(`${methodName(d.m)} in ${simpleNameOf(d.m.owner)} cannot ${verb} ${methodName(x.m)} in ${simpleNameOf(x.m.owner)}; ${why}`);
+  };
+  if (d.m.isStatic !== x.m.isStatic) fail(d.m.isStatic ? "overriding method is static" : "overridden method is static");
+  if (x.m.isFinal) fail("overridden method is final");
+  if (d.m.access < x.m.access) fail(`attempting to assign weaker access privileges; was ${["private", "package", "protected", "public"][x.m.access]}`);
+  if (!returnSubstitutable(ctx, d, x)) fail(`return type ${typeName(d.returnType)} is not compatible with ${typeName(x.returnType)}`);
+  const unhandled = d.throwsTypes.find(t => isCheckedException(ctx, t.className) && !x.throwsTypes.some(u => isClassSupertype(ctx, u.className, t.className)));
+  if (unhandled) fail(`overridden method does not throw ${typeName(unhandled)}`);
+}
+
+/**
+ * Check the supertypes of `what`, a class (with `superclass`), an interface
+ * or an intersection type, and the methods it declares and inherits (JLS
+ * 8.1.4, 8.1.5, 9.1.3, 8.4.2, 8.4.8, 9.4.1): a class extends a class, the
+ * other supertypes are distinct interfaces, a generic one is
+ * a supertype in one parameterization; no two declared methods have one
+ * signature, each overrides as it may, the methods inherited with one
+ * signature have no conflicting defaults and one return type substitutable
+ * for the others', and a `concrete` class implements every abstract one.
+ */
+function checkInheritance(ctx: CompileContext, what: string, self: ClassType, superclass: ClassType | undefined, interfaces: ClassType[], declared: MethodOverload[], concrete: boolean): void {
+  const fail = (message: string): never => { throw new Error(message); };
+  if (superclass && isInterfaceType(ctx, superclass.className)) fail("no interface expected here");
+  interfaces.forEach((t, i) => {
+    if (!isInterfaceType(ctx, t.className)) fail("interface expected here");
+    if (interfaces.slice(0, i).some(u => u.className === t.className)) fail("repeated interface");
+  });
+  const supers = superclass ? [superclass, ...interfaces] : interfaces;
+  const views = new Map<string, ClassType>();
+  for (const s of supers) {
+    for (const c of ownerSearchOrder(ctx, s.className)) {
+      const view = genericClassOf(ctx, c)?.typeParams.length ? asSuper(genericEnv(ctx), s, c) : undefined;
+      if (!view) continue;
+      const seen = views.get(c);
+      if (seen && !identicalTypes(seen, view)) fail(`${simpleNameOf(c)} cannot be inherited with different arguments`);
+      views.set(c, view);
+    }
+  }
+
+  const groups = new Map([...inheritedMethods(ctx, self, supers.map(s => s.className))].map(([key, g]) => [key, notOverridden(ctx, g)]));
+  const notAbstract = (m: MethodOverload) => `${what} is not abstract and does not override abstract method ${methodName(m)} in ${simpleNameOf(m.owner)}`;
+  declared.forEach((d, i) => {
+    const key = signatureKey(d.name, d.paramTypes);
+    const twin = declared.slice(0, i).find(e => signatureKey(e.name, e.paramTypes) === key);
+    if (twin) {
+      fail(twin.paramTypes.every((p, j) => identicalTypes(p, d.paramTypes[j])) && !twin.typeParams?.length === !d.typeParams?.length
+        ? `${d.name === "<init>" ? "constructor" : "method"} ${methodName(d)} is already defined in ${what}`
+        : `name clash: ${methodName(twin)} and ${methodName(d)} have the same erasure`);
+    }
+    if (d.name === "<init>" || d.name === "<clinit>") return;
+    if (d.isAbstract && concrete) fail(notAbstract(d));
+    if (d.isInterface && !d.isAbstract && !d.isStatic && !d.isPrivate && OBJECT_PUBLIC_INSTANCE_METHODS.has(key)) {
+      fail(`default method ${d.name} in ${what} overrides a member of java.lang.Object`);
+    }
+    const member: Member = { m: d, params: d.paramTypes, returnType: d.returnType, throwsTypes: d.throwsTypes ?? [] };
+    for (const x of groups.get(key) ?? []) checkOverride(ctx, member, x);
+    groups.delete(key);
+  });
+  for (const g of groups.values()) {
+    // A method inherited from the superclass implements the interfaces' (JLS 8.4.8.4).
+    const fromClass = g.find(x => !x.m.isInterface);
+    if (fromClass) {
+      if (fromClass.m.isAbstract && concrete) fail(notAbstract(fromClass.m));
+      if (!fromClass.m.isAbstract) for (const x of g) if (x !== fromClass) checkOverride(ctx, fromClass, x);
+      continue;
+    }
+    const defaults = g.filter(x => !x.m.isAbstract);
+    const [a, b] = [defaults[0] ?? g[0], g.find(x => x !== (defaults[0] ?? g[0]))];
+    const incompatible = () => `types ${simpleNameOf(a.m.owner)} and ${simpleNameOf(b!.m.owner)} are incompatible; `;
+    if (defaults.length > 1) fail(`${incompatible()}${what} inherits unrelated defaults for ${methodName(a.m)}`);
+    if (defaults.length === 1 && b) fail(`${incompatible()}${what} inherits abstract and default for ${methodName(a.m)}`);
+    if (defaults.length) continue;
+    if (!g.some(x => g.every(y => returnSubstitutable(ctx, x, y)))) fail(`${incompatible()}both define ${methodName(a.m)}, but with unrelated return types`);
+    if (concrete) fail(notAbstract(g[0].m));
+  }
+}
+
+/**
+ * Check the bounds of a type variable or the types of an intersection cast
+ * (JLS 4.4, 4.9, 15.16): a type variable alone, or a class or interface
+ * followed by interfaces, as the supertypes of a notional class or interface.
+ */
+function checkBounds(ctx: CompileContext, bounds: ClassType[]): void {
+  if (bounds.length < 2) return;
+  if (bounds[0].typeVar) throw new Error("a type variable may not be followed by other bounds");
+  const [first, ...rest] = bounds;
+  const isClass = !isInterfaceType(ctx, first.className);
+  checkInheritance(ctx, "INT#1", { className: first.className, bounds }, isClass ? first : undefined, isClass ? rest : bounds, [], false);
+}
+
+/** Check a class or interface declaration's supertypes, methods and type parameters' bounds. */
+function checkDeclaration(ctx: CompileContext, decl: ClassDecl): void {
+  const g = genericClassOf(ctx, decl.name)!;
+  const isInterface = decl.kind === "interface" || decl.kind === "annotation";
+  // An enum whose constants all have class bodies is abstract (JLS 8.9).
+  const constants = decl.fields.filter(f => f.isEnumConstant);
+  const bodies = constants.length > 0 && constants.every(f => f.initializer?.kind === "newExpr" && f.initializer.body);
+  const concrete = !isInterface && !decl.isAbstract && !(decl.kind === "enum" && bodies);
+  const what = decl.simpleName || decl.name.replace(/^.*\//, "").replace(/\$/g, ".");
+  if (!isInterface && isFinalClass(ctx, decl.superClass)) throw new Error(`cannot inherit from final ${simpleNameOf(decl.superClass)}`);
+  checkInheritance(ctx, what, thisTypeOf(ctx, decl.name), isInterface ? undefined : g.superType, g.interfaces, declaredMethods(ctx, decl.name), concrete);
+  for (const p of [...decl.typeParams ?? [], ...decl.methods.flatMap(m => m.typeParams ?? [])]) {
+    checkBounds(ctx, p.bounds.map(classTypeOf).filter((b): b is ClassType => b !== undefined));
+  }
+  for (const t of parameterizedTypesOf.get(decl) ?? []) checkTypeArguments(ctx, t);
+  // A class or interface extends a sealed one that permits it, and is then final, sealed or non-sealed (JLS 8.1.1.2, 8.1.4, 9.1.1.4).
+  const sealed = [decl.superClass, ...decl.interfaces ?? []].map(s => ctx.classDecls.get(s)).filter(s => s?.isSealed);
+  for (const s of sealed) {
+    if (!s!.permittedSubclasses?.includes(decl.name) || decl.isLocal) throw new Error(`${what} is not allowed to extend sealed class: ${s!.simpleName}`);
+    if (!isFinalDecl(decl) && !decl.isSealed && !decl.isNonSealed) throw new Error("sealed, non-sealed or final modifiers expected");
+  }
+  if (decl.isNonSealed && sealed.length === 0) throw new Error("non-sealed modifier not allowed here");
+}
+
+/**
+ * A parameterized type has a type argument for each type parameter of its
+ * class, within the parameter's bounds (JLS 4.5). A class whose type
+ * parameters are not known is not checked.
+ */
+function checkTypeArguments(ctx: CompileContext, t: ClassType): void {
+  const params = genericClassOf(ctx, t.className)?.typeParams ?? [];
+  const args = t.typeArgs ?? [];
+  if (params.length === 0) return;
+  if (args.length !== params.length) throw new Error(`wrong number of type arguments; required ${params.length}`);
+  const bindings: Bindings = new Map(params.map((p, i) => [p.name, args[i]]));
+  params.forEach((p, i) => {
+    const arg = args[i];
+    if (isWildcard(arg)) return;
+    if (!p.bounds.every(b => isSubtypeOf(ctx, substitute(b, bindings), arg))) {
+      throw new Error(`type argument ${typeName(arg)} is not within bounds of type-variable ${p.name}`);
+    }
+  });
 }
 
 /**
@@ -1032,6 +1212,9 @@ interface MethodOverload {
   typeParams?: TypeParam[];
   isStatic: boolean;
   isPrivate: boolean;
+  /** Private, package, protected or public, from 0 to 3 (JLS 6.6). */
+  access: number;
+  isFinal?: boolean;
   isAbstract: boolean;
   isInterface: boolean;
   isVarargs: boolean;
@@ -1082,6 +1265,17 @@ function ownerSearchOrder(ctx: CompileContext, startOwner: string): string[] {
   const order = [...classChain, ...interfaces];
   if (!seenClass.has("java/lang/Object")) order.push("java/lang/Object");
   return order;
+}
+
+/** Whether `cls` is a final class (JLS 8.1.1.2): declared final, a record, or an enum none of whose constants has a class body (JLS 8.9). */
+function isFinalClass(ctx: CompileContext, cls: string): boolean {
+  const decl = ctx.classDecls.get(cls);
+  return decl ? isFinalDecl(decl) : !!getKnownClassInfo(cls)?.isFinal;
+}
+
+function isFinalDecl(decl: ClassDecl): boolean {
+  return !!decl.isFinal || decl.kind === "record" || !!decl.isImplicit
+    || decl.kind === "enum" && !decl.fields.some(f => f.isEnumConstant && f.initializer?.kind === "newExpr" && f.initializer.body);
 }
 
 /** Whether `cls` is an interface, from the source being compiled or loaded class files. */
@@ -1223,8 +1417,12 @@ function thrownByMethod(ctx: CompileContext, classCtx: CompileContext, method: M
 
 /** The constructor that `new owner(args)` or `super(args)` calls; `created` is the type being instantiated. */
 function constructorTarget(ctx: CompileContext, owner: string, args: Expr[], created?: Type): ResolvedMethodCandidate {
-  return constructorCandidate(ctx, owner, args, created)
-    ?? { owner, paramTypes: [], returnType: "void", isStatic: false, isInterface: false };
+  const resolved = resolveMethodCandidate(ctx, owner, "<init>", args, false, created);
+  if (!resolved) {
+    const argTypes = args.map(a => typeToDescriptor(inferType(ctx, a))).join("");
+    throw new Error(`Cannot find symbol: constructor ${owner.replace(/\//g, ".")}(${argTypes})`);
+  }
+  return resolved;
 }
 
 interface ResolvedField {
@@ -1575,24 +1773,6 @@ function checkFinalFieldAssignment(ctx: CompileContext, target: FieldTarget, sim
   }
 }
 
-/**
- * Descriptor of the constructor `owner.<init>` for `args`. A constructor that
- * does not resolve is only accepted without arguments (the default constructor).
- */
-function constructorCandidate(
-  ctx: CompileContext,
-  owner: string,
-  args: Expr[],
-  created?: Type,
-): ResolvedMethodCandidate | undefined {
-  const resolved = resolveMethodCandidate(ctx, owner, "<init>", args, false, created);
-  if (!resolved && args.length > 0) {
-    const argTypes = args.map(a => typeToDescriptor(inferType(ctx, a))).join("");
-    throw new Error(`Cannot find symbol: constructor ${owner.replace(/\//g, ".")}(${argTypes})`);
-  }
-  return resolved;
-}
-
 function cannotResolveMethod(ctx: CompileContext, owner: string, method: string, args: Expr[]): Error {
   const argTypes = args.map(a => typeToDescriptor(inferType(ctx, a))).join("");
   return new Error(`Cannot find symbol: method ${owner.replace(/\//g, ".")}.${method}(${argTypes})`);
@@ -1616,9 +1796,10 @@ function resolveMethodCandidate(
   args: Expr[],
   wantStatic: boolean | undefined,
   receiver?: Type,
+  typeArgs?: TypeArg[],
 ): ResolvedMethodCandidate | undefined {
   const argTypes = args.map(a => inferType(ctx, a));
-  return resolveMethodCandidateByTypes(ctx, ownerClass, method, argTypes, wantStatic, args, receiver);
+  return resolveMethodCandidateByTypes(ctx, ownerClass, method, argTypes, wantStatic, args, receiver, typeArgs);
 }
 
 /**
@@ -1637,13 +1818,15 @@ function resolveMethodCandidateByTypes(
   wantStatic: boolean | undefined,
   originalArgs: Expr[] = [],
   receiver?: Type,
+  typeArgs?: TypeArg[],
 ): ResolvedMethodCandidate | undefined {
-  // A method that several of the owners have is one candidate (JLS 4.9, 6.4.1).
-  const overloads = [...new Map([ownerClass].flat().flatMap(o => memberMethods(ctx, o, method))
+  // A method that several of the owners have, or that one has and another overrides, is one candidate (JLS 4.9, 8.4.8).
+  const members = [...new Map([ownerClass].flat().flatMap(o => memberMethods(ctx, o, method))
     .filter(m => wantStatic === undefined || m.isStatic === wantStatic)
-    .map(m => [`${m.owner}.${m.name}(${m.paramTypes.map(typeToDescriptor).join("")})`, m] as const)).values()];
+    .map(m => [`${m.owner}.${signatureKey(m.name, m.paramTypes)}`, m] as const)).values()];
+  const overloads = members.filter(m => !members.some(o => signatureKey(o.name, o.paramTypes) === signatureKey(m.name, m.paramTypes) && overrides(ctx, o, m)));
   const toCandidate = (m: MethodOverload, varargs: boolean): ResolvedMethodCandidate => {
-    const inst = instantiateMethod(ctx, m, varargs, receiver, argTypes, originalArgs);
+    const inst = instantiateMethod(ctx, m, varargs, receiver, argTypes, originalArgs, typeArgs);
     return {
       owner: m.owner,
       paramTypes: m.paramTypes,
@@ -1662,12 +1845,12 @@ function resolveMethodCandidateByTypes(
   const argExpr = (i: number): Expr | undefined => originalArgs[i];
   const fixedArity = overloads.filter(m => m.paramTypes.length === n);
 
-  // A signature polymorphic method takes the arguments as they are typed and
+  // A signature polymorphic method takes the arguments as they are typed (JLS 15.12.3).
   // returns Object, unless a cast or an expression statement gives the call
   // another result type (JLS 15.12.3); see compileCall.
   const polymorphic = overloads.length === 1 && overloads[0].isSignaturePolymorphic ? overloads[0] : undefined;
   if (polymorphic) {
-    return toCandidate({ ...polymorphic, paramTypes: argTypes, returnType: OBJECT_TYPE }, false);
+    return toCandidate({ ...polymorphic, paramTypes: argTypes }, false);
   }
 
   const phases: [MethodOverload[], boolean, boolean][] = [
@@ -1676,9 +1859,11 @@ function resolveMethodCandidateByTypes(
     [overloads.filter(m => m.isVarargs && n >= m.paramTypes.length - 1), true, true],
   ];
   for (const [candidates, loose, varargs] of phases) {
+    // A method is applicable with its type arguments inferred, or erased where they are not (JLS 15.12.2.2–4, 18.5.1).
     const applicable = candidates.filter(m => {
-      const params = invocationParamTypes(m, n, varargs);
-      return argTypes.every((a, i) => isInvocationCompatible(ctx, params[i], a, argExpr(i), loose));
+      const inst = instantiateMethod(ctx, m, varargs, receiver, argTypes, originalArgs, typeArgs);
+      const params = invocationParamTypes({ ...m, paramTypes: inst.paramTypes }, n, varargs);
+      return inst.withinBounds && argTypes.every((a, i) => isInvocationCompatible(ctx, params[i], a, argExpr(i), loose));
     });
     if (applicable.length === 0) continue;
     const best = applicable.filter(m1 => applicable.every(m2 => m1 === m2 || isMoreSpecific(ctx, m1, m2, n, varargs, originalArgs)));
@@ -1701,17 +1886,20 @@ function signatureOf(m: MethodOverload): string {
 /**
  * Member methods named `method` of `ownerClass`, from the source being compiled
  * and from loaded class files. A method of a subtype overrides or hides one
- * with the same parameters further up, so only the first is kept; private
- * methods of supertypes are not inherited (JLS 8.4.8).
+ * with the same signature as a member of `ownerClass` further up, so only the
+ * first is kept; private methods of supertypes are not inherited (JLS 8.4.8).
  */
 function memberMethods(ctx: CompileContext, ownerClass: string, method: string): MethodOverload[] {
   const owners = method === "<init>" ? [ownerClass] : ownerSearchOrder(ctx, ownerClass);
+  const self = thisTypeOf(ctx, ownerClass);
   const out: MethodOverload[] = [];
   const seen = new Set<string>();
   for (const owner of owners) {
-    for (const m of declaredMethods(ctx, owner, method)) {
+    const declared = declaredMethods(ctx, owner, method);
+    const as = declared.length ? memberTypeIn(ctx, owner, self) : undefined;
+    for (const m of declared) {
       if (m.isPrivate && owner !== ownerClass) continue;
-      const key = `${m.isStatic}:${m.paramTypes.map(typeToDescriptor).join("")}`;
+      const key = `${m.isStatic}:${m.paramTypes.map(p => typeToDescriptor(as!(p))).join("")}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(m);
@@ -1735,6 +1923,8 @@ function declaredMethods(ctx: CompileContext, owner: string, name?: string): Met
         typeParams: m.typeParams,
         isStatic: m.isStatic,
         isPrivate: !!m.isPrivate,
+        access: m.isPrivate ? 0 : isInterface || m.isPublic ? 3 : m.isProtected ? 2 : 1,
+        isFinal: m.isFinal,
         isAbstract: !!m.isAbstract,
         isInterface,
         isVarargs: !!m.isVarargs,
@@ -1755,6 +1945,8 @@ function declaredMethods(ctx: CompileContext, owner: string, name?: string): Met
       typeParams: generic?.typeParams,
       isStatic: !!sig.isStatic,
       isPrivate: !!sig.isPrivate,
+      access: sig.isPrivate ? 0 : sig.isPublic ? 3 : sig.isProtected ? 2 : 1,
+      isFinal: sig.isFinal,
       isAbstract: !!sig.isAbstract,
       isInterface: !!sig.isInterface,
       isVarargs: !!sig.isVarargs,
@@ -1820,20 +2012,24 @@ function isPrimitiveWidening(to: Type, from: Type): boolean {
  * classes tell: an unknown class is no subtype of anything but itself and Object.
  */
 function isSubtypeOf(ctx: CompileContext, sup: Type, sub: Type): boolean {
-  if (sameType(sup, sub)) return true;
-  // An intersection type is a subtype of each of its types, and a supertype of what is a subtype of all of them (JLS 4.10.2).
-  const supBounds = classTypeOf(sup)?.bounds;
-  if (supBounds) return supBounds.every(b => isSubtypeOf(ctx, b, sub));
-  const subBounds = classTypeOf(sub)?.bounds;
-  if (subBounds) return subBounds.some(b => isSubtypeOf(ctx, sup, b));
+  if (identicalTypes(sup, sub)) return true;
   if (isPrimitiveType(sup) || isPrimitiveType(sub)) {
     return isPrimitiveType(sup) && isPrimitiveType(sub) && isPrimitiveWidening(sup, sub);
   }
   if (sub === "null") return isRefType(sup);
+  // A type variable is a subtype of its bound; an intersection type is a subtype of each of its
+  // types, and a supertype of what is a subtype of all of them; only a type variable itself, and
+  // what is bounded by it, is a subtype of a type variable (JLS 4.10.2).
+  const supClass = classTypeOf(sup);
+  const subClass = classTypeOf(sub);
+  if (subClass?.typeVar) return isSubtypeOf(ctx, sup, subClass.bound ?? { className: subClass.className });
+  if (supClass?.bounds) return supClass.bounds.every(b => isSubtypeOf(ctx, b, sub));
+  if (subClass?.bounds) return subClass.bounds.some(b => isSubtypeOf(ctx, sup, b));
+  if (supClass?.typeVar) return false;
   if (isArrayType(sub)) {
     if (isArrayType(sup)) {
       return isPrimitiveType(sup.array) || isPrimitiveType(sub.array)
-        ? sameType(sup.array, sub.array)
+        ? sup.array === sub.array
         : isSubtypeOf(ctx, sup.array, sub.array);
     }
     const supCls = toInternalClassName(ctx, sup);
@@ -2053,11 +2249,10 @@ function checkAssignable(ctx: CompileContext, target: Type, expr: Expr, what: st
 
 /** Casting context (JLS 5.5). */
 function isCastable(ctx: CompileContext, target: Type, type: Type): boolean {
-  // A cast to or from an intersection type is one to or from each of its types (JLS 5.5).
-  const targetBounds = classTypeOf(target)?.bounds;
-  if (targetBounds) return targetBounds.every(b => isCastable(ctx, b, type));
-  const typeBounds = classTypeOf(type)?.bounds;
-  if (typeBounds) return typeBounds.every(b => isCastable(ctx, target, b));
+  // A cast to or from a type variable is one to or from its bound, and one to or from an intersection type to or from each of its types (JLS 5.5.1).
+  const [t, s] = [classTypeOf(target), classTypeOf(type)];
+  if (t && (t.typeVar || t.bounds)) return memberTypes(t).every(b => isCastable(ctx, b, type));
+  if (s && (s.typeVar || s.bounds)) return memberTypes(s).every(b => isCastable(ctx, target, b));
   if (isPrimitiveType(target) && isPrimitiveType(type)) {
     return target === type || (target !== "boolean" && type !== "boolean");
   }
@@ -2070,8 +2265,11 @@ function isCastable(ctx: CompileContext, target: Type, type: Type): boolean {
   if (isArrayType(target) && isArrayType(type)) {
     return !isPrimitiveType(target.array) && !isPrimitiveType(type.array) && isCastable(ctx, target.array, type.array);
   }
-  const isInterface = (t: Type) => !isArrayType(t) && isInterfaceType(ctx, toInternalClassName(ctx, t) ?? "");
-  return (isInterface(target) && !isArrayType(type)) || (isInterface(type) && !isArrayType(target));
+  if (isArrayType(target) || isArrayType(type)) return false;
+  // Of two classes one is a subclass of the other; a final class implements the interfaces its values can be cast to (JLS 5.5.1).
+  const [tc, sc] = [toInternalClassName(ctx, target) ?? "", toInternalClassName(ctx, type) ?? ""];
+  const [ti, si] = [isInterfaceType(ctx, tc), isInterfaceType(ctx, sc)];
+  return ti && si || (ti ? !isFinalClass(ctx, sc) : si && !isFinalClass(ctx, tc));
 }
 
 /** Unary numeric promotion (JLS 5.6): the promoted type, or undefined for a non-numeric type. */
@@ -2361,14 +2559,14 @@ function emitValue(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, ex
         compileExpr(ctx, emitter, expr.expr, expr.type);
         break;
       }
-      if (classTypeOf(expr.type)?.bounds?.slice(1).some(b => !isInterfaceType(ctx, b.className))) {
-        throw new Error("The additional types of an intersection cast must be interfaces");
-      }
+      const bounds = classTypeOf(expr.type)?.bounds;
+      if (bounds) checkBounds(ctx, bounds);
       const srcType = inferType(ctx, expr.expr);
       if (!isCastable(ctx, expr.type, srcType)) {
         throw new Error(`Invalid cast from ${typeToDescriptor(srcType)} to ${typeToDescriptor(expr.type)}`);
       }
-      emitCastConversion(ctx, emitter, compileExpr(ctx, emitter, expr.expr), expr.type);
+      const produced = expr.expr.kind === "call" ? compileCall(ctx, emitter, expr.expr, expr.type) : compileExpr(ctx, emitter, expr.expr);
+      emitCastConversion(ctx, emitter, produced, expr.type);
       break;
     }
     case "instanceof":
@@ -2415,6 +2613,8 @@ function emitValue(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, ex
     case "lambda": {
       if (!expectedType) throw new Error("Lambda expression requires target type context");
       const { sig, fn } = functionalSigForType(ctx, expectedType);
+      // A lambda cannot implement a generic method (JLS 15.27.3).
+      if (fn.sam.typeParams?.length) throw new Error(`invalid functional descriptor for lambda expression: method ${fn.sam.name} is generic`);
       if (expr.params.length !== fn.params.length) {
         throw new Error(`Lambda parameter count mismatch: expected ${fn.params.length}, got ${expr.params.length}`);
       }
@@ -2595,6 +2795,7 @@ function emitFunctionObject(
     // The implementation is private: an instance one in an interface is invoked by invokespecial (JVMS 5.4.3.3).
     implRefKind: !needsThis ? 6 : implIsInterface ? 7 : 5,
     ...(fn.markers ? { markers: fn.markers } : {}),
+    ...(fn.bridges ? { bridges: fn.bridges } : {}),
   });
   emitter.emitInvoke(0xba, ctx.cp.addInvokeDynamic(ctx.lambdaBootstraps.length - 1, sig.samMethod, invokedDescriptor));
 }
@@ -2883,7 +3084,7 @@ interface CallTarget {
  */
 function resolveCall(ctx: CompileContext, expr: Expr & { kind: "call" }): CallTarget {
   const resolve = (owner: string, receiver: Type | undefined, wantStatic?: boolean) => {
-    const method = resolveMethodCandidate(ctx, owner, expr.method, expr.args, wantStatic, receiver);
+    const method = resolveMethodCandidate(ctx, owner, expr.method, expr.args, wantStatic, receiver, expr.typeArgs);
     if (!method) throw cannotResolveMethod(ctx, owner, expr.method, expr.args);
     return method;
   };
@@ -2902,7 +3103,7 @@ function resolveCall(ctx: CompileContext, expr: Expr & { kind: "call" }): CallTa
     for (const imports of [single, ctx.staticImports.filter(i => i.name === undefined)]) {
       const owners = [...new Set(imports.map(i => i.owner))].filter(o => memberMethods(ctx, o, expr.method).some(m => m.isStatic));
       if (owners.length === 0) continue;
-      const method = resolveMethodCandidate(ctx, owners, expr.method, expr.args, true);
+      const method = resolveMethodCandidate(ctx, owners, expr.method, expr.args, true, undefined, expr.typeArgs);
       if (!method) throw cannotResolveMethod(ctx, owners[0], expr.method, expr.args);
       return { kind: "static", owner: qualifyingType(ctx, owners, expr.method, method), method };
     }
@@ -2937,9 +3138,9 @@ function resolveCall(ctx: CompileContext, expr: Expr & { kind: "call" }): CallTa
     const method: ResolvedMethodCandidate = { owner: "java/lang/Object", paramTypes: [], returnType: OBJECT_TYPE, resultType: type, isStatic: false, isInterface: false };
     return { kind: "virtual", owner: typeToDescriptor(type), method, receiver: object };
   }
-  // The members of an intersection type are those of each of its types (JLS 4.9).
-  const owners = isArrayType(type) ? ["java/lang/Object"] : classTypeOf(type)?.bounds?.map(b => b.className) ?? [toInternalClassName(ctx, type) ?? "java/lang/Object"];
-  const method = resolveMethodCandidate(ctx, owners, expr.method, expr.args, undefined, type);
+  const ct = classTypeOf(type);
+  const owners = ct ? memberTypes(ct).map(b => b.className) : ["java/lang/Object"];
+  const method = resolveMethodCandidate(ctx, owners, expr.method, expr.args, undefined, type, expr.typeArgs);
   if (!method) throw cannotResolveMethod(ctx, owners[0], expr.method, expr.args);
   return { kind: method.isStatic ? "static" : "virtual", owner: qualifyingType(ctx, owners, expr.method, method), method, receiver: object };
 }
@@ -2950,12 +3151,16 @@ function qualifyingType(ctx: CompileContext, owners: string[], name: string, met
 }
 
 /**
- * A method invocation. A signature polymorphic method's descriptor returns
- * `polymorphicResult`, the type its context gives it (JLS 15.12.3).
+ * A method invocation. `context` is the type of the cast whose operand it is,
+ * or void for an expression statement: a signature polymorphic method declared
+ * to return Object returns its erasure instead (JLS 15.12.3).
  */
-function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr & { kind: "call" }, polymorphicResult: Type = OBJECT_TYPE): Type {
+function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr & { kind: "call" }, context?: Type): Type {
   const call = resolveCall(ctx, expr);
-  const target = call.method.isSignaturePolymorphic ? { ...call.method, returnType: polymorphicResult, resultType: undefined } : call.method;
+  const m = call.method;
+  const target = m.isSignaturePolymorphic && context && typeToDescriptor(m.returnType) === "Ljava/lang/Object;"
+    ? { ...m, returnType: erasure(context), resultType: undefined }
+    : m;
   if (call.receiver) {
     const type = compileExpr(ctx, emitter, call.receiver);
     if (call.kind === "static") emitter.emit(0x57); // pop
@@ -3573,9 +3778,7 @@ function checkPattern(ctx: CompileContext, pattern: Pattern, type: Type): void {
 
 /** Whether every value of type `type` is one of pattern type `target`, ignoring type arguments. */
 function isCoveredBy(ctx: CompileContext, target: Type, type: Type): boolean {
-  const sup = toInternalClassName(ctx, target);
-  const sub = toInternalClassName(ctx, type);
-  return sup && sub ? isClassSupertype(ctx, sup, sub) : isSubtypeOf(ctx, target, type);
+  return isSubtypeOf(ctx, target, type);
 }
 
 /** Whether `p` matches every value that `q` does, for values of type `type` (JLS 14.30.3). */
@@ -3602,7 +3805,7 @@ function emitPatternMatch(ctx: CompileContext, emitter: BytecodeEmitter, pattern
   const misses: number[] = [];
   const target: Type = pattern.type ?? type;
   if (isPrimitiveType(target) || isPrimitiveType(type)) {
-    if (!sameType(target, type)) throw new Error(`Incompatible types: ${typeToDescriptor(type)} cannot be converted to ${typeToDescriptor(target)}`);
+    if (target !== type) throw new Error(`Incompatible types: ${typeToDescriptor(type)} cannot be converted to ${typeToDescriptor(target)}`);
   } else if (!(nested && pattern.kind === "type" && isSubtypeOf(ctx, target, type))) {
     emitLoadLocalByType(emitter, slot, type);
     emitter.emit(0xc1); emitter.emitU16(ctx.cp.addClass(classRefOf(ctx, target))); // instanceof
@@ -4141,15 +4344,10 @@ function classFlags(decl: ClassDecl, nested: boolean): number {
     flags |= 0x0600 | (decl.kind === "annotation" ? 0x2000 : 0); // ACC_INTERFACE | ACC_ABSTRACT, ACC_ANNOTATION
   } else {
     if (!nested) flags |= 0x0020; // ACC_SUPER
-    const abstractMethods = decl.methods.some(m => m.isAbstract);
-    if (decl.kind === "enum") {
-      // An enum is final unless a constant has a class body (JLS 8.9).
-      flags |= 0x4000;
-      if (!decl.fields.some(f => f.isEnumConstant && f.initializer?.kind === "newExpr" && f.initializer.body)) flags |= 0x0010;
-    }
-    if (decl.isFinal || decl.kind === "record" || decl.isImplicit) flags |= 0x0010;
-    if (decl.isAbstract || abstractMethods && decl.kind !== "enum") flags |= 0x0400;
-    if (decl.kind === "enum" && abstractMethods) flags = (flags & ~0x0010) | 0x0400;
+    if (decl.kind === "enum") flags |= 0x4000;
+    if (isFinalDecl(decl)) flags |= 0x0010;
+    // An enum with abstract methods is abstract; its constants have class bodies (JLS 8.9).
+    if (decl.isAbstract || decl.kind === "enum" && decl.methods.some(m => m.isAbstract)) flags |= 0x0400;
   }
   return flags;
 }
@@ -4225,6 +4423,7 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): Uint8Array {
       | (f.isTransient ? 0x0080 : 0) | (f.isSynthetic ? 0x1000 : 0) | (f.isEnumConstant ? 0x4000 : 0);
     field(flags, f.name, f.type);
   }
+  checkDeclaration(ctx, decl);
   const extras = constructorExtras(ctx, decl.name);
   if (extras.outer) field(0x1010, "this$0", { className: extras.outer }); // ACC_FINAL | ACC_SYNTHETIC
   for (const sym of extras.captures) field(0x1012, `val$${sym.name}`, symType(sym)); // ACC_PRIVATE | ACC_FINAL | ACC_SYNTHETIC
@@ -4276,10 +4475,12 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): Uint8Array {
         ? cp.addInterfaceMethodref(lb.implOwner, lb.implMethodName, lb.implDescriptor)
         : cp.addMethodref(lb.implOwner, lb.implMethodName, lb.implDescriptor);
       const args = [cp.addMethodType(lb.samDescriptor), cp.addMethodHandle(lb.implRefKind, impl), cp.addMethodType(lb.instantiatedDescriptor ?? lb.samDescriptor)];
-      if (!lb.markers) return [...u2(metafactory), ...counted(args.map(u2))];
-      // FLAG_MARKERS, then the marker interfaces.
-      const markers = [cp.addInteger(2), cp.addInteger(lb.markers.length), ...lb.markers.map(m => cp.addClass(m))];
-      return [...u2(altMetafactory()), ...counted([...args, ...markers].map(u2))];
+      if (!lb.markers && !lb.bridges) return [...u2(metafactory), ...counted(args.map(u2))];
+      // FLAG_MARKERS and FLAG_BRIDGES, then the marker interfaces and the bridges.
+      const markers = lb.markers ? [cp.addInteger(lb.markers.length), ...lb.markers.map(m => cp.addClass(m))] : [];
+      const bridges = lb.bridges ? [cp.addInteger(lb.bridges.length), ...lb.bridges.map(d => cp.addMethodType(d))] : [];
+      const flags = cp.addInteger((lb.markers ? 2 : 0) | (lb.bridges ? 4 : 0));
+      return [...u2(altMetafactory()), ...counted([...args, flags, ...markers, ...bridges].map(u2))];
     }))));
   }
   if (decl.kind === "record") {

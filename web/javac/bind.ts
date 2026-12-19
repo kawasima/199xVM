@@ -44,6 +44,8 @@ export interface Frame {
 export const symOf = new WeakMap<object, LocalSym>();
 /** The binary name of the class a name in an expression names, such as `Math` in `Math.abs(x)` (JLS 6.5.2). */
 export const typeNameOf = new WeakMap<Expr, string>();
+/** The parameterized types written in each class, its members and their bodies (JLS 4.5). */
+export const parameterizedTypesOf = new WeakMap<ClassDecl, ClassType[]>();
 /** The local variables a lambda body or a local class uses from around it, in the order of first use. */
 export const capturesOf = new WeakMap<object, LocalSym[]>();
 /** Variables that must be final or effectively final where they are used, with why (JLS 6.5.6.1, 14.11.1, 14.20.3). */
@@ -212,13 +214,23 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
 
   function resolveType<T extends Type>(scope: Scope | undefined, t: T): T;
   function resolveType(scope: Scope | undefined, t: Type): Type {
+    const r = resolveWrittenType(scope, t);
+    if (typeof r === "object" && "className" in r) written(scope, r);
+    return r;
+  }
+  /** Note a parameterized type written in a class, checked once the bounds of its class's type parameters are known. */
+  const written = (scope: Scope | undefined, t: ClassType): void => {
+    let s = scope;
+    while (s && !s.cls) s = s.parent;
+    if (t.typeArgs?.length && s?.cls) parameterizedTypesOf.set(s.cls, [...parameterizedTypesOf.get(s.cls) ?? [], t]);
+  };
+  function resolveWrittenType(scope: Scope | undefined, t: Type): Type {
     if (typeof t !== "object") return t;
     if ("array" in t) return { array: resolveType(scope, t.array) };
     if (t.bounds && !t.typeVar) {
       const bounds = t.bounds.map(b => resolveClassType(scope, b));
       return { className: bounds[0].className, bounds };
     }
-    // A type variable with several bounds is their intersection (JLS 4.9).
     const param = t.typeVar ? typeParam(scope, t.typeVar) : undefined;
     if (param && resolvedParams.has(param)) return typeVariable(param);
     const className = resolveClassName(scope, t.className);
@@ -244,11 +256,15 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     resolveParams(own, decl.typeParams);
     if (decl.superType) decl.superType = resolveClassType(outer, decl.superType);
     decl.superClass = decl.superType?.className ?? resolveClassName(outer, decl.superClass);
+    // The direct superclass of an enum E is Enum<E> (JLS 8.9).
+    if (decl.kind === "enum") decl.superType = { className: decl.superClass, typeArgs: [{ className: decl.name }] };
     if (decl.interfaceTypes) decl.interfaceTypes = decl.interfaceTypes.map(t => resolveClassType(outer, t));
     decl.interfaces = (decl.interfaces ?? []).map(i => resolveClassName(outer, i));
     // An anonymous class `new I() {...}` of an interface I extends Object and implements I (JLS 15.9.5).
     if (decl.simpleName === "" && decl.kind === "class" && isInterface(decl.superClass)) {
       decl.interfaces = [decl.superClass];
+      if (decl.superType) decl.interfaceTypes = [decl.superType];
+      delete decl.superType;
       decl.superClass = OBJECT;
     }
     decl.permittedSubclasses = decl.permittedSubclasses?.map(p => resolveClassName(own, p));
@@ -482,9 +498,13 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         // `outer.new C()` names a member class of the outer object's type, which the compiler resolves.
         if (!e.outer) e.className = resolveClassName(scope, e.className);
         if (e.typeArgs) e.typeArgs = e.typeArgs.map(a => resolveTypeArg(scope, a));
+        const created: ClassType = { className: e.className, ...e.typeArgs ? { typeArgs: e.typeArgs } : {} };
+        written(scope, created);
         exprs(e.args, scope, frame);
         if (e.body) {
+          // An anonymous class's direct supertype is the type the expression creates (JLS 15.9.5).
           if (!e.outer) e.body.superClass = e.className;
+          if (!e.outer && e.typeArgs?.length) e.body.superType = created;
           localClass(e.body, scope, frame);
         }
         return NONE;

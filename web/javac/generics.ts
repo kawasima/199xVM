@@ -123,12 +123,44 @@ export function classBindings(env: GenericEnv, t: ClassType, className: string):
   return bindings;
 }
 
-/** The type variable a type parameter declares; with several bounds, it is their intersection (JLS 4.4, 4.9). */
+/** The type variable a type parameter declares, bounded by its bound or by the intersection of its bounds (JLS 4.4, 4.9). */
 export function typeVariable(p: TypeParam): ClassType {
   const bounds = p.bounds.map(classTypeOf).filter((b): b is ClassType => b !== undefined);
-  return bounds.length > 1
-    ? { className: bounds[0].className, typeVar: p.name, bounds }
-    : { className: erasureOfParam(p).className, typeVar: p.name };
+  const bound = bounds.length > 1 ? { className: bounds[0].className, bounds } : bounds[0];
+  return { className: erasureOfParam(p).className, typeVar: p.name, ...(bound ? { bound } : {}) };
+}
+
+/** The class and interface types whose members `t` has: itself, an intersection's types, or a type variable's bound's (JLS 4.4, 4.9). */
+export function memberTypes(t: ClassType): ClassType[] {
+  if (t.typeVar) return t.bound ? memberTypes(t.bound) : [{ className: t.className }];
+  return t.bounds ?? [t];
+}
+
+/** Whether `a` and `b` are the same type or type argument, type arguments included (JLS 4.3.4, 4.9). */
+export function identicalTypes(a: TypeArg, b: TypeArg): boolean {
+  const norm = (t: TypeArg): TypeArg => t === "String" ? { className: "java/lang/String" } : t;
+  a = norm(a);
+  b = norm(b);
+  if (typeof a !== "object" || typeof b !== "object") return a === b;
+  if (isWildcard(a) || isWildcard(b)) {
+    return isWildcard(a) && isWildcard(b) && a.wildcard === b.wildcard
+      && (a.bound === undefined ? b.bound === undefined : b.bound !== undefined && identicalTypes(a.bound, b.bound));
+  }
+  if ("array" in a || "array" in b) return "array" in a && "array" in b && identicalTypes(a.array, b.array);
+  if (a.typeVar || b.typeVar) return a.typeVar === b.typeVar;
+  if (a.bounds || b.bounds) {
+    const [x, y] = [a.bounds ?? [a], b.bounds ?? [b]];
+    return x.length === y.length && x.every(t => y.some(u => identicalTypes(t, u)));
+  }
+  const aArgs = a.typeArgs ?? [];
+  const bArgs = b.typeArgs ?? [];
+  return a.className === b.className && aArgs.length === bArgs.length && aArgs.every((x, i) => identicalTypes(x, bArgs[i]));
+}
+
+/** The erasure of a type (JLS 4.6). */
+export function erasure(t: Type): Type {
+  if (typeof t !== "object") return t;
+  return "array" in t ? { array: erasure(t.array) } : { className: t.className };
 }
 
 /** The erasure of a type parameter: the erasure of its leftmost bound (JLS 4.6). */
@@ -143,9 +175,9 @@ export function erasureOfParam(p: TypeParam): ClassType {
  * supertypes. Undefined when `target` is not a supertype of `t`.
  */
 export function asSuper(env: GenericEnv, t: ClassType, target: string, seen = new Set<string>()): ClassType | undefined {
-  // An intersection type has the supertypes of each of its types (JLS 4.10.2).
-  if (t.bounds) {
-    for (const b of t.bounds) {
+  // An intersection type and a type variable have the supertypes of each of their types (JLS 4.10.2).
+  if (t.typeVar || t.bounds) {
+    for (const b of memberTypes(t)) {
       const found = asSuper(env, b, target, seen);
       if (found) return found;
     }
@@ -206,23 +238,19 @@ function bind(env: GenericEnv, out: Bindings, name: string, t: Type): void {
   out.set(name, prev === undefined ? t : leastGeneral(env, upperBound(prev), t));
 }
 
-function typeKey(t: Type): string {
-  return JSON.stringify(classTypeOf(t) ?? t);
-}
-
 /**
  * A type both `a` and `b` belong to: the one that is a supertype of the
  * other, without type arguments the other does not share, else Object.
  */
 function leastGeneral(env: GenericEnv, a: Type, b: Type): Type {
-  if (typeKey(a) === typeKey(b)) return a;
+  if (identicalTypes(a, b)) return a;
   for (const [sup, sub] of [[a, b], [b, a]]) {
     if (!env.isSubtype(sup, sub)) continue;
     const supClass = classTypeOf(sup);
     if (!supClass?.typeArgs) return sup;
     const subClass = classTypeOf(sub);
     const view = subClass && asSuper(env, subClass, supClass.className);
-    return view && typeKey(view) === typeKey(supClass) ? sup : { className: supClass.className };
+    return view && identicalTypes(view, supClass) ? sup : { className: supClass.className };
   }
   return OBJECT;
 }
