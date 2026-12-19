@@ -19,7 +19,7 @@ use crate::class_file::{
 };
 use cp_cache::{Resolved, ResolvedFieldEntry};
 use crate::heap::{JavaStringValue, JObject, JRef, JValue};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use class_identity::{ClassId, ClassIdentityRegistry, ClassKind, ClassRecord, DefineClassError};
 pub use class_identity::LoaderId;
 pub(crate) use method::Method;
@@ -524,9 +524,9 @@ pub struct Vm {
     /// The class file of each class or interface, by identity. Entries start
     /// as `LazyClass::PendingBytes`/`PendingJarEntry` and become
     /// `LazyClass::Ready` when the class is loaded.
-    pub(in crate::interpreter) classes_by_id: HashMap<ClassId, LazyClass>,
+    pub(in crate::interpreter) classes_by_id: FxHashMap<ClassId, LazyClass>,
     /// The methods each class declares, built on first lookup.
-    method_tables: HashMap<ClassId, Rc<[Rc<Method>]>>,
+    method_tables: FxHashMap<ClassId, Rc<[Rc<Method>]>>,
     /// Positive method lookup results keyed by loader-scoped class identity.
     method_lookup_cache: MethodLookupCache,
     /// The method selected (JVMS 5.4.6) for a receiver class and a resolved
@@ -536,12 +536,12 @@ pub struct Vm {
     selections: FxHashMap<(ClassId, *const Method), Selection>,
     /// Every superclass and superinterface of a class, built on its first
     /// subtype check.
-    supertypes: HashMap<ClassId, Rc<HashSet<ClassId>>>,
+    supertypes: FxHashMap<ClassId, Rc<FxHashSet<ClassId>>>,
     /// The direct supertypes of each loaded class.
-    class_links: HashMap<ClassId, Rc<ClassLinks>>,
+    class_links: FxHashMap<ClassId, Rc<ClassLinks>>,
     /// Classes whose supertypes are being loaded, to detect a class that is
     /// its own supertype (ClassCircularityError).
-    linking: HashSet<ClassId>,
+    linking: FxHashSet<ClassId>,
     /// Number of times a class whose bytes were replaced could not be linked
     /// again. A lookup that saw such a failure is not cached.
     /// How many classes call sites have spun, for their display names.
@@ -549,20 +549,20 @@ pub struct Vm {
     /// Loader-owned class identity records for defining and initiating loaders.
     class_identities: ClassIdentityRegistry,
     /// Java ClassLoader object identity to VM LoaderId side table.
-    classloader_ids: HashMap<usize, LoaderId>,
+    classloader_ids: FxHashMap<usize, LoaderId>,
     /// VM LoaderId to Java ClassLoader object side table for Java-visible mirrors.
-    classloader_objects: HashMap<LoaderId, JRef>,
+    classloader_objects: FxHashMap<LoaderId, JRef>,
     /// Next dynamically assigned LoaderId. Built-in ids occupy 0 and 1.
     next_loader_id: u64,
     /// Interned strings cache keyed by UTF-16 content.
-    pub(in crate::interpreter) string_pool: HashMap<JavaStringValue, JRef>,
+    pub(in crate::interpreter) string_pool: FxHashMap<JavaStringValue, JRef>,
     /// Initialization state and static fields of each class (JVMS §5.5).
-    class_runtime: HashMap<ClassId, ClassRuntimeState>,
+    class_runtime: FxHashMap<ClassId, ClassRuntimeState>,
     /// Canonical Class objects keyed by loader-scoped class identity.
-    pub(in crate::interpreter) class_pool: HashMap<ClassId, JRef>,
+    pub(in crate::interpreter) class_pool: FxHashMap<ClassId, JRef>,
     /// The class each mirror in `class_pool` stands for, keyed by the
     /// mirror's address; `class_pool` keeps every mirror alive.
-    class_ids_by_mirror: HashMap<usize, ClassId>,
+    class_ids_by_mirror: FxHashMap<usize, ClassId>,
     /// Buffered `System.out.print` content until newline/println.
     pub(in crate::interpreter) stdout_buffer: String,
     /// Buffered `System.err.print` content until newline/println.
@@ -588,13 +588,13 @@ pub struct Vm {
     /// Green thread scheduler.
     pub(in crate::interpreter) scheduler: Scheduler,
     /// Object monitors keyed by object identity (Rc pointer address).
-    monitors: HashMap<usize, Monitor>,
+    monitors: FxHashMap<usize, Monitor>,
     /// Parsed ZIP archives kept alive so lazy entry reads do not re-scan the central directory.
     jar_archives: Vec<OwnedJarArchive>,
     /// The class path of each built-in class loader: the JARs loaded for it,
     /// as indices into `jar_archives`, in the order they were loaded. A
     /// loader's resources are the entries of these JARs.
-    class_paths: HashMap<LoaderId, Vec<usize>>,
+    class_paths: FxHashMap<LoaderId, Vec<usize>>,
 }
 
 /// The built-in class loader a `resource:` URL names
@@ -640,22 +640,22 @@ impl Vm {
     /// Create an empty VM with a main thread.
     pub fn new() -> Self {
         Vm {
-            classes_by_id: HashMap::new(),
-            method_tables: HashMap::new(),
+            classes_by_id: FxHashMap::default(),
+            method_tables: FxHashMap::default(),
             method_lookup_cache: FxHashMap::default(),
             selections: FxHashMap::default(),
-            supertypes: HashMap::new(),
-            class_links: HashMap::new(),
-            linking: HashSet::new(),
+            supertypes: FxHashMap::default(),
+            class_links: FxHashMap::default(),
+            linking: FxHashSet::default(),
             spun_classes: 0,
             class_identities: ClassIdentityRegistry::new(),
-            classloader_ids: HashMap::new(),
-            classloader_objects: HashMap::new(),
+            classloader_ids: FxHashMap::default(),
+            classloader_objects: FxHashMap::default(),
             next_loader_id: 2,
-            string_pool: HashMap::new(),
-            class_runtime: HashMap::new(),
-            class_pool: HashMap::new(),
-            class_ids_by_mirror: HashMap::new(),
+            string_pool: FxHashMap::default(),
+            class_runtime: FxHashMap::default(),
+            class_pool: FxHashMap::default(),
+            class_ids_by_mirror: FxHashMap::default(),
             stdout_buffer: String::new(),
             stderr_buffer: String::new(),
             stdin_mode: StdioMode::Pipe,
@@ -668,9 +668,9 @@ impl Vm {
             system_stdin: None,
             system_classloader: None,
             scheduler: Scheduler::new(),
-            monitors: HashMap::new(),
+            monitors: FxHashMap::default(),
             jar_archives: Vec::new(),
-            class_paths: HashMap::new(),
+            class_paths: FxHashMap::default(),
         }
     }
 
@@ -1254,15 +1254,17 @@ impl Vm {
     fn load_jar_with_loader(&mut self, defining_loader: LoaderId, jar_bytes: &[u8]) -> Result<usize, String> {
         use std::io::Cursor;
         let reader = Cursor::new(jar_bytes.to_vec());
-        let mut archive = zip::ZipArchive::new(reader)
+        let archive = zip::ZipArchive::new(reader)
             .map_err(|e| format!("Invalid JAR/ZIP: {e}"))?;
         let jar_id = self.jar_archives.len();
         let mut class_entries = Vec::new();
         let mut count = 0;
         for i in 0..archive.len() {
-            let file = archive.by_index(i)
-                .map_err(|e| format!("ZIP entry error: {e}"))?;
-            let name = file.name().to_owned();
+            // The name is in the central directory: opening the entry
+            // would read its local header and set up a decompressor.
+            let name = archive.name_for_index(i)
+                .ok_or_else(|| format!("ZIP entry error: no entry {i}"))?
+                .to_owned();
             let entry = JarEntryRef { jar_id, entry_index: i, entry_name: name.clone() };
             if let Some(class_name) = name.strip_suffix(".class") {
                 if !class_name.is_empty() {
@@ -2774,11 +2776,11 @@ impl Vm {
     }
 
     /// The superclasses and superinterfaces of a class, direct or not.
-    fn supertypes_of(&mut self, class_id: ClassId) -> Rc<HashSet<ClassId>> {
+    fn supertypes_of(&mut self, class_id: ClassId) -> Rc<FxHashSet<ClassId>> {
         if let Some(supertypes) = self.supertypes.get(&class_id) {
             return Rc::clone(supertypes);
         }
-        let mut supertypes = HashSet::new();
+        let mut supertypes = FxHashSet::default();
         let mut pending = vec![class_id];
         while let Some(id) = pending.pop() {
             let links = self.links(id);

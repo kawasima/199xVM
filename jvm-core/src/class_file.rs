@@ -782,10 +782,16 @@ fn parse_constant_pool(r: &mut Reader, count: u16) -> Result<ConstantPool, Strin
             1 => {
                 let length = r.u16() as usize;
                 let bytes = r.bytes(length);
-                let units = decode_modified_utf8(&bytes)?;
-                match String::from_utf16(&units) {
-                    Ok(s) => ConstantPoolEntry::Utf8(s),
-                    Err(_) => ConstantPoolEntry::Utf16(units.into()),
+                if bytes.iter().all(|&b| b != 0 && b < 0x80) {
+                    // ASCII without NUL is the same in modified UTF-8 and
+                    // in UTF-8.
+                    ConstantPoolEntry::Utf8(String::from_utf8(bytes).expect("ASCII"))
+                } else {
+                    let units = decode_modified_utf8(&bytes)?;
+                    match String::from_utf16(&units) {
+                        Ok(s) => ConstantPoolEntry::Utf8(s),
+                        Err(_) => ConstantPoolEntry::Utf16(units.into()),
+                    }
                 }
             }
             3 => ConstantPoolEntry::Integer(r.i32()),
