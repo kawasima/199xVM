@@ -169,8 +169,9 @@ export function erasure(t: Type): Type {
 }
 
 /** The erasure of a type parameter: the erasure of its leftmost bound (JLS 4.6). */
-export function erasureOfParam(p: TypeParam): ClassType {
+export function erasureOfParam(p: TypeParam, seen = new Set<TypeParam>()): ClassType {
   const bound = p.bounds[0] ? classTypeOf(p.bounds[0]) : undefined;
+  if (bound?.typeVar && !seen.has(bound.typeVar)) return erasureOfParam(bound.typeVar, seen.add(p));
   return { className: bound?.className ?? "java/lang/Object" };
 }
 

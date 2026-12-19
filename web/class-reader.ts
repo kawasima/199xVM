@@ -19,6 +19,8 @@ export interface ClassMeta {
   methods: MethodMeta[];
   /** Signature attribute (JVMS 4.7.9): type parameters and generic supertypes. */
   signature?: string;
+  /** PermittedSubclasses attribute (JVMS 4.7.31): the class is sealed. */
+  permittedSubclasses?: string[];
 }
 
 export interface FieldMeta {
@@ -125,8 +127,8 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
   }
 
   /** Read an attribute table, keeping the Signature, ConstantValue and Exceptions attributes. */
-  function readAttributes(): { signature?: string; constant?: number | bigint | string; exceptions?: string[] } {
-    const attrs: { signature?: string; constant?: number | bigint | string; exceptions?: string[] } = {};
+  function readAttributes(): { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[] } {
+    const attrs: { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[] } = {};
     const attrCount = u16();
     for (let a = 0; a < attrCount; a++) {
       const attrName = cp[u16()];
@@ -138,6 +140,8 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
         attrs.constant = str ? cp[+str[1]] ?? undefined : numbers.get(index);
       } else if (attrName === "Exceptions") {
         attrs.exceptions = Array.from({ length: u16() }, () => resolveClass(u16()));
+      } else if (attrName === "PermittedSubclasses") {
+        attrs.permitted = Array.from({ length: u16() }, () => resolveClass(u16()));
       } else skip(len);
     }
     return attrs;
@@ -167,7 +171,7 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     const { signature: mSignature, exceptions } = readAttributes();
     methods.push({ name: mName, descriptor: mDesc, accessFlags: mFlags, ...(mSignature ? { signature: mSignature } : {}), ...(exceptions?.length ? { exceptions } : {}) });
   }
-  const { signature: classSignature } = readAttributes();
+  const { signature: classSignature, permitted } = readAttributes();
 
   return {
     name: thisClassName,
@@ -177,6 +181,7 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     fields,
     methods,
     ...(classSignature ? { signature: classSignature } : {}),
+    ...(permitted ? { permittedSubclasses: permitted } : {}),
   };
 }
 
@@ -296,6 +301,7 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
       interfaces: cls.interfaces,
       fields,
       ...(cls.signature ? { signature: cls.signature } : {}),
+      ...(cls.permittedSubclasses ? { isSealed: true } : {}),
     };
   }
   return result;

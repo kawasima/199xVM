@@ -152,26 +152,34 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     }
   }
   /**
-   * Parse `<T extends B1 & B2, U>` if present and bring its names into scope.
-   * The scope stays open until the enclosing `withTypeVarScope` ends.
+   * Parse `<T extends B1 & B2, U>` if present and bring its names into scope,
+   * which is the whole type parameter section (JLS 6.3): the names are read
+   * first, then the bounds. The scope stays open until the enclosing
+   * `withTypeVarScope` ends.
    */
   function parseTypeParams(): TypeParam[] | undefined {
     if (!at(TokenKind.Lt)) return undefined;
-    advance();
+    const section = (param: (name: string) => TypeParam) => {
+      advance();
+      const params: TypeParam[] = [];
+      do {
+        while (at(TokenKind.At)) skipAnnotation();
+        const p = param(ident());
+        if (match(TokenKind.KwExtends)) {
+          do { p.bounds.push(parseClassType()); } while (match(TokenKind.BitAnd));
+        }
+        params.push(p);
+      } while (match(TokenKind.Comma));
+      expectCloseAngle();
+      return params;
+    };
     const scope = new Map<string, TypeParam>();
+    attempt(() => {
+      for (const p of section(name => ({ name, bounds: [] }))) scope.set(p.name, { name: p.name, bounds: [] });
+      throw new Error();
+    });
     typeVarScopes.push(scope);
-    const params: TypeParam[] = [];
-    do {
-      while (at(TokenKind.At)) skipAnnotation();
-      const param: TypeParam = { name: ident(), bounds: [] };
-      scope.set(param.name, param);
-      if (match(TokenKind.KwExtends)) {
-        do { param.bounds.push(parseClassType()); } while (match(TokenKind.BitAnd));
-      }
-      params.push(param);
-    } while (match(TokenKind.Comma));
-    expectCloseAngle();
-    return params;
+    return section(name => scope.get(name)!);
   }
   /** The `>>` and `>>>` tokens split to close type arguments, so that `attempt` can join them again. */
   const splitTokens: { pos: number; token: Token }[] = [];

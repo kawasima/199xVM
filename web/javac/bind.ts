@@ -196,13 +196,37 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     return resolved;
   };
 
-  /** The type parameters whose bounds are resolved, which a type variable then has as its own (JLS 4.4). */
+  /**
+   * The type parameters whose bounds are resolved, which a type variable then
+   * has as its own (JLS 4.4). A type variable's erasure is its first bound's,
+   * so a parameter bounded by another of its section is resolved after it,
+   * and a type variable must not depend on itself.
+   */
   const resolvedParams = new WeakSet<TypeParam>();
   const resolveParams = (scope: Scope, params: TypeParam[] | undefined): void => {
-    for (const p of params ?? []) {
+    const visiting = new Set<TypeParam>();
+    const resolve = (p: TypeParam): void => {
+      if (resolvedParams.has(p)) return;
+      if (visiting.has(p)) throw new Error(`cyclic inheritance involving ${p.name}`);
+      visiting.add(p);
+      for (const b of p.bounds) {
+        const v = typeof b === "object" && "className" in b ? b.typeVar : undefined;
+        if (v && p.bounds.length > 1) throw new Error("a type variable may not be followed by other bounds");
+        if (v && params!.includes(v)) resolve(v);
+      }
       p.bounds = p.bounds.map(b => resolveType(scope, b));
       resolvedParams.add(p);
-    }
+    };
+    for (const p of params ?? []) resolve(p);
+    for (const p of params ?? []) p.bounds = p.bounds.map(refreshVars);
+  };
+  /** `t` with each type variable's erasure as its resolved bounds give it. */
+  const refreshVars = <T extends TypeArg>(t: T): T => {
+    if (typeof t !== "object") return t;
+    if ("wildcard" in t) return (t.bound ? { ...t, bound: refreshVars(t.bound) } : t) as T;
+    if ("array" in t) return { array: refreshVars(t.array) } as T;
+    if (t.typeVar) return typeVariable(t.typeVar) as T;
+    return { ...t, ...t.typeArgs ? { typeArgs: t.typeArgs.map(refreshVars) } : {}, ...t.bounds ? { bounds: t.bounds.map(refreshVars) } : {} } as T;
   };
   function resolveType<T extends Type>(scope: Scope | undefined, t: T): T;
   function resolveType(scope: Scope | undefined, t: Type): Type {
