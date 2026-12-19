@@ -1506,6 +1506,21 @@ fn load_jar_resource() {
 }
 
 #[test]
+fn shim_bundle_resources_are_read_on_first_access() {
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    let name = "jdk/internal/icu/impl/data/icudt76b/nfc.nrm";
+    assert!(vm.has_resource(name), "{name} not found");
+    assert!(!vm.resources.contains_key(name),
+        "{name} should not be read until first access");
+    let data = vm.read_resource(name)
+        .expect("read_resource failed")
+        .expect("resource missing");
+    // An ICU data file names its data format at offset 12.
+    assert_eq!(&data[12..16], b"Nrm2");
+}
+
+#[test]
 fn jar_to_bundle_roundtrip() {
     let bundle = jvm_core::jar_to_bundle_native(jar_loader_test_jar());
     assert!(!bundle.is_empty(), "jar_to_bundle returned empty");
@@ -1786,4 +1801,28 @@ fn string_builder_code_points_pair_surrogates() {
                 at2=dd5e before2=d834 at3=62 before3=1d15e at4!StringIndexOutOfBoundsException \
                 before4=62 count=3 offset+2=3 offset-1=1 offset5!IndexOutOfBoundsException";
     assert_eq!(result, format!("builder: {line}\nbuffer: {line}\n"));
+}
+
+// ---------------------------------------------------------------------------
+// java.text.Normalizer — ICU normalization data read as bootstrap resources
+// ---------------------------------------------------------------------------
+
+// Expected values from JDK 25.
+#[test]
+#[ignore = "needs java.nio.ByteBuffer in the shim"]
+fn normalizer_composes_and_decomposes() {
+    let result = run_jar_test("NormalizerTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "65 301: NFD=65 301+ NFC=e9- NFKD=65 301+ NFKC=e9-\n\
+         e9: NFD=65 301- NFC=e9+ NFKD=65 301- NFKC=e9+\n\
+         1e9b 323: NFD=17f 323 307- NFC=1e9b 323+ NFKD=73 323 307- NFKC=1e69-\n\
+         ac00: NFD=1100 1161- NFC=ac00+ NFKD=1100 1161- NFKC=ac00+\n\
+         1100 1161 11a8: NFD=1100 1161 11a8+ NFC=ac01- NFKD=1100 1161 11a8+ NFKC=ac01-\n\
+         d55c ae00: NFD=1112 1161 11ab 1100 1173 11af- NFC=d55c ae00+ NFKD=1112 1161 11ab 1100 1173 11af- NFKC=d55c ae00+\n\
+         fb01: NFD=fb01+ NFC=fb01+ NFKD=66 69- NFKC=66 69-\n\
+         ff21 ff11: NFD=ff21 ff11+ NFC=ff21 ff11+ NFKD=41 31- NFKC=41 31-\n\
+         2460: NFD=2460+ NFC=2460+ NFKD=31- NFKC=31-\n\
+         1d15e: NFD=1d157 1d165- NFC=1d157 1d165- NFKD=1d157 1d165- NFKC=1d157 1d165-\n"
+    );
 }

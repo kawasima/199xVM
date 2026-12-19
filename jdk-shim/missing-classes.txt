@@ -10,6 +10,8 @@ java/lang/invoke/StringConcatFactory
 java/lang/runtime/ObjectMethods
 
 # Not yet in the shim.
+java/io/DataInputStream
+java/io/DataOutputStream
 java/io/DeleteOnExitHook
 java/io/ObjectInputStream
 java/io/ObjectInputStream$GetField
@@ -23,6 +25,7 @@ java/lang/invoke/SerializedLambda
 java/nio/ByteBuffer
 java/nio/ByteOrder
 java/nio/CharBuffer
+java/nio/IntBuffer
 java/nio/LongBuffer
 java/nio/ReadOnlyBufferException
 java/nio/file/FileSystem
@@ -34,8 +37,6 @@ java/security/Policy
 java/text/AttributedString
 java/text/DateFormatSymbols
 java/text/DecimalFormat
-java/text/Normalizer
-java/text/Normalizer$Form
 java/text/NumberFormat
 java/text/StringBufFactory
 java/text/StringBufFactory$StringBufferImpl
@@ -80,7 +81,6 @@ jdk/internal/access/SharedSecrets
 jdk/internal/misc/Unsafe
 jdk/internal/util/DateTimeHelper
 jdk/internal/util/DecimalDigits
-sun/text/Normalizer
 sun/text/spi/JavaTimeDateTimePatternProvider
 sun/util/locale/provider/CalendarDataUtility
 sun/util/locale/provider/LocaleProviderAdapter
