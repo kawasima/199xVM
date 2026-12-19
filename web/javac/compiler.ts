@@ -1698,7 +1698,7 @@ function lambdaThrown(ctx: CompileContext, lambda: Expr & { kind: "lambda" }, pa
 
 /** The context in which the body of `lambda` is typed, its parameters having the types `params`. */
 function lambdaBodyContext(ctx: CompileContext, lambda: Expr & { kind: "lambda" }, params: Type[]): CompileContext {
-  lambda.params.forEach((p, i) => { if (!p.type) inferredLocalTypes.set(symOf.get(p)!, params[i] ?? OBJECT_TYPE); });
+  lambda.params.forEach((p, i) => { if (!p.type) setInferredLocalType(symOf.get(p)!, params[i] ?? OBJECT_TYPE); });
   return ctx;
 }
 
@@ -3574,6 +3574,7 @@ function setAnonymousSupertype(decl: ClassDecl, type: ClassType, targeted: boole
   }
   if (decl.superClass === "java/lang/Object" && decl.interfaces?.length) decl.interfaceTypes = [type];
   else decl.superType = type;
+  typingEpoch++;
 }
 
 function compileNew(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr & { kind: "newExpr" }, type?: Type): Type {
@@ -3945,7 +3946,40 @@ interface CallTarget {
  * `super.m` and `I.super.m` invoke the superclass's or interface's method
  * nonvirtually; a type name qualifies a static method.
  */
+/**
+ * Grows whenever something that typing an expression reads beyond its scope
+ * changes: the type an implicitly typed lambda parameter is tried with, or
+ * the supertype an anonymous class is given. What was worked out before then
+ * is worked out again.
+ */
+let typingEpoch = 0;
+
+function setInferredLocalType(sym: LocalSym, type: Type): void {
+  const old = inferredLocalTypes.get(sym);
+  if (old !== undefined && identicalTypes(old, type)) return;
+  inferredLocalTypes.set(sym, type);
+  typingEpoch++;
+}
+
+/**
+ * The method each invocation resolves to without a target, worked out once:
+ * a nested invocation is an argument of every candidate and every phase the
+ * invocations around it try (JLS 15.12.2), and its own arguments again of
+ * its candidates.
+ */
+const untargetedCalls = new WeakMap<Expr, { ctx: CompileContext; epoch: number; target: CallTarget }>();
+
 function resolveCall(ctx: CompileContext, expr: Expr & { kind: "call" }, target?: Type): CallTarget {
+  if (target !== undefined) return resolveCallFor(ctx, expr, target);
+  const known = untargetedCalls.get(expr);
+  if (known && known.ctx === ctx && known.epoch === typingEpoch) return known.target;
+  const epoch = typingEpoch;
+  const resolved = resolveCallFor(ctx, expr);
+  if (typingEpoch === epoch) untargetedCalls.set(expr, { ctx, epoch, target: resolved });
+  return resolved;
+}
+
+function resolveCallFor(ctx: CompileContext, expr: Expr & { kind: "call" }, target?: Type): CallTarget {
   const resolve = (owner: string, receiver: Type | undefined, wantStatic?: boolean) => {
     const method = resolveMethodCandidate(ctx, owner, expr.method, expr.args, wantStatic, receiver, expr.typeArgs, target);
     if (!method) throw cannotResolveMethod(ctx, owner, expr.method, expr.args);
@@ -4606,7 +4640,7 @@ function declareLocal(ctx: CompileContext, sym: LocalSym, type: Type): LocalVar 
   if (type === "void" || type === "null") throw new Error(`Cannot infer type for local variable '${sym.name}'`);
   const local: LocalVar = { type, slot: newTemp(ctx, type) };
   ctx.vars.set(sym, local);
-  if (!sym.type) inferredLocalTypes.set(sym, type);
+  if (!sym.type) setInferredLocalType(sym, type);
   return local;
 }
 

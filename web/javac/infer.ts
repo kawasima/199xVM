@@ -61,6 +61,8 @@ let freshVars = 0;
 export class BoundSet {
   private readonly vars = new Set<TypeParam>();
   private bounds: Bound[] = [];
+  /** The bounds that mention each type variable, so that a bound meets only those that share a variable with it. */
+  private byVar = new Map<TypeParam, Bound[]>();
   private keys = new Set<string>();
   private readonly throwsVars = new Set<TypeParam>();
   private steps = 0;
@@ -77,6 +79,7 @@ export class BoundSet {
     for (const v of this.vars) c.vars.add(v);
     for (const v of this.throwsVars) c.throwsVars.add(v);
     c.bounds = [...this.bounds];
+    for (const [v, bs] of this.byVar) c.byVar.set(v, [...bs]);
     c.keys = new Set(this.keys);
     c.failed = this.failed;
     c.unchecked = this.unchecked;
@@ -300,12 +303,24 @@ export class BoundSet {
     const key = `${b.kind}${typeKey(b.s)}|${typeKey(b.t)}`;
     if (this.keys.has(key)) return true;
     this.keys.add(key);
-    const others = this.bounds;
-    this.bounds = [...others, b];
+    // Two bounds imply something together only when they share a variable.
+    const others = new Set<Bound>();
+    const params = typeParamsIn(b);
+    for (const v of params) for (const c of this.on(v)) others.add(c);
+    this.bounds.push(b);
+    for (const v of params) {
+      const list = this.byVar.get(v);
+      if (list) list.push(b); else this.byVar.set(v, [b]);
+    }
     for (const c of others) {
       if (!this.implied(b, c) || !this.implied(c, b)) return false;
     }
     return !this.failed;
+  }
+
+  /** The bounds that mention `v`. */
+  private on(v: TypeParam): readonly Bound[] {
+    return this.byVar.get(v) ?? [];
   }
 
   /** Reduce the constraint formulas bounds `b` and `c` imply together (JLS 18.3.1). */
@@ -379,7 +394,7 @@ export class BoundSet {
 
   /** The instantiation of `alpha`: a proper type it is bound equal to (JLS 18.1.3). */
   instantiation(alpha: TypeParam): Type | undefined {
-    for (const b of this.bounds) {
+    for (const b of this.on(alpha)) {
       if (b.kind !== "=") continue;
       for (const [v, other] of this.sides(b)) if (v === alpha && this.isProper(other)) return other;
     }
@@ -390,7 +405,7 @@ export class BoundSet {
   properBounds(alpha: TypeParam): { lower: Type[]; upper: Type[] } {
     const lower: Type[] = [];
     const upper: Type[] = [];
-    for (const b of this.bounds) {
+    for (const b of this.on(alpha)) {
       if (b.kind !== "<:") continue;
       if (this.varOf(b.t) === alpha && this.isProper(b.s)) lower.push(b.s);
       if (this.varOf(b.s) === alpha && this.isProper(b.t)) upper.push(b.t);
@@ -401,7 +416,7 @@ export class BoundSet {
   /** The types `alpha` is bound equal to or above, proper or not. */
   boundsBelow(alpha: TypeParam): Type[] {
     const out: Type[] = [];
-    for (const b of this.bounds) {
+    for (const b of this.on(alpha)) {
       if (b.kind === "=") for (const [v, other] of this.sides(b)) { if (v === alpha) out.push(other); }
       else if (this.varOf(b.t) === alpha) out.push(b.s);
     }
@@ -411,7 +426,7 @@ export class BoundSet {
   /** The variables `alpha` depends on the resolution of, directly (JLS 18.4). */
   private dependencies(alpha: TypeParam): Set<TypeParam> {
     const out = new Set<TypeParam>();
-    for (const b of this.bounds) {
+    for (const b of this.on(alpha)) {
       for (const [v, , other] of this.sidesOf(b)) {
         if (v !== alpha) continue;
         for (const w of this.varsIn(other)) if (w !== alpha) out.add(w);
@@ -491,7 +506,7 @@ export class BoundSet {
     vs.forEach((v, i) => {
       const { lower } = this.properBounds(v);
       if (lower.length) ys[i].lower = lub(this.env, lower);
-      const uppers = this.bounds.filter(b => b.kind === "<:" && this.varOf(b.s) === v).map(b => substitute(b.t, theta));
+      const uppers = this.on(v).filter(b => b.kind === "<:" && this.varOf(b.s) === v).map(b => substitute(b.t, theta));
       ys[i].bounds = glbList(this.env, uppers.length ? uppers : [OBJECT]);
     });
     for (const y of ys) y.bounds = y.bounds.map(refreshTypeVars);
@@ -513,6 +528,7 @@ export class BoundSet {
 
   private adopt(other: BoundSet): boolean {
     this.bounds = other.bounds;
+    this.byVar = other.byVar;
     this.keys = other.keys;
     this.steps = other.steps;
     this.unchecked = other.unchecked;
@@ -549,6 +565,15 @@ function norm<T extends TypeArg>(t: T): T {
 /** The component type of array type `t`, if it is one. */
 function arrayComponent(t: Type): Type | undefined {
   return typeof t === "object" && "array" in t ? t.array : undefined;
+}
+
+/** The type variables bound `b` mentions, inference variables or not. */
+function typeParamsIn(b: Bound): Set<TypeParam> {
+  const out = new Set<TypeParam>();
+  const add = (p: TypeParam) => { out.add(p); return false; }; // false: visit every variable
+  mentions(b.s, add);
+  mentions(b.t, add);
+  return out;
 }
 
 function mentionsVar(b: Bound, v: TypeParam): boolean {
