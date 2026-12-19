@@ -133,37 +133,56 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     return name;
   }
 
-  // Type parameters in scope (JLS 6.3), innermost scope last: a name denotes the type variable its declaration declares.
-  const typeVarScopes: Map<string, TypeParam>[] = [];
-  // The scopes below this one are those of classes a static context is in, whose type variables it may not name (JLS 8.1.3).
-  let staticFrom = 0;
+  /**
+   * The declarations around the code being parsed that bear on its type
+   * variables, innermost last: classes and interfaces, and the methods,
+   * constructors, fields and initializers of them it is in, each with the type
+   * parameters it declares. An inner class is one that is neither explicitly
+   * nor implicitly static (JLS 8.1.3); a static member is a static method,
+   * field or initializer, whose code is in a static context.
+   */
+  type Declaration = { kind: "class"; inner: boolean } | { kind: "member"; isStatic: boolean };
+  type Frame = Declaration & { params: Map<string, TypeParam> };
+  const frames: Frame[] = [];
+  /** False while a type parameter section is read only for its names. */
+  let resolvingTypeVars = true;
+  /** The type variable a simple type name denotes: the innermost type parameter of that name in scope (JLS 6.3, 6.4.1). */
   function lookupTypeVar(name: string): TypeParam | undefined {
-    for (let i = typeVarScopes.length - 1; i >= 0; i--) {
-      const p = typeVarScopes[i].get(name);
-      if (p && i < staticFrom) throw new Error(`non-static type variable ${name} cannot be referenced from a static context`);
-      if (p) return p;
+    if (!resolvingTypeVars) return undefined;
+    for (let k = frames.length - 1; k >= 0; k--) {
+      const p = frames[k].params.get(name);
+      if (!p) continue;
+      checkTypeVarReference(name, k);
+      return p;
     }
     return undefined;
   }
-  /** Run `parse` and drop any type-variable scope and static context it opened. */
-  function withTypeVarScope<T>(parse: () => T): T {
-    const [depth, from] = [typeVarScopes.length, staticFrom];
+  /**
+   * A type variable is named where its declaration may be referred to (JLS
+   * 6.5.5.1): between the reference and the declaration there is neither a
+   * static member, which would put it in a static context, nor a class that
+   * is not inner, through which no enclosing instance leads to the declaration.
+   */
+  function checkTypeVarReference(name: string, declaredIn: number): void {
+    for (let i = frames.length - 1; i > declaredIn; i--) {
+      const f = frames[i];
+      if (f.kind === "member" ? f.isStatic : !f.inner) return semanticError(`non-static type variable ${name} cannot be referenced from a static context`);
+    }
+  }
+  /** Run `parse` within a declaration of the kind `frame` gives, whose type parameters `parseTypeParams` adds to it. */
+  function withinDeclaration<T>(declaration: Declaration, parse: () => T): T {
+    const depth = frames.length;
+    frames.push({ ...declaration, params: new Map() });
     try {
       return parse();
     } finally {
-      typeVarScopes.length = depth;
-      staticFrom = from;
+      frames.length = depth;
     }
   }
-  /** Enter a static context: the type variables of the classes around it are not in scope. */
-  function enterStaticContext(): void {
-    staticFrom = typeVarScopes.length;
-  }
   /**
-   * Parse `<T extends B1 & B2, U>` if present and bring its names into scope,
-   * which is the whole type parameter section (JLS 6.3): the names are read
-   * first, then the bounds. The scope stays open until the enclosing
-   * `withTypeVarScope` ends.
+   * Parse `<T extends B1 & B2, U>` if present as the type parameters of the
+   * innermost declaration, whose scope is the whole section (JLS 6.3): the
+   * names are read first, without resolving any, then the bounds.
    */
   function parseTypeParams(): TypeParam[] | undefined {
     if (!at(TokenKind.Lt)) return undefined;
@@ -181,15 +200,19 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       expectCloseAngle();
       return params;
     };
-    const scope = new Map<string, TypeParam>();
-    attempt(() => {
-      for (const p of section(name => ({ name, bounds: [] }))) scope.set(p.name, { name: p.name, bounds: [] });
-      throw new Error();
-    });
-    typeVarScopes.push(scope);
+    const scope = frames[frames.length - 1].params;
+    resolvingTypeVars = false;
+    try {
+      attempt(() => {
+        for (const p of section(name => ({ name, bounds: [] }))) scope.set(p.name, { name: p.name, bounds: [] });
+        throw new Error();
+      });
+    } finally {
+      resolvingTypeVars = true;
+    }
     const declared = new Set<string>();
     return section(name => {
-      if (declared.has(name)) throw new Error(`type variable ${name} is already defined`);
+      if (declared.has(name)) semanticError(`type variable ${name} is already defined`);
       declared.add(name);
       return scope.get(name)!;
     });
@@ -214,12 +237,17 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   }
   /**
    * Run `parse` speculatively: when it fails, the tokens it consumed and split
-   * are restored and the result is undefined.
+   * are restored and the result is undefined. A rule of the language that the
+   * text breaks is not a failure to parse it: `semanticError` holds it until
+   * the parse it was found in is taken, so that it never turns the parse to
+   * another reading of the text.
    */
   function attempt<T>(parse: () => T): T | undefined {
-    const saved = { pos, splits: splitTokens.length, typeArgDepth };
+    const saved = { pos, splits: splitTokens.length, typeArgDepth, errors: heldErrors.length };
+    let result: T;
+    speculating++;
     try {
-      return parse();
+      result = parse();
     } catch {
       while (splitTokens.length > saved.splits) {
         const split = splitTokens.pop()!;
@@ -227,8 +255,20 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       }
       pos = saved.pos;
       typeArgDepth = saved.typeArgDepth;
+      heldErrors.length = saved.errors;
       return undefined;
+    } finally {
+      speculating--;
     }
+    if (speculating === 0 && heldErrors.length > 0) throw new Error(heldErrors.splice(0)[0]);
+    return result;
+  }
+  let speculating = 0;
+  const heldErrors: string[] = [];
+  /** A rule of the language broken by text that parses: raised now, or, in a speculative parse, once that parse is taken. */
+  function semanticError(message: string): void {
+    if (speculating > 0) heldErrors.push(message);
+    else throw new Error(message);
   }
 
   function skipAnnotation(): void {
@@ -475,7 +515,10 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
    * with `local` in a block.
    */
   function parseTypeDecl(mods: Set<Modifier>, outer: Enclosing | undefined, local = false): ClassDecl {
-    return withTypeVarScope(() => {
+    // A local class or a member class not declared static is inner unless it is an interface, enum or record, or a member of an interface (JLS 8.1.3).
+    const inner = !!outer && peek().kind === TokenKind.KwClass && !mods.has("static")
+      && (local || outer.decl.kind !== "interface" && outer.decl.kind !== "annotation");
+    return withinDeclaration({ kind: "class", inner }, () => {
       checkModifiers(mods);
       const kind: DeclKind = match(TokenKind.KwClass) ? "class" : match(TokenKind.KwInterface) ? "interface"
         : match(TokenKind.KwEnum) ? "enum" : matchWord("record") ? "record"
@@ -494,8 +537,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       const name = !outer ? simpleName : local ? localClassName(outer.decl.name, simpleName) : `${outer.decl.name}$${simpleName}`;
       // A member or local interface, enum or record is static (JLS 8.1.3, 8.9, 8.10, 9.1.1); so is a member of an interface.
       const implicitlyStatic = kind !== "class" || outer?.decl.kind === "interface" || outer?.decl.kind === "annotation";
+      // Static: without an enclosing instance (JLS 8.1.3, 15.9.2).
       const isStatic = !outer || mods.has("static") || implicitlyStatic || (local && outer.staticContext);
-      if (isStatic) enterStaticContext();
       const decl = newClassDecl(name, simpleName, kind, {
         outer: outer?.decl.name,
         isStatic,
@@ -523,7 +566,6 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         if (kind === "class") {
           decl.superType = parseClassType();
           decl.superClass = decl.superType.className;
-          if (!decl.superType.typeArgs && !decl.superType.typeVar) delete decl.superType;
         } else {
           decl.interfaceTypes = parseClassTypeList();
         }
@@ -531,7 +573,6 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       if (kind !== "interface" && kind !== "annotation" && match(TokenKind.KwImplements)) decl.interfaceTypes = parseClassTypeList();
       if (decl.interfaceTypes) {
         decl.interfaces = [...decl.interfaces!, ...decl.interfaceTypes.map(t => t.className)];
-        if (!decl.interfaceTypes.some(t => t.typeArgs)) delete decl.interfaceTypes;
       }
       if (matchWord("permits")) {
         if (!decl.isSealed) throw new Error("'permits' clause requires 'sealed' modifier");
@@ -569,7 +610,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     });
     outer.decl.nestedClasses.push(decl);
     expect(TokenKind.LBrace);
-    parseClassBodyMembers(decl, TokenKind.RBrace);
+    withinDeclaration({ kind: "class", inner: true }, () => parseClassBodyMembers(decl, TokenKind.RBrace));
     expect(TokenKind.RBrace);
     return decl;
   }
@@ -593,8 +634,10 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       while (at(TokenKind.At)) skipAnnotation();
       const name = ident();
       current().staticContext = true;
-      const args = at(TokenKind.LParen) ? parseArgs() : [];
-      const body = at(TokenKind.LBrace) ? parseAnonymousBody(decl.name) : undefined;
+      const [args, body] = withinDeclaration({ kind: "member", isStatic: true }, () => [
+        at(TokenKind.LParen) ? parseArgs() : [],
+        at(TokenKind.LBrace) ? parseAnonymousBody(decl.name) : undefined,
+      ] as const);
       current().staticContext = false;
       const field: FieldDecl = {
         name, type: { className: decl.name }, isStatic: true, isPublic: true, isFinal: true, isEnumConstant: true,
@@ -614,7 +657,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       if (inInterface) fail("An interface cannot have initializers");
       if (decl.kind === "record" && !isStatic) fail("A record cannot declare instance initializers");
       current().staticContext = isStatic;
-      const block: InitializerBlock = { isStatic, body: withTypeVarScope(() => (isStatic && enterStaticContext(), parseBlock())) };
+      const block: InitializerBlock = { isStatic, body: withinDeclaration({ kind: "member", isStatic }, parseBlock) };
       current().staticContext = false;
       decl.initializers.push(block);
       return;
@@ -625,10 +668,32 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       parseTypeDecl(mods, current());
       return;
     }
-    withTypeVarScope(() => parseMethodOrField(decl, mods, inInterface));
+    // A field of an interface is static (JLS 9.3); whether a member is a field is known by its first `(`, `=`, `,` or `;`.
+    const isStatic = mods.has("static") || inInterface && !at(TokenKind.Lt) && !declaresMethod();
+    withinDeclaration({ kind: "member", isStatic }, () => parseMethodOrField(decl, mods, inInterface, isStatic));
   }
 
-  function parseMethodOrField(decl: ClassDecl, mods: Set<Modifier>, inInterface: boolean): void {
+  /** Whether the member declaration ahead is a method or constructor: a name followed by `(` before any `=`, `,` or `;`. */
+  function declaresMethod(): boolean {
+    let method = false;
+    const resolving = resolvingTypeVars;
+    resolvingTypeVars = false;
+    try {
+      attempt(() => {
+        if (!(at(TokenKind.Ident) && peek(1).kind === TokenKind.LParen)) {
+          if (!match(TokenKind.KwVoid)) parseType();
+          ident();
+        }
+        method = at(TokenKind.LParen);
+        throw new Error();
+      });
+    } finally {
+      resolvingTypeVars = resolving;
+    }
+    return method;
+  }
+
+  function parseMethodOrField(decl: ClassDecl, mods: Set<Modifier>, inInterface: boolean, effectivelyStatic: boolean): void {
     checkModifiers(mods);
     if (mods.has("sealed") || mods.has("non-sealed")) {
       throw new Error("'sealed' and 'non-sealed' can only be applied to class or interface declarations");
@@ -640,8 +705,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     }
     const isStatic = mods.has("static");
     if (decl.kind === "record" && mods.has("native")) fail("A record cannot declare native methods");
-    current().staticContext = isStatic;
-    if (isStatic) enterStaticContext();
+    current().staticContext = effectivelyStatic;
     const typeParams = parseTypeParams();
     // A member of an interface that is not private is public (JLS 9.3, 9.4).
     const common = {
@@ -709,7 +773,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       const field: FieldDecl = {
         name: declarator.value,
         type: fieldType,
-        isStatic: isStatic || inInterface,
+        isStatic: effectivelyStatic,
         isPublic: mods.has("public") || inInterface || undefined,
         isPrivate: !inInterface && mods.has("private") || undefined,
         isProtected: mods.has("protected") || undefined,

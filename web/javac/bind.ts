@@ -672,9 +672,14 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     }
   };
 
-  /** The scope after a loop: with the variables its condition introduces when false, unless a reachable break leaves its body (JLS 6.3.2.3–5). */
+  /**
+   * The scope after a loop: with the variables its condition introduces when
+   * false, unless its body has a reachable break whose target is the loop, an
+   * unlabeled one; a labeled break's target is its labeled statement (JLS
+   * 6.3.2.3–5, 14.15).
+   */
   const afterLoop = (scope: Scope, whenFalse: LocalSym[], body: Stmt[]): Scope =>
-    whenFalse.length === 0 || completion(body).breaks.length > 0 ? scope : withVars(scope, whenFalse);
+    whenFalse.length === 0 || completion(body).breaks.includes(undefined) ? scope : withVars(scope, whenFalse);
 
   const catchClause = (c: CatchClause, scope: Scope, frame: Frame): void => {
     c.types = c.types.map(t => resolveClassName(scope, t));

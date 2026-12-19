@@ -1261,6 +1261,8 @@ function checkTypeArguments(ctx: CompileContext, t: ClassType): void {
   const bindings: Bindings = new Map(params.map((p, i) => [p, args[i]]));
   params.forEach((p, i) => {
     const arg = args[i];
+    // A type argument is a reference type or a wildcard (JLS 4.5.1).
+    if (!isWildcard(arg) && !isRefType(arg)) throw new Error(`unexpected type: required reference, found ${typeName(arg)}`);
     const within = (b: Type) => {
       const bound = substitute(b, bindings);
       if (!isWildcard(arg)) return isSubtypeOf(ctx, bound, arg);
@@ -1827,9 +1829,7 @@ function resolveName(ctx: CompileContext, name: string, node?: Expr): LocalVar |
     throw new Error(`Illegal forward reference to '${name}'`);
   }
   if (field.isStatic) return { owner: cls, name, field, valueType: field.type };
-  if (cls === ctx.className && ctx.ownerIsStatic) {
-    throw new Error(`Non-static variable '${name}' cannot be referenced from a static context`);
-  }
+  if (cls === ctx.className && ctx.ownerIsStatic) throw noCurrentInstance(ctx, `variable '${name}'`, name);
   enclosingInstancePath(ctx, cls === ctx.className ? undefined : cls);
   const receiver: Expr = cls === ctx.className ? { kind: "this" } : { kind: "this", qualifier: cls };
   const valueType = field.owner === cls ? field.type : memberType(ctx, field.type, field.owner, thisTypeOf(ctx, cls));
@@ -1859,12 +1859,23 @@ function requireInstance(ctx: CompileContext, qualifier?: string): ClassDecl[] {
 }
 
 /**
+ * The error for code that refers to the current instance where there is none:
+ * in a static context (JLS 8.1.3), or in a lambda body of a constructor's
+ * prologue, an early construction context, compiled as a static method (JLS 8.8.7.1).
+ */
+function noCurrentInstance(ctx: CompileContext, what: string, name: string): Error {
+  return new Error(ctx.early
+    ? `Cannot reference ${name} before supertype constructor has been called`
+    : `Non-static ${what} cannot be referenced from a static context`);
+}
+
+/**
  * The classes whose enclosing instances lead from `this` to the innermost
  * enclosing instance of `qualifier`, none for `this` itself; an error where
  * there is no such instance (JLS 15.8.3, 15.8.4, 8.1.3).
  */
 function enclosingInstancePath(ctx: CompileContext, qualifier?: string): ClassDecl[] {
-  if (ctx.ownerIsStatic) throw new Error("Cannot use this in a static context");
+  if (ctx.ownerIsStatic) throw noCurrentInstance(ctx, "variable this", "this");
   const path: ClassDecl[] = [];
   for (let cls = ctx.className; qualifier && !isClassSupertype(ctx, qualifier, cls);) {
     const decl = ctx.classDecls.get(cls);
@@ -2589,10 +2600,17 @@ function visitSwitchResults(_ctx: CompileContext, expr: Expr & { kind: "switchEx
   }
 }
 
+/** The error for a lambda or method reference whose target type has no function type (JLS 9.9, 15.27.3, 15.13.2). */
+function notFunctional(target: Type): Error {
+  return new Error(classTypeOf(target)?.bounds
+    ? "incompatible types: bad intersection type target for lambda or method reference"
+    : `incompatible types: ${typeName(target)} is not a functional interface`);
+}
+
 function checkAssignable(ctx: CompileContext, target: Type, expr: Expr, what: string): void {
   if (!isAssignableTo(ctx, target, expr)) {
     if (isFunctionalArg(expr) && !functionTypeOf(ctx, target)) {
-      throw new Error(`Unsupported functional interface for lambda/method reference: ${typeToDescriptor(target)}`);
+      throw notFunctional(target);
     }
     throw new Error(`Type mismatch for ${what}: cannot assign ${typeToDescriptor(inferType(ctx, expr))} to ${typeToDescriptor(target)}`);
   }
@@ -3125,6 +3143,7 @@ function emitFunctionObject(
   const implParams = [...captureParams, ...params];
   ctx.generatedMethods.push({
     name: implName, returnType: fn.returnType, params: implParams, body, isStatic: !needsThis, isPrivate: true, isSynthetic: true,
+    ...(ctx.early ? { isEarly: true } : {}),
     // The body may throw what the function type's method declares (JLS 11.2.3).
     ...(fn.throwsTypes ? { throwsTypes: fn.throwsTypes } : {}),
   });
@@ -3437,7 +3456,7 @@ function resolveCall(ctx: CompileContext, expr: Expr & { kind: "call" }): CallTa
     if (!method) throw cannotResolveMethod(ctx, owner, expr.method, expr.args);
     return method;
   };
-  const staticContext = () => new Error(`Non-static method '${expr.method}' cannot be referenced from a static context`);
+  const staticContext = () => noCurrentInstance(ctx, `method '${expr.method}'`, `${expr.method}()`);
   const object = expr.object;
   if (!object) {
     for (let cls: string | undefined = ctx.className; cls; cls = enclosingClass(ctx, cls)) {
@@ -3459,7 +3478,7 @@ function resolveCall(ctx: CompileContext, expr: Expr & { kind: "call" }): CallTa
     throw cannotResolveMethod(ctx, ctx.className, expr.method, expr.args);
   }
   if (object.kind === "super") {
-    if (ctx.ownerIsStatic) throw new Error("Cannot use super in a static context");
+    if (ctx.ownerIsStatic) throw noCurrentInstance(ctx, "variable super", "super");
     const qualifier = object.qualifier;
     if (qualifier && !isInterfaceType(ctx, qualifier)) {
       throw new Error(`${qualifier.replace(/\//g, ".")}.super.${expr.method}() of an enclosing class is not supported`);
@@ -3638,7 +3657,7 @@ function functionalSigForType(ctx: CompileContext, t: Type): { ifaceName: string
   }
   const fn = functionTypeOf(ctx, t);
   if (!fn) {
-    throw new Error(`Unsupported functional interface for lambda/method reference: ${t.className}`);
+    throw notFunctional(t);
   }
   return {
     ifaceName: fn.iface,
@@ -3959,12 +3978,12 @@ interface JumpTarget {
 }
 
 /** The innermost target with `label`, or without one the innermost that `unlabeled` accepts. */
-function findJumpTarget(ctx: CompileContext, label: string | undefined, unlabeled: (t: JumpTarget) => boolean): JumpTarget | undefined {
+function findJumpTarget(ctx: CompileContext, label: string | undefined, unlabeled: (t: JumpTarget) => boolean, jump: string): JumpTarget | undefined {
   for (let i = ctx.jumpTargets.length - 1; i >= 0; i--) {
     const t: JumpTarget = ctx.jumpTargets[i];
     if (label === undefined ? unlabeled(t) : t.label === label) return t;
     // No jump leaves a switch expression (JLS 15.28.1).
-    if (t.result) return undefined;
+    if (t.result) throw new Error(`attempt to ${jump} out of a switch expression`);
   }
   return undefined;
 }
@@ -4268,7 +4287,7 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
       break;
     }
     case "yield": {
-      const target = findJumpTarget(ctx, undefined, t => t.result !== undefined);
+      const target = findJumpTarget(ctx, undefined, t => t.result !== undefined, "yield");
       if (!target) throw new Error("yield outside of switch expression");
       compileExpr(ctx, emitter, stmt.value, target.result);
       emitExitActionsKeeping(ctx, emitter, target.exitDepth, target.result!);
@@ -4485,14 +4504,14 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
       break;
     }
     case "break": {
-      const target = findJumpTarget(ctx, stmt.label, t => t.breakable);
+      const target = findJumpTarget(ctx, stmt.label, t => t.breakable, "break");
       if (!target) throw new Error(stmt.label ? `break label '${stmt.label}' not found` : "break outside of loop/switch");
       emitPendingExitActions(ctx, emitter, target.exitDepth);
       target.breaks.push(emitter.emitBranch(0xa7));
       break;
     }
     case "continue": {
-      const target = findJumpTarget(ctx, stmt.label, t => !!t.continues);
+      const target = findJumpTarget(ctx, stmt.label, t => !!t.continues, "continue");
       if (!target?.continues) throw new Error(stmt.label ? `continue label '${stmt.label}' does not name a loop` : "continue outside of loop");
       emitPendingExitActions(ctx, emitter, target.exitDepth);
       target.continues.push(emitter.emitBranch(0xa7));
@@ -4571,7 +4590,7 @@ function compileMethod(classCtx: CompileContext, method: MethodDecl): CompiledCo
   const captureSlots = extras.captures.map(sym => (param(sym, symType(sym)), slot - slotSize(symType(sym))));
   const ctx = methodContext(classCtx, method, vars, slot);
   ctx.outerSlot = outerSlot;
-  ctx.early = isConstructor && method.body.some(isConstructorCall);
+  ctx.early = isConstructor && method.body.some(isConstructorCall) || !!method.isEarly;
   checkConstructorCalls(method);
   if (isConstructor) {
     const store = (name: string, type: Type, load: () => void) => {

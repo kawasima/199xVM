@@ -114,6 +114,8 @@ export interface MethodDecl {
   isAbstract?: boolean;
   isSynchronized?: boolean;
   isSynthetic?: boolean;
+  /** A lambda body from a constructor's prologue, an early construction context (JLS 8.8.7.1). */
+  isEarly?: boolean;
   /** The last parameter is a variable arity parameter (JLS 8.4.1). */
   isVarargs?: boolean;
   /** The types of the throws clause, which may be type variables (JLS 8.4.6). */
