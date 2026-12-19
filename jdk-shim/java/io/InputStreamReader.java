@@ -25,7 +25,10 @@
 
 package java.io;
 
+import java.nio.CharBuffer;
 import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import sun.nio.cs.StreamDecoder;
 
 /**
  * An InputStreamReader is a bridge from byte streams to character streams: It
@@ -120,6 +123,22 @@ public class InputStreamReader extends Reader {
     }
 
     /**
+     * Creates an InputStreamReader that uses the given charset decoder.
+     *
+     * @param  in       An InputStream
+     * @param  dec      A charset decoder
+     *
+     * @since 1.4
+     */
+    @SuppressWarnings("this-escape")
+    public InputStreamReader(InputStream in, CharsetDecoder dec) {
+        super(in);
+        if (dec == null)
+            throw new NullPointerException("charset decoder");
+        sd = StreamDecoder.forInputStreamReader(in, this, dec);
+    }
+
+    /**
      * Returns the name of the character encoding being used by this stream.
      *
      * <p> If the encoding has an historical name then that name is returned;
@@ -138,6 +157,10 @@ public class InputStreamReader extends Reader {
      */
     public String getEncoding() {
         return sd.getEncoding();
+    }
+
+    public int read(CharBuffer target) throws IOException {
+        return sd.read(target);
     }
 
     /**

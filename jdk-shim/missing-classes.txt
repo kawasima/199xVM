@@ -22,12 +22,6 @@ java/io/StreamCorruptedException
 java/lang/CharacterName
 java/lang/ProcessEnvironment
 java/lang/invoke/SerializedLambda
-java/nio/ByteBuffer
-java/nio/ByteOrder
-java/nio/CharBuffer
-java/nio/IntBuffer
-java/nio/LongBuffer
-java/nio/ReadOnlyBufferException
 java/nio/file/FileSystem
 java/nio/file/FileSystems
 java/security/MessageDigest

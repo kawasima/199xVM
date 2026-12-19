@@ -25,7 +25,10 @@
 
 package java.io;
 
+import java.nio.CharBuffer;
 import java.nio.charset.Charset;
+import java.nio.charset.CharsetEncoder;
+import sun.nio.cs.StreamEncoder;
 
 /**
  * An OutputStreamWriter is a bridge from character streams to byte streams:
@@ -128,6 +131,25 @@ public class OutputStreamWriter extends Writer {
     }
 
     /**
+     * Creates an OutputStreamWriter that uses the given charset encoder.
+     *
+     * @param  out
+     *         An OutputStream
+     *
+     * @param  enc
+     *         A charset encoder
+     *
+     * @since 1.4
+     */
+    @SuppressWarnings("this-escape")
+    public OutputStreamWriter(OutputStream out, CharsetEncoder enc) {
+        super(out);
+        if (enc == null)
+            throw new NullPointerException("charset encoder");
+        se = StreamEncoder.forOutputStreamWriter(out, this, enc);
+    }
+
+    /**
      * Returns the name of the character encoding being used by this stream.
      *
      * <p> If the encoding has an historical name then that name is returned;
@@ -210,7 +232,11 @@ public class OutputStreamWriter extends Writer {
 
     @Override
     public Writer append(CharSequence csq) throws IOException {
-        se.write(String.valueOf(csq));
+        if (csq instanceof CharBuffer) {
+            se.write((CharBuffer) csq);
+        } else {
+            se.write(String.valueOf(csq));
+        }
         return this;
     }
 

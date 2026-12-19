@@ -1051,6 +1051,13 @@ fn character_properties_follow_unicode_data() {
 
 // Expected values from JDK 25.
 #[test]
+fn nio_buffers_and_charset_coders_work_as_in_the_jdk() {
+    let result = run_jar_test("NioCodingTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "16909060,true,134678021,8,807060504030201|16,-2,233,1.5,-0.25|4,c,2,2,6,X|3,5,llolo|true,false,ROBE,BUE,-1,2|[1, 2, 3, 4, -1, -1, -1, -1],ffffffff04030201,LITTLE_ENDIAN,[7, 8, 9],true,[1, 2, 1, 2, 3, 4, 7, 8],12,hi,false|world,5,o,true,or,abcde,495|6,3.0,1.1,REPORT=java.nio.charset.MalformedInputException: Input length = 1,REPLACE=61 fffd 62 fffd 63,IGNORE=61 62 63,false,true,java.nio.charset.UnmappableCharacterException: Input length = 1,é*!|true,2,UNDERFLOW,3042,OVERFLOW|3,63,61 fffd 62 fffd 63,41,[65, 0, -23, 0],[0, 0, 0, 65],[-23, 0, 0, 0],5a|UTF-8,ISO-8859-1,x-UTF-16LE-BOM,true,true,true,UTF-8,UCE,ICNE,true|UTF-8:11,61 e9 3042 d83d de00 7a|UTF-16:14,61 e9 3042 d83d de00 7a|UTF-16LE:12,61 e9 3042 d83d de00 7a|UTF-32:20,61 e9 3042 d83d de00 7a|CESU-8:13,61 e9 3042 d83d de00 7a|ISO-8859-1:5,61 e9 3f 3f 7a|3,xyz,java.nio.charset.UnmappableCharacterException");
+}
+
+// Expected values from JDK 25.
+#[test]
 fn strings_readers_and_writers_code_with_their_charset() {
     let result = run_jar_test("CharsetCodingTest", "run", "()Ljava/lang/String;");
     assert_eq!(result, "UTF-8=[97, -61, -87, -29, -127, -126, -16, -97, -104, -128]>61,e9,3042,d83d,de00 ISO-8859-1=[97, -23, 63, 63]>61,e9,3f,3f US-ASCII=[97, 63, 63, 63]>61,3f,3f,3f UTF-16=[-2, -1, 0, 97, 0, -23, 48, 66, -40, 61, -34, 0]>61,e9,3042,d83d,de00 UTF-16BE=[0, 97, 0, -23, 48, 66, -40, 61, -34, 0]>61,e9,3042,d83d,de00 UTF-16LE=[97, 0, -23, 0, 66, 48, 61, -40, 0, -34]>61,e9,3042,d83d,de00 |78,fffd,79,fffd|fffd,fffd|[63, 120]|4|sbsbuf|12353|true|SIOOBE|UEE|[-16, -97, -104, -128, -61, -87]|true|UTF8|UTF-16[-2, -1, 0, 97, 0, 98],aUTF-16b|true|e9,20,3042");
