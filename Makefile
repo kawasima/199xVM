@@ -184,6 +184,9 @@ dist: web/javac.js jdk-shim/bundle.bin jvm-core/pkg/jvm_core_bg.wasm $(WEB_JARS)
 # ============================================================
 # Usage: make deploy GCS=gs://my-bucket/path
 # Compares local MD5 with remote before uploading (incremental).
+# Scripts, the wasm module and the shim are stored gzip-compressed with
+# Content-Encoding: gzip, which browsers decompress; gzip -n keeps the
+# compressed bytes, and so their MD5, the same for the same input.
 
 GCS ?=
 
@@ -208,11 +211,17 @@ endif
 	  echo "  upload: $$(basename "$$src")"; \
 	  gcloud storage cp "$$src" "$$dst" "$$@"; \
 	}; \
-	upload_if_changed dist/javac.js                    "$(GCS)/javac.js"                    --cache-control="public,max-age=31536000"; \
-	upload_if_changed dist/launcher.js                 "$(GCS)/launcher.js"                 --cache-control="public,max-age=31536000"; \
-	upload_if_changed dist/pkg/jvm_core.js             "$(GCS)/pkg/jvm_core.js"             --cache-control="public,max-age=31536000"; \
-	upload_if_changed dist/pkg/jvm_core_bg.wasm        "$(GCS)/pkg/jvm_core_bg.wasm"        --cache-control="public,max-age=31536000" --content-type="application/wasm"; \
-	upload_if_changed dist/bundle/shim.bin             "$(GCS)/bundle/shim.bin"             --cache-control="public,max-age=31536000" --content-type="application/octet-stream"; \
+	upload_gzip_if_changed() { \
+	  local src="$$1"; shift; \
+	  local dst="$$1"; shift; \
+	  gzip -9 -n -c "$$src" > "$$src.gz"; \
+	  upload_if_changed "$$src.gz" "$$dst" --content-encoding=gzip "$$@"; \
+	}; \
+	upload_gzip_if_changed dist/javac.js                    "$(GCS)/javac.js"                    --cache-control="public,max-age=31536000" --content-type="text/javascript; charset=utf-8"; \
+	upload_gzip_if_changed dist/launcher.js                 "$(GCS)/launcher.js"                 --cache-control="public,max-age=31536000" --content-type="text/javascript; charset=utf-8"; \
+	upload_gzip_if_changed dist/pkg/jvm_core.js             "$(GCS)/pkg/jvm_core.js"             --cache-control="public,max-age=31536000" --content-type="text/javascript; charset=utf-8"; \
+	upload_gzip_if_changed dist/pkg/jvm_core_bg.wasm        "$(GCS)/pkg/jvm_core_bg.wasm"        --cache-control="public,max-age=31536000" --content-type="application/wasm"; \
+	upload_gzip_if_changed dist/bundle/shim.bin             "$(GCS)/bundle/shim.bin"             --cache-control="public,max-age=31536000" --content-type="application/octet-stream"; \
 	for jar in $(ALL_JAR_NAMES); do upload_if_changed dist/$$jar "$(GCS)/$$jar" --cache-control="public,max-age=31536000" --content-type="application/java-archive"; done; \
 	echo "  upload: index.html (always)"; \
 	gcloud storage cp dist/index.html "$(GCS)/index.html" --cache-control="no-cache" --content-type="text/html; charset=utf-8"
