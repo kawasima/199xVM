@@ -4,3 +4,8 @@ resolver = "2"
 
 [profile.bench]
 opt-level = 3
+
+# The tests run Java code on the interpreter, which unoptimized is about
+# ten times slower; opt-level 1 keeps debug info and the build fast.
+[profile.dev]
+opt-level = 1
