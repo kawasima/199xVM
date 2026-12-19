@@ -124,38 +124,14 @@ public class CRC32 implements Checksum {
         return (long)crc & 0xffffffffL;
     }
 
-    // 199xVM: the JDK computes the CRC-32 in native code (zlib's crc32);
-    // update and updateBytes0 compute it here with the table of zlib's
-    // byte-at-a-time algorithm (polynomial 0xEDB88320, reflected).
-    private static final int[] CRC_TABLE = new int[256];
-    static {
-        for (int n = 0; n < 256; n++) {
-            int c = n;
-            for (int k = 0; k < 8; k++) {
-                c = (c & 1) != 0 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
-            }
-            CRC_TABLE[n] = c;
-        }
-    }
-
-    private static int update(int crc, int b) {
-        crc = ~crc;
-        crc = CRC_TABLE[(crc ^ b) & 0xff] ^ (crc >>> 8);
-        return ~crc;
-    }
+    private static native int update(int crc, int b);
 
     private static int updateBytes(int crc, byte[] b, int off, int len) {
         updateBytesCheck(b, off, len);
         return updateBytes0(crc, b, off, len);
     }
 
-    private static int updateBytes0(int crc, byte[] b, int off, int len) {
-        crc = ~crc;
-        for (int i = off, end = off + len; i < end; i++) {
-            crc = CRC_TABLE[(crc ^ b[i]) & 0xff] ^ (crc >>> 8);
-        }
-        return ~crc;
-    }
+    private static native int updateBytes0(int crc, byte[] b, int off, int len);
 
     private static void updateBytesCheck(byte[] b, int off, int len) {
         if (len <= 0) {

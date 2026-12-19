@@ -383,6 +383,7 @@ name = "jvm-core"
 version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
+ "crc32fast",
  "criterion",
  "getrandom",
  "js-sys",

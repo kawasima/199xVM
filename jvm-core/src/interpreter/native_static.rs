@@ -241,6 +241,28 @@ impl super::Vm {
                 }
                 Some(JValue::Ref(Some(self.mirror(class_id))))
             }
+            // CRC32's natives, zlib's crc32 in the JDK. CRC32 checks the
+            // bounds before it calls updateBytes0.
+            ("java/util/zip/CRC32", "update", "(II)I") => {
+                let mut hasher = crc32fast::Hasher::new_with_initial(_args[0].as_int() as u32);
+                hasher.update(&[_args[1].as_int() as u8]);
+                Some(JValue::Int(hasher.finalize() as i32))
+            }
+            ("java/util/zip/CRC32", "updateBytes0", "(I[BII)I") => {
+                let mut hasher = crc32fast::Hasher::new_with_initial(_args[0].as_int() as u32);
+                let (off, len) = (_args[2].as_int() as usize, _args[3].as_int() as usize);
+                if let Some(array) = _args[1].as_ref() {
+                    match &array.borrow().native {
+                        NativePayload::ByteArray(bytes) => hasher.update(&bytes[off..off + len]),
+                        NativePayload::Array(values) => {
+                            let bytes: Vec<u8> = values[off..off + len].iter().map(|v| v.as_int() as u8).collect();
+                            hasher.update(&bytes);
+                        }
+                        _ => {}
+                    }
+                }
+                Some(JValue::Int(hasher.finalize() as i32))
+            }
             ("java/io/FileOutputStream", "writeBytes", "([BIIZ)V") => {
                 // FileOutputStream checks the bounds and the descriptor.
                 let off = _args.get(1).map_or(0, JValue::as_int) as usize;
