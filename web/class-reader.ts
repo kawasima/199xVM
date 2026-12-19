@@ -4,7 +4,7 @@
 // bundle, eliminating the need for a hand-maintained lookup table.
 
 import type { Type } from "./javac/ast.js";
-import type { KnownClassInfo } from "./javac/method-registry.js";
+import type { KnownClassInfo, MethodSig } from "./javac/method-registry.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -39,13 +39,6 @@ export interface MethodMeta {
   signature?: string;
   /** Exceptions attribute (JVMS 4.7.5): the classes of the throws clause. */
   exceptions?: string[];
-}
-
-export interface MethodSig {
-  owner: string;
-  returnType: Type;
-  paramTypes: Type[];
-  isInterface?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -297,11 +290,12 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
     result[cls.name] = {
       isInterface: (cls.accessFlags & 0x0200) !== 0,
       ...(cls.accessFlags & 0x0010 ? { isFinal: true } : {}),
+      ...(cls.accessFlags & 0x0400 ? { isAbstract: true } : {}),
       ...(cls.superClass ? { superClass: cls.superClass } : {}),
       interfaces: cls.interfaces,
       fields,
       ...(cls.signature ? { signature: cls.signature } : {}),
-      ...(cls.permittedSubclasses ? { isSealed: true } : {}),
+      ...(cls.permittedSubclasses ? { permittedSubclasses: cls.permittedSubclasses } : {}),
     };
   }
   return result;

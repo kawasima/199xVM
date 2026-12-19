@@ -179,7 +179,12 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       throw new Error();
     });
     typeVarScopes.push(scope);
-    return section(name => scope.get(name)!);
+    const declared = new Set<string>();
+    return section(name => {
+      if (declared.has(name)) throw new Error(`type variable ${name} is already defined`);
+      declared.add(name);
+      return scope.get(name)!;
+    });
   }
   /** The `>>` and `>>>` tokens split to close type arguments, so that `attempt` can join them again. */
   const splitTokens: { pos: number; token: Token }[] = [];
@@ -511,7 +516,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         if (kind === "class") {
           decl.superType = parseClassType();
           decl.superClass = decl.superType.className;
-          if (!decl.superType.typeArgs) delete decl.superType;
+          if (!decl.superType.typeArgs && !decl.superType.typeVar) delete decl.superType;
         } else {
           decl.interfaceTypes = parseClassTypeList();
         }

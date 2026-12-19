@@ -129,6 +129,19 @@ export function typeVariable(p: TypeParam): ClassType {
   return { className: erasureOfParam(p).className, typeVar: p };
 }
 
+/**
+ * `t` with each type variable's erasure as its type parameter's bounds now
+ * give it: a type variable made while the bounds of its section were read
+ * has the erasure they had then.
+ */
+export function refreshTypeVars<T extends TypeArg>(t: T): T {
+  if (typeof t !== "object") return t;
+  if ("wildcard" in t) return (t.bound ? { ...t, bound: refreshTypeVars(t.bound) } : t) as T;
+  if ("array" in t) return { array: refreshTypeVars(t.array) } as T;
+  if (t.typeVar) return typeVariable(t.typeVar) as T;
+  return { ...t, ...t.typeArgs ? { typeArgs: t.typeArgs.map(refreshTypeVars) } : {}, ...t.bounds ? { bounds: t.bounds.map(refreshTypeVars) } : {} } as T;
+}
+
 /** The bound of a type variable: its one bound, the intersection of its bounds, or Object (JLS 4.4). */
 export function boundOf(p: TypeParam): ClassType {
   const bounds = p.bounds.map(classTypeOf).filter((b): b is ClassType => b !== undefined);
@@ -320,16 +333,28 @@ class SignatureReader {
     this.pos++;
   }
 
+  /** A type parameter section, whose names are in scope in all of its bounds (JLS 6.3): the names first, then the bounds. */
   typeParams(): TypeParam[] {
     if (this.peek() !== "<") return [];
+    const start = this.pos;
+    const names = this.section().map(p => p.name);
+    this.pos = start;
+    const params = names.map(name => ({ name, bounds: [] }));
+    for (const p of params) this.vars.set(p.name, p);
+    this.section(params);
+    for (const p of params) p.bounds = p.bounds.map(refreshTypeVars);
+    return params;
+  }
+
+  private section(params?: TypeParam[]): TypeParam[] {
     this.pos++;
     const out: TypeParam[] = [];
     while (this.peek() !== ">") {
       const colon = this.s.indexOf(":", this.pos);
-      const param: TypeParam = { name: this.s.slice(this.pos, colon), bounds: [] };
+      const name = this.s.slice(this.pos, colon);
+      const param: TypeParam = params?.[out.length] ?? { name, bounds: [] };
+      if (!params) this.vars.set(name, param);
       this.pos = colon;
-      // A bound may name the parameter itself (JLS 4.4).
-      this.vars.set(param.name, param);
       while (this.peek() === ":") {
         this.pos++;
         if (this.peek() === ":") continue; // no class bound; an interface bound follows

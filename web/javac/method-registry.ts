@@ -4,14 +4,15 @@ import type { Type } from "./ast.js";
 export interface KnownClassInfo {
   isInterface: boolean;
   isFinal?: boolean;
+  isAbstract?: boolean;
   superClass?: string;
   interfaces: string[];
   /** Field name → declared descriptor, static flag, generic signature, ConstantValue and ACC_ENUM. */
   fields: Record<string, { descriptor: string; isStatic: boolean; isFinal?: boolean; signature?: string; constant?: number | bigint | string; isEnumConstant?: boolean }>;
   /** Class Signature attribute: type parameters and generic supertypes (JVMS 4.7.9.1). */
   signature?: string;
-  /** A PermittedSubclasses attribute: the class is sealed (JVMS 4.7.31). */
-  isSealed?: boolean;
+  /** A sealed class's PermittedSubclasses attribute (JVMS 4.7.31). */
+  permittedSubclasses?: string[];
 }
 
 export interface MethodSig {

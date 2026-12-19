@@ -10,7 +10,7 @@ import type {
 } from "./ast.js";
 import { completion } from "./flow.js";
 import { lowerRecord, resourceReferences } from "./lower.js";
-import { typeVariable } from "./generics.js";
+import { refreshTypeVars, typeVariable } from "./generics.js";
 import { getKnownClassInfo, hasKnownMethodOwnerPrefix } from "./method-registry.js";
 
 /** A local variable, parameter, exception parameter or pattern variable (JLS 4.12.3). */
@@ -218,15 +218,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       resolvedParams.add(p);
     };
     for (const p of params ?? []) resolve(p);
-    for (const p of params ?? []) p.bounds = p.bounds.map(refreshVars);
-  };
-  /** `t` with each type variable's erasure as its resolved bounds give it. */
-  const refreshVars = <T extends TypeArg>(t: T): T => {
-    if (typeof t !== "object") return t;
-    if ("wildcard" in t) return (t.bound ? { ...t, bound: refreshVars(t.bound) } : t) as T;
-    if ("array" in t) return { array: refreshVars(t.array) } as T;
-    if (t.typeVar) return typeVariable(t.typeVar) as T;
-    return { ...t, ...t.typeArgs ? { typeArgs: t.typeArgs.map(refreshVars) } : {}, ...t.bounds ? { bounds: t.bounds.map(refreshVars) } : {} } as T;
+    for (const p of params ?? []) p.bounds = p.bounds.map(refreshTypeVars);
   };
   function resolveType<T extends Type>(scope: Scope | undefined, t: T): T;
   function resolveType(scope: Scope | undefined, t: Type): Type {
