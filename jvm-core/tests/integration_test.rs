@@ -2028,3 +2028,23 @@ fn hijrah_chronology_reads_its_configuration_resource() {
         )
     );
 }
+
+// Expected values from JDK 25 (java --limit-modules java.base, en_US, UTC).
+#[test]
+fn currency_reads_the_iso_4217_table_and_formats() {
+    let result = run_jar_test("CurrencyTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "USD $ 2 840 840 US Dollar\n",
+            "JPY \u{a5} 0 392 392 Japanese Yen\n",
+            "EUR \u{20ac} 2 978 978 Euro\n",
+            "BHD BHD 3 48 048 Bahraini Dinar\n",
+            "XAU XAU -1 959 959 Gold\n",
+            "USD JPY EUR \u{a3} JP\u{a5} true 233 true\n",
+            "IllegalArgumentException: The input currency code: \"ABC\" is not a valid ISO 4217 code\n",
+            "$1,234.50|-$0.12|JP\u{a5}\u{a0}1,234|\u{20ac}\u{a0}1,234.50|USD 2\n",
+            "USD $ USD .",
+        )
+    );
+}

@@ -97,10 +97,6 @@ java/text/RuleBasedCollator
 sun/text/DictionaryBasedBreakIterator
 sun/text/RuleBasedBreakIterator
 
-# Currency reads java/util/currency.data, a resource of java.base the VM
-# has no boot resources for.
-java/util/Currency
-
 # The AOT cache, which the VM does not have.
 jdk/internal/misc/CDS
 sun/net/ApplicationProxy
