@@ -2259,12 +2259,16 @@ function emitValue(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, ex
       compileFieldAccess(ctx, emitter, expr);
       break;
     case "cast": {
+      // A lambda or method reference takes the cast's type as its target; any other operand is standalone (JLS 15.16).
+      if (isFunctionalArg(expr.expr)) {
+        compileExpr(ctx, emitter, expr.expr, expr.type);
+        break;
+      }
       const srcType = inferType(ctx, expr.expr);
       if (!isCastable(ctx, expr.type, srcType)) {
         throw new Error(`Invalid cast from ${typeToDescriptor(srcType)} to ${typeToDescriptor(expr.type)}`);
       }
-      const produced = expr.expr.kind === "call" ? compileCall(ctx, emitter, expr.expr, expr.type) : compileExpr(ctx, emitter, expr.expr);
-      emitCastConversion(ctx, emitter, produced, expr.type);
+      emitCastConversion(ctx, emitter, compileExpr(ctx, emitter, expr.expr), expr.type);
       break;
     }
     case "instanceof":
