@@ -6,7 +6,7 @@ export interface KnownClassInfo {
   superClass?: string;
   interfaces: string[];
   /** Field name → declared descriptor, static flag, generic signature, ConstantValue and ACC_ENUM. */
-  fields: Record<string, { descriptor: string; isStatic: boolean; signature?: string; constant?: number | bigint | string; isEnumConstant?: boolean }>;
+  fields: Record<string, { descriptor: string; isStatic: boolean; isFinal?: boolean; signature?: string; constant?: number | bigint | string; isEnumConstant?: boolean }>;
   /** Class Signature attribute: type parameters and generic supertypes (JVMS 4.7.9.1). */
   signature?: string;
 }

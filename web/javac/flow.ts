@@ -1,379 +1,578 @@
-// flow.ts — Definite assignment (JLS 16), and the final and effectively final
-// local variables it decides (JLS 4.12.4).
+// flow.ts — Reachability (JLS 14.22), definite assignment (JLS 16), and the
+// final and effectively final local variables it decides (JLS 4.12.4).
 //
-// A body is analyzed after its code is generated, which records the boolean
-// constant expressions among its conditions and the switches that cover
-// every value. A lambda body and a class body are analyzed as bodies of
-// their own; the body around them only checks that the variables they
-// capture are definitely assigned, and notes those they assign.
+// One walk follows control through a body: each jump carries the state where
+// it is to its target, through the finally blocks it leaves, and a loop is
+// walked again while the state at its back edge adds to the state it started
+// from. Binding asks it whether statements complete normally, code
+// generation whether a body does, and the flow pass checks every body of a
+// compilation unit with it before code is generated.
 
-import type { ClassDecl, Expr, MethodDecl, Pattern, Stmt, SwitchCase } from "./ast.js";
-import { capturesOf, mustBeEffectivelyFinal, symOf, type LocalSym } from "./bind.js";
+import type { ClassDecl, Expr, FieldDecl, MethodDecl, Pattern, Stmt, SwitchCase } from "./ast.js";
+import { capturesOf, fieldOf, mustBeEffectivelyFinal, symOf, type LocalSym } from "./bind.js";
+import { booleanConstant } from "./constants.js";
 import { childrenOf, forEachNode, type Node } from "./tree.js";
 
-/** The conditions that are constant expressions, with their values (JLS 15.29). */
-export const conditionConstants = new WeakMap<Expr, boolean>();
-
-/** The switch blocks that cover every value of their selector: with a default label, or exhaustive and enhanced (JLS 14.11.1.1). */
-export const exhaustiveSwitches = new WeakSet<SwitchCase[]>();
-
-/** The local variables that are not effectively final (JLS 4.12.4). */
-const notEffectivelyFinal = new WeakSet<LocalSym>();
+/** A local variable, or a blank final field in the initializers and constructors of its class. */
+type Var = LocalSym | FieldDecl;
 
 /**
- * Where control is: the variables definitely assigned and those that may
- * have been assigned, which are not definitely unassigned. Nothing follows
- * a jump, and there every variable is both (JLS 16).
+ * Where control is: whether it can get there, the variables definitely
+ * assigned, and those that may have been assigned, which are not definitely
+ * unassigned. After a jump, and where a constant condition cannot be, every
+ * variable is both (JLS 16).
  */
 interface State {
-  da: Set<LocalSym> | "all";
-  maybe: Set<LocalSym>;
+  alive: boolean;
+  da: Set<Var> | "all";
+  maybe: Set<Var>;
 }
 
-const DEAD: State = { da: "all", maybe: new Set() };
+const DEAD: State = { alive: false, da: "all", maybe: new Set() };
+
+/** Where a condition cannot be: as reachable as where it is evaluated, with every variable assigned and unassigned. */
+const vacuous = (s: State): State => ({ alive: s.alive, da: "all", maybe: new Set() });
 
 function join(a: State, b: State): State {
+  const alive = a.alive || b.alive;
   const maybe = new Set([...a.maybe, ...b.maybe]);
-  if (a.da === "all" || b.da === "all") return { da: a.da === "all" ? b.da : a.da, maybe };
+  if (a.da === "all" || b.da === "all") return { alive, da: a.da === "all" ? b.da : a.da, maybe };
   const bda = b.da;
-  return { da: new Set([...a.da].filter(v => bda.has(v))), maybe };
+  return { alive, da: new Set([...a.da].filter(v => bda.has(v))), maybe };
 }
 
 function joinAll(states: State[]): State {
   return states.reduce(join, DEAD);
 }
 
-function assigned(s: State, v: LocalSym): State {
-  if (s.da === "all") return s;
-  return { da: new Set(s.da).add(v), maybe: new Set(s.maybe).add(v) };
+/** `s` with `vs` maybe assigned, as anywhere in code that may have run before (JLS 16.2.15). */
+function mayAssign(s: State, vs: Iterable<Var>): State {
+  return { ...s, maybe: new Set([...s.maybe, ...vs]) };
 }
 
-/** `s` with `vs` maybe assigned, as anywhere in code that may run before (JLS 16.2.15). */
-function mayAssign(s: State, vs: Iterable<LocalSym>): State {
-  return { da: s.da, maybe: new Set([...s.maybe, ...vs]) };
-}
-
-/** The local variables that `nodes` assign, a lambda's or class's body excluded. */
-function assignedIn(nodes: Node[]): Set<LocalSym> {
-  const out = new Set<LocalSym>();
+/** The variables that `nodes` assign, a lambda's or class's body excluded. */
+function assignedIn(nodes: Node[]): Set<Var> {
+  const out = new Set<Var>();
   for (const n of nodes) forEachNode(n, e => {
     if (e.kind === "assign") {
-      const sym = symOf.get(e.target);
-      if (sym) out.add(sym);
+      const v = symOf.get(e.target) ?? fieldOf.get(e.target)?.decl;
+      if (v) out.add(v);
     }
     return e.kind !== "lambda";
   });
   return out;
 }
 
+/** The statement a break, continue or yield goes to. */
 interface Target {
+  stmt: Stmt | Expr;
   label?: string;
   kind: "loop" | "switch" | "labeled" | "yield";
-  breaks: State[];
-  continues: State[];
 }
 
-/** Check definite assignment in the bodies of `decl`: its methods, those its code generated, and its initializers. */
-export function checkClassFlow(decl: ClassDecl, methods: MethodDecl[]): void {
-  for (const m of methods) checkBody(m.params.flatMap(p => symOf.get(p) ?? []), m.body);
-  for (const init of decl.initializers) {
-    if ("body" in init) checkBody([], init.body);
-    else if (init.initializer) checkBody([], [{ kind: "exprStmt", expr: init.initializer }]);
+/** A jump on its way to its target; a return or a jump whose target is outside what is walked has none. */
+interface Exit {
+  kind: "break" | "continue" | "yield" | "return";
+  target?: Target;
+  label?: string;
+  state: State;
+}
+
+/** The local variables that are not effectively final (JLS 4.12.4). */
+const notEffectivelyFinal = new WeakSet<LocalSym>();
+
+/** Whether a switch block covers every value of its selector: a switch expression, or a block with a default, pattern or null label (JLS 14.11.1.1, 14.11.2). */
+function coversAll(cases: SwitchCase[], isExpr: boolean): boolean {
+  return isExpr || cases.some(c => c.labels.some(l => l.kind === "default" || l.kind === "pattern" || l.kind === "null"));
+}
+
+interface Walk {
+  /** Whether to report errors and record what is not effectively final; without, the walk only answers questions. */
+  check: boolean;
+  /** The variables whose assignment the walk decides. */
+  tracked: Set<Var>;
+  /** Those of them that are declared with a value, which a final one may not be assigned again. */
+  initialized: Set<Var>;
+  /** Those declared outside the lambda body being walked, which it may not assign. */
+  outer: Set<Var>;
+}
+
+class Flow {
+  readonly targets: Target[] = [];
+  exits: Exit[] = [];
+
+  constructor(readonly w: Walk) {}
+
+  fail(message: string): void {
+    if (this.w.check) throw new Error(message);
   }
-}
 
-/** Report each variable that a lambda, inner class or guard uses but is not final or effectively final (JLS 6.5.6.1, 14.11.1, 15.27.2). */
-export function checkEffectivelyFinal(): void {
-  for (const { sym, reason } of mustBeEffectivelyFinal) {
-    if (notEffectivelyFinal.has(sym)) {
-      throw new Error(`Local variable ${sym.name} referenced from ${reason} must be final or effectively final`);
-    }
+  isDA(s: State, v: Var): boolean {
+    return s.da === "all" || s.da.has(v);
   }
-}
 
-function checkBody(params: LocalSym[], body: Stmt[]): void {
-  /** The variables declared in the body, whose assignment it decides. */
-  const tracked = new Set<LocalSym>(params);
-  /** The ones declared with a value: a parameter, an initialized local, a pattern, exception or loop variable. */
-  const initialized = new Set<LocalSym>(params);
-  const targets: Target[] = [];
-  /** The variables the finally blocks around the current statement assign, which a jump out of them runs. */
-  const finallies: Set<LocalSym>[] = [];
-
-  const declare = (s: State, sym: LocalSym | undefined, init: boolean): State => {
-    if (!sym) return s;
-    tracked.add(sym);
-    if (init) initialized.add(sym);
-    // A loop's next iteration declares the variable afresh.
-    const maybe = new Set(s.maybe);
-    maybe.delete(sym);
+  /** Declare `v` as unassigned; a loop's next iteration declares it afresh. */
+  declare(s: State, v: Var | undefined): State {
+    if (!v) return s;
+    this.w.tracked.add(v);
     if (s.da === "all") return s;
     const da = new Set(s.da);
-    if (init) da.add(sym);
-    else da.delete(sym);
-    return { da, maybe: init ? maybe.add(sym) : maybe };
-  };
-  const isDA = (s: State, v: LocalSym) => s.da === "all" || s.da.has(v);
+    da.delete(v);
+    const maybe = new Set(s.maybe);
+    maybe.delete(v);
+    return { alive: s.alive, da, maybe };
+  }
 
-  const read = (s: State, e: Expr): void => {
+  /** Declare `v` with a value: a parameter, an exception, pattern or loop variable. */
+  declareAssigned(s: State, v: Var | undefined): State {
+    if (!v) return s;
+    s = this.declare(s, v);
+    this.w.initialized.add(v);
+    return this.assigned(s, v);
+  }
+
+  assigned(s: State, v: Var): State {
+    if (s.da === "all") return s;
+    return { alive: s.alive, da: new Set(s.da).add(v), maybe: new Set(s.maybe).add(v) };
+  }
+
+  /** The variable `e` accesses for definite assignment: a local by its name, or a tracked field by its name or `this.name` (JLS 16). */
+  variable(e: Expr): Var | undefined {
     const sym = symOf.get(e);
-    if (sym && tracked.has(sym) && !isDA(s, sym)) throw new Error(`Variable ${sym.name} might not have been initialized`);
-  };
+    if (sym) return sym;
+    if (e.kind === "fieldAccess" && (e.object.kind !== "this" || e.object.qualifier)) return undefined;
+    const field = fieldOf.get(e)?.decl;
+    return field && this.w.tracked.has(field) ? field : undefined;
+  }
 
-  /** An assignment to `sym`, which `compound` also reads (JLS 16, 4.12.4). */
-  const assign = (s: State, sym: LocalSym, compound: boolean): State => {
-    if (!tracked.has(sym)) return s;
-    const du = !s.maybe.has(sym);
-    if (sym.isFinal) {
-      if (initialized.has(sym)) throw new Error(`Cannot assign a value to final variable ${sym.name}`);
-      if (!du) throw new Error(`Variable ${sym.name} might already have been assigned`);
-    }
-    if (compound || initialized.has(sym) || !du || isDA(s, sym)) notEffectivelyFinal.add(sym);
-    return assigned(s, sym);
-  };
+  read(s: State, v: Var): void {
+    if (this.w.tracked.has(v) && !this.isDA(s, v)) this.fail(`Variable ${v.name} might not have been initialized`);
+  }
 
-  /** A body captured by a lambda or class: what it uses must be assigned before it, and what it assigns is not effectively final. */
-  const captured = (s: State, captures: LocalSym[], nodes: Node[]): void => {
-    for (const sym of captures) {
-      if (tracked.has(sym) && !isDA(s, sym)) throw new Error(`Variable ${sym.name} might not have been initialized`);
+  /** An assignment to `v`, which `compound` also reads (JLS 16, 4.12.4). */
+  assign(s: State, v: Var, compound: boolean): State {
+    if (!this.w.tracked.has(v)) return s;
+    const isFinal = "frame" in v ? v.isFinal : true;
+    const du = !s.maybe.has(v);
+    if (isFinal) {
+      if (this.w.initialized.has(v) || this.w.outer.has(v)) this.fail(`Cannot assign a value to final variable ${v.name}`);
+      else if (!du) this.fail(`Variable ${v.name} might already have been assigned`);
     }
-    for (const n of nodes) forEachNode(n, e => {
+    if ("frame" in v && this.w.check && (compound || this.w.initialized.has(v) || this.w.outer.has(v) || !du)) {
+      notEffectivelyFinal.add(v);
+    }
+    return this.assigned(s, v);
+  }
+
+  /** A class body inside the body: what it uses must be assigned before it, and what it assigns is not effectively final. */
+  captured(s: State, captures: LocalSym[], decl: ClassDecl): void {
+    for (const sym of captures) this.read(s, sym);
+    if (!this.w.check) return;
+    for (const n of classBody(decl)) forEachNode(n, e => {
       if (e.kind === "assign") {
         const sym = symOf.get(e.target);
-        if (sym && tracked.has(sym)) notEffectivelyFinal.add(sym);
+        if (sym && this.w.tracked.has(sym)) notEffectivelyFinal.add(sym);
       }
     });
-  };
+  }
 
-  const classBody = (decl: ClassDecl): Node[] => [
+  /** A lambda body, walked on its own from where the lambda is: it may use what is assigned there, and assigns nothing around it (JLS 16.1.10). */
+  lambda(s: State, e: Expr & { kind: "lambda" }): void {
+    if (!this.w.check) return;
+    const inner = new Flow({
+      check: true, tracked: new Set(this.w.tracked), initialized: new Set(this.w.initialized),
+      outer: new Set([...this.w.outer, ...this.w.tracked]),
+    });
+    let entry: State = { alive: true, da: s.da === "all" ? "all" : new Set(s.da), maybe: new Set(s.maybe) };
+    for (const p of e.params) entry = inner.declareAssigned(entry, symOf.get(p));
+    if (e.bodyExpr) inner.expr(e.bodyExpr, entry);
+    else inner.stmts(e.bodyStmts ?? [], entry);
+  }
+
+  patternVars(s: State, p: Pattern): State {
+    return p.kind === "type" ? this.declareAssigned(s, symOf.get(p)) : p.components.reduce((st, c) => this.patternVars(st, c), s);
+  }
+
+  /** A boolean expression: the states where it is true and where it is false (JLS 16.1.1–16.1.8). */
+  cond(e: Expr, s: State): { t: State; f: State } {
+    const constant = booleanConstant(e);
+    if (constant !== undefined) {
+      const after = this.exprs(childrenOf(e) as Expr[], s);
+      return constant ? { t: after, f: vacuous(after) } : { t: vacuous(after), f: after };
+    }
+    if (e.kind === "unary" && e.op === "!") {
+      const { t, f } = this.cond(e.operand, s);
+      return { t: f, f: t };
+    }
+    if (e.kind === "binary" && (e.op === "&&" || e.op === "||")) {
+      const l = this.cond(e.left, s);
+      if (e.op === "&&") {
+        const r = this.cond(e.right, l.t);
+        return { t: r.t, f: join(l.f, r.f) };
+      }
+      const r = this.cond(e.right, l.f);
+      return { t: join(l.t, r.t), f: r.f };
+    }
+    if (e.kind === "ternary") {
+      const c = this.cond(e.cond, s);
+      const a = this.cond(e.thenExpr, c.t);
+      const b = this.cond(e.elseExpr, c.f);
+      return { t: join(a.t, b.t), f: join(a.f, b.f) };
+    }
+    if (e.kind === "instanceof") {
+      const after = this.expr(e.expr, s);
+      return { t: this.patternVars(after, e.pattern), f: after };
+    }
+    const after = this.expr(e, s);
+    return { t: after, f: after };
+  }
+
+  expr(e: Expr, s: State): State {
+    switch (e.kind) {
+      case "ident": case "fieldAccess": {
+        const v = this.variable(e);
+        if (v) {
+          this.read(s, v);
+          return s;
+        }
+        return this.exprs(childrenOf(e) as Expr[], s);
+      }
+      case "assign": {
+        const v = this.variable(e.target);
+        const compound = e.op !== undefined;
+        if (!v) s = this.exprs(childrenOf(e.target) as Expr[], s);
+        else if (compound) this.read(s, v);
+        s = this.expr(e.value, s);
+        return v ? this.assign(s, v, compound) : s;
+      }
+      case "ternary": {
+        const c = this.cond(e.cond, s);
+        return join(this.expr(e.thenExpr, c.t), this.expr(e.elseExpr, c.f));
+      }
+      case "binary": case "unary": case "instanceof": {
+        if (e.kind === "binary" && e.op !== "&&" && e.op !== "||") return this.exprs([e.left, e.right], s);
+        if (e.kind === "unary" && e.op !== "!") return this.expr(e.operand, s);
+        const { t, f } = this.cond(e, s);
+        return join(t, f);
+      }
+      case "lambda":
+        this.lambda(s, e);
+        return s;
+      case "newExpr":
+        s = this.exprs(childrenOf(e) as Expr[], s);
+        if (e.body) this.captured(s, capturesOf.get(e.body) ?? [], e.body);
+        return s;
+      case "switchExpr": {
+        // A switch expression completes normally where it is reachable; it has the values its arms yield.
+        const after = this.switchBlock(e, this.expr(e.selector, s), e.cases, true);
+        return { ...after, alive: s.alive };
+      }
+      default:
+        return this.exprs(childrenOf(e) as Expr[], s);
+    }
+  }
+
+  exprs(es: Expr[], s: State): State {
+    return es.reduce((st, e) => this.expr(e, st), s);
+  }
+
+  /** The exits to `target` of `kind`, taken from those on their way. */
+  take(target: Target, kind: Exit["kind"]): State[] {
+    const taken = this.exits.filter(x => x.target === target && x.kind === kind);
+    this.exits = this.exits.filter(x => !taken.includes(x));
+    return taken.map(x => x.state);
+  }
+
+  jump(kind: Exit["kind"], s: State, label?: string): State {
+    if (!s.alive) return DEAD;
+    const target = kind === "return" ? undefined : this.findTarget(kind, label);
+    this.exits.push({ kind, ...(target ? { target } : {}), ...(label !== undefined ? { label } : {}), state: s });
+    return DEAD;
+  }
+
+  findTarget(kind: Exit["kind"], label: string | undefined): Target | undefined {
+    for (let i = this.targets.length - 1; i >= 0; i--) {
+      const t = this.targets[i];
+      if (kind === "yield") {
+        if (t.kind === "yield") return t;
+      } else if (t.kind === "yield") {
+        return undefined;
+      } else if (label !== undefined ? t.label === label : kind === "continue" ? t.kind === "loop" : t.kind !== "labeled") {
+        return t;
+      }
+    }
+    return undefined;
+  }
+
+  /** A switch block (JLS 14.11.1, 14.22, 16.2.9, 16.1.7): each case starts after the selector, or falls through into it. */
+  switchBlock(stmt: Stmt | Expr, s: State, cases: SwitchCase[], isExpr: boolean, label?: string): State {
+    const target: Target = { stmt, kind: isExpr ? "yield" : "switch", ...(label !== undefined ? { label } : {}) };
+    this.targets.push(target);
+    let fall: State = DEAD;
+    const ends: State[] = [];
+    for (const c of cases) {
+      let entry = s;
+      for (const l of c.labels) {
+        if (l.kind === "constant") entry = this.expr(l.expr, entry);
+        else if (l.kind === "pattern") entry = this.patternVars(entry, l.pattern);
+      }
+      if (c.guard) entry = this.cond(c.guard, entry).t;
+      entry = join(entry, fall);
+      fall = DEAD;
+      if (c.expr) {
+        const end = this.expr(c.expr, entry);
+        if (isExpr) this.jump("yield", end);
+        else ends.push(end);
+      } else {
+        const end = this.stmts(c.stmts ?? [], entry);
+        if (c.isGroup) fall = end;
+        else if (isExpr && end.alive) this.fail("switch rule completes without providing a value");
+        else ends.push(end);
+      }
+    }
+    // A switch expression's block gives a value on every way out of it (JLS 15.28.1).
+    if (isExpr && fall.alive) this.fail("switch expression completes without providing a value");
+    this.targets.pop();
+    const exits = [...ends, fall, ...this.take(target, isExpr ? "yield" : "break")];
+    if (!coversAll(cases, isExpr)) exits.push(s);
+    return joinAll(exits);
+  }
+
+  /**
+   * A loop whose condition and body run from `s` again and again: walked
+   * again from the state at its back edge until that adds nothing it may
+   * have assigned (JLS 16.2.10–12). `run` gives the state where the loop
+   * ends without a break, and where it goes round again.
+   */
+  loop(stmt: Stmt, s: State, label: string | undefined, run: (head: State, target: Target) => { end: State; back: State }): State {
+    const mark = this.exits.length;
+    // Only the variables declared before the loop carry over to its next iteration.
+    const before = new Set(this.w.tracked);
+    let head = s;
+    for (;;) {
+      this.exits.length = mark;
+      const target: Target = { stmt, kind: "loop", ...(label !== undefined ? { label } : {}) };
+      this.targets.push(target);
+      const { end, back } = run(head, target);
+      this.targets.pop();
+      const grown = [...back.maybe].filter(v => before.has(v) && !head.maybe.has(v));
+      if (grown.length === 0) return joinAll([end, ...this.take(target, "break")]);
+      head = mayAssign(head, grown);
+    }
+  }
+
+  stmt(st: Stmt, s: State, label?: string): State {
+    switch (st.kind) {
+      case "varDecl": {
+        // A local is in scope, unassigned, in its own initializer (JLS 6.3, 16).
+        const sym = symOf.get(st)!;
+        s = this.declare(s, sym);
+        if (!st.init) return s;
+        s = this.expr(st.init, s);
+        s = this.assign(s, sym, false);
+        this.w.initialized.add(sym);
+        return s;
+      }
+      case "localClass":
+        this.captured(s, capturesOf.get(st.decl) ?? [], st.decl);
+        return s;
+      case "exprStmt":
+        return this.expr(st.expr, s);
+      case "return":
+        return this.jump("return", st.value ? this.expr(st.value, s) : s);
+      case "throw":
+        this.expr(st.expr, s);
+        return DEAD;
+      case "yield":
+        return this.jump("yield", this.expr(st.value, s));
+      case "break": case "continue":
+        return this.jump(st.kind, s, st.label);
+      case "if": {
+        // Both branches are reachable whatever the condition (JLS 14.22).
+        const c = this.cond(st.cond, s);
+        return join(this.stmts(st.then, c.t), st.else_ ? this.stmts(st.else_, c.f) : c.f);
+      }
+      case "while": {
+        const constant = booleanConstant(st.cond);
+        return this.loop(st, s, label, (head, target) => {
+          const c = this.cond(st.cond, head);
+          const end = this.stmts(st.body, { ...c.t, alive: head.alive && constant !== false });
+          return { end: { ...c.f, alive: head.alive && constant !== true }, back: join(end, joinAll(this.take(target, "continue"))) };
+        });
+      }
+      case "doWhile": {
+        const constant = booleanConstant(st.cond);
+        return this.loop(st, s, label, (head, target) => {
+          const end = join(this.stmts(st.body, head), joinAll(this.take(target, "continue")));
+          const c = this.cond(st.cond, end);
+          return { end: { ...c.f, alive: end.alive && constant !== true }, back: c.t };
+        });
+      }
+      case "for": {
+        const constant = st.cond ? booleanConstant(st.cond) : true;
+        return this.loop(st, this.stmts(st.init, s), label, (head, target) => {
+          const c = st.cond ? this.cond(st.cond, head) : { t: head, f: vacuous(head) };
+          const end = this.stmts(st.body, { ...c.t, alive: head.alive && constant !== false });
+          // The update runs after the body and after each continue (JLS 14.14.1.3).
+          const update = this.exprs(st.update, join(end, joinAll(this.take(target, "continue"))));
+          return { end: { ...c.f, alive: head.alive && constant !== true }, back: update };
+        });
+      }
+      case "forEach": {
+        const after = this.expr(st.iterable, s);
+        return this.loop(st, after, label, (head, target) => {
+          const end = this.stmts(st.body, this.declareAssigned(head, symOf.get(st)));
+          return { end: head, back: join(end, joinAll(this.take(target, "continue"))) };
+        });
+      }
+      case "switch":
+        return this.switchBlock(st, this.expr(st.selector, s), st.cases, false, label);
+      case "labeled": {
+        if (["while", "doWhile", "for", "forEach", "switch"].includes(st.stmt.kind)) return this.stmt(st.stmt, s, st.label);
+        const target: Target = { stmt: st, label: st.label, kind: "labeled" };
+        this.targets.push(target);
+        const end = this.stmt(st.stmt, s);
+        this.targets.pop();
+        return joinAll([end, ...this.take(target, "break")]);
+      }
+      case "block":
+        return this.stmts(st.stmts, s);
+      case "synchronized":
+        return this.stmts(st.body, this.expr(st.monitor, s));
+      case "tryCatch":
+        return this.tryStatement(st, s);
+      default:
+        return this.exprs(childrenOf(st) as Expr[], s);
+    }
+  }
+
+  /**
+   * A try statement (JLS 14.20, 16.2.15): a catch block may start anywhere in
+   * the try block, and the finally block anywhere in either; each jump out
+   * of them runs the finally block, and goes on only if it completes normally.
+   */
+  tryStatement(st: Stmt & { kind: "tryCatch" }, s: State): State {
+    const outer = this.exits;
+    this.exits = [];
+    const tryEnd = this.stmts(st.tryBody, s);
+    const catchEntry = mayAssign(s, assignedIn(st.tryBody));
+    const catchEnds = st.catches.map(c => this.stmts(c.body, this.declareAssigned(catchEntry, symOf.get(c))));
+    const exits = this.exits;
+    this.exits = outer;
+    const normal = joinAll([tryEnd, ...catchEnds]);
+    if (!st.finallyBody) {
+      this.exits.push(...exits);
+      return normal;
+    }
+    const fin = this.stmts(st.finallyBody, mayAssign(s, assignedIn([...st.tryBody, ...st.catches.flatMap(c => c.body)])));
+    if (!fin.alive) return DEAD;
+    // Assigned after the finally block when assigned before it, or in it.
+    const through = (x: State): State => ({
+      alive: x.alive,
+      da: x.da === "all" || fin.da === "all" ? "all" : new Set([...x.da, ...fin.da]),
+      maybe: new Set([...x.maybe, ...fin.maybe]),
+    });
+    for (const x of exits) this.exits.push({ ...x, state: through(x.state) });
+    return through(normal);
+  }
+
+  stmts(ss: Stmt[], s: State): State {
+    for (const st of ss) {
+      // A statement is reachable only where control can get (JLS 14.22).
+      if (!s.alive) this.fail("Unreachable statement");
+      s = this.stmt(st, s);
+    }
+    return s;
+  }
+}
+
+const ALIVE: State = { alive: true, da: new Set(), maybe: new Set() };
+
+function classBody(decl: ClassDecl): Node[] {
+  return [
     ...decl.methods.flatMap(m => m.body),
     ...decl.initializers.flatMap((i): Node[] => "body" in i ? i.body : i.initializer ? [i.initializer] : []),
     ...decl.nestedClasses.flatMap(classBody),
   ];
+}
 
-  const patternVars = (s: State, p: Pattern): State =>
-    p.kind === "type" ? declare(s, symOf.get(p), true) : p.components.reduce(patternVars, s);
+/**
+ * How `stmts` complete, walked on their own: whether normally, and the
+ * labels of the reachable breaks that leave them, undefined for an
+ * unlabeled one (JLS 14.22, 6.3.2).
+ */
+export function completion(stmts: Stmt[]): { normal: boolean; breaks: (string | undefined)[] } {
+  const flow = new Flow({ check: false, tracked: new Set(), initialized: new Set(), outer: new Set() });
+  const end = flow.stmts(stmts, ALIVE);
+  return { normal: end.alive, breaks: flow.exits.filter(x => x.kind === "break" && !x.target).map(x => x.label) };
+}
 
-  /** A boolean expression: the states where it is true and where it is false (JLS 16.1.1–16.1.8). */
-  const cond = (e: Expr, s: State): { t: State; f: State } => {
-    const constant = e.kind === "boolLit" ? e.value : conditionConstants.get(e);
-    if (constant !== undefined) {
-      const after = exprs(childrenOf(e) as Expr[], s);
-      return constant ? { t: after, f: DEAD } : { t: DEAD, f: after };
-    }
-    if (e.kind === "unary" && e.op === "!") {
-      const { t, f } = cond(e.operand, s);
-      return { t: f, f: t };
-    }
-    if (e.kind === "binary" && (e.op === "&&" || e.op === "||")) {
-      const l = cond(e.left, s);
-      if (e.op === "&&") {
-        const r = cond(e.right, l.t);
-        return { t: r.t, f: join(l.f, r.f) };
-      }
-      const r = cond(e.right, l.f);
-      return { t: join(l.t, r.t), f: r.f };
-    }
-    if (e.kind === "ternary") {
-      const c = cond(e.cond, s);
-      const a = cond(e.thenExpr, c.t);
-      const b = cond(e.elseExpr, c.f);
-      return { t: join(a.t, b.t), f: join(a.f, b.f) };
-    }
-    if (e.kind === "instanceof") {
-      const after = expr(e.expr, s);
-      return { t: patternVars(after, e.pattern), f: after };
-    }
-    const after = expr(e, s);
-    return { t: after, f: after };
+export function canCompleteNormally(stmts: Stmt[]): boolean {
+  return completion(stmts).normal;
+}
+
+/** Whether a local variable is final or effectively final (JLS 4.12.4), once the flow pass has checked its body. */
+export function isEffectivelyFinal(sym: LocalSym): boolean {
+  return sym.isFinal || !notEffectivelyFinal.has(sym);
+}
+
+/** Check reachability and definite assignment in every body of `decls`, then the variables that must be effectively final. */
+export function checkFlow(decls: ClassDecl[]): void {
+  for (const decl of decls) checkClass(decl);
+  for (const { sym, reason } of mustBeEffectivelyFinal) {
+    if (notEffectivelyFinal.has(sym)) throw new Error(`Local variable ${sym.name} referenced from ${reason} must be final or effectively final`);
+  }
+}
+
+/**
+ * The bodies of a class. Its blank final fields are variables of its
+ * initializers and constructors: a static one is assigned by the end of the
+ * static initializers, and an instance one by the end of each constructor
+ * that does not call another (JLS 8.3.1.2, 16.8, 16.9).
+ */
+function checkClass(decl: ClassDecl): void {
+  const blank = (isStatic: boolean) => decl.fields.filter(f => f.isFinal && !f.initializer && !f.isStatic === !isStatic);
+  const initializers = (isStatic: boolean) => decl.initializers.filter(i => !i.isStatic === !isStatic);
+  const requireAssigned = (s: State, fields: FieldDecl[]) => {
+    for (const f of fields) if (s.da !== "all" && !s.da.has(f)) throw new Error(`Variable ${f.name} might not have been initialized`);
   };
-
-  const expr = (e: Expr, s: State): State => {
-    switch (e.kind) {
-      case "ident":
-        read(s, e);
-        return s;
-      case "assign": {
-        const sym = symOf.get(e.target);
-        const compound = e.op !== undefined;
-        if (!sym) s = exprs(childrenOf(e.target) as Expr[], s);
-        else if (compound) read(s, e.target);
-        s = expr(e.value, s);
-        return sym ? assign(s, sym, compound) : s;
-      }
-      case "ternary": {
-        const c = cond(e.cond, s);
-        return join(expr(e.thenExpr, c.t), expr(e.elseExpr, c.f));
-      }
-      case "binary":
-      case "unary":
-      case "instanceof": {
-        if (e.kind === "binary" && e.op !== "&&" && e.op !== "||") return exprs([e.left, e.right], s);
-        if (e.kind === "unary" && e.op !== "!") return expr(e.operand, s);
-        const { t, f } = cond(e, s);
-        return join(t, f);
-      }
-      case "lambda":
-        captured(s, capturesOf.get(e) ?? [], childrenOf(e));
-        return s;
-      case "newExpr":
-        s = exprs(childrenOf(e) as Expr[], s);
-        if (e.body) captured(s, capturesOf.get(e.body) ?? [], classBody(e.body));
-        return s;
-      case "switchExpr":
-        return switchBlock(expr(e.selector, s), e.cases, true);
-      default:
-        return exprs(childrenOf(e) as Expr[], s);
-    }
-  };
-  const exprs = (es: Expr[], s: State): State => es.reduce((st, e) => expr(e, st), s);
-
-  /** A switch block (JLS 16.2.9, 16.1.7): each case starts after the selector, or falls through into it. */
-  const switchBlock = (s: State, cases: SwitchCase[], isExpr: boolean): State => {
-    const target: Target = { kind: isExpr ? "yield" : "switch", breaks: [], continues: [] };
-    targets.push(target);
-    let fall: State = DEAD;
-    for (const c of cases) {
-      let entry = s;
-      for (const l of c.labels) {
-        if (l.kind === "constant") entry = expr(l.expr, entry);
-        else if (l.kind === "pattern") entry = patternVars(entry, l.pattern);
-      }
-      if (c.guard) entry = cond(c.guard, entry).t;
-      entry = join(entry, fall);
-      fall = DEAD;
-      if (c.expr) {
-        target.breaks.push(expr(c.expr, entry));
-      } else {
-        const end = stmts(c.stmts ?? [], entry);
-        if (c.isGroup) fall = end;
-        else target.breaks.push(end);
+  const runInitializers = (flow: Flow, s: State, isStatic: boolean): State => {
+    for (const init of initializers(isStatic)) {
+      if ("body" in init) {
+        s = flow.stmts(init.body, s);
+        s = joinAll([s, ...flow.exits.splice(0).map(x => x.state)]);
+      } else if (init.initializer) {
+        s = flow.expr(init.initializer, s);
       }
     }
-    targets.pop();
-    const exits = [...target.breaks, fall];
-    if (!exhaustiveSwitches.has(cases)) exits.push(s);
-    return joinAll(exits);
-  };
-
-  /** Leave through the finally blocks between here and `depth`, which may assign their variables. */
-  const leave = (s: State, depth: number): State => {
-    for (let i = finallies.length - 1; i >= depth; i--) s = mayAssign(s, finallies[i]);
     return s;
   };
+  const walk = (fields: FieldDecl[]) => new Flow({ check: true, tracked: new Set(fields), initialized: new Set(), outer: new Set() });
 
-  const findTarget = (label: string | undefined, test: (t: Target) => boolean): Target | undefined => {
-    for (let i = targets.length - 1; i >= 0; i--) {
-      const t = targets[i];
-      if (label === undefined ? test(t) : t.label === label) return t;
+  const statics = blank(true);
+  requireAssigned(runInitializers(walk(statics), ALIVE, true), statics);
+
+  const instance = blank(false);
+  const afterInitializers = runInitializers(walk(instance), ALIVE, false);
+  const constructors = decl.methods.filter(m => m.name === "<init>");
+  if (constructors.length === 0) requireAssigned(afterInitializers, instance);
+  for (const m of decl.methods) {
+    if (m.isAbstract && m.name !== "<init>") continue;
+    if (m.name !== "<init>") {
+      checkBody(walk([]), m, ALIVE);
+      continue;
     }
-    return undefined;
-  };
+    const callsThis = m.body[0]?.kind === "exprStmt" && m.body[0].expr.kind === "ctorCall" && !m.body[0].expr.isSuper;
+    const flow = walk(instance);
+    const entry: State = callsThis ? { alive: true, da: new Set(instance), maybe: new Set(instance) } : afterInitializers;
+    requireAssigned(checkBody(flow, m, entry), instance);
+  }
+}
 
-  /** A loop whose condition and body run from `s` again and again, which may have assigned what they assign (JLS 16.2.10–12). */
-  const loop = (s: State, label: string | undefined, again: Node[], run: (head: State, target: Target) => State): State => {
-    const target: Target = { label, kind: "loop", breaks: [], continues: [] };
-    targets.push(target);
-    const exit = run(mayAssign(s, assignedIn(again)), target);
-    targets.pop();
-    return joinAll([exit, ...target.breaks]);
-  };
-
-  const stmt = (st: Stmt, s: State, label?: string): State => {
-    switch (st.kind) {
-      case "varDecl": {
-        const sym = symOf.get(st)!;
-        if (st.init) s = expr(st.init, s);
-        return declare(s, sym, st.init !== undefined);
-      }
-      case "localClass":
-        captured(s, capturesOf.get(st.decl) ?? [], classBody(st.decl));
-        return s;
-      case "exprStmt":
-        return expr(st.expr, s);
-      case "return":
-        if (st.value) expr(st.value, s);
-        return DEAD;
-      case "throw":
-        expr(st.expr, s);
-        return DEAD;
-      case "yield": {
-        const after = expr(st.value, s);
-        const target = findTarget(undefined, t => t.kind === "yield");
-        target?.breaks.push(leave(after, 0));
-        return DEAD;
-      }
-      case "break":
-      case "continue": {
-        const target = findTarget(st.label, t => st.kind === "continue" ? t.kind === "loop" : t.kind !== "yield" && t.kind !== "labeled");
-        (st.kind === "break" ? target?.breaks : target?.continues)?.push(leave(s, 0));
-        return DEAD;
-      }
-      case "if": {
-        const c = cond(st.cond, s);
-        return join(stmts(st.then, c.t), st.else_ ? stmts(st.else_, c.f) : c.f);
-      }
-      case "while":
-        return loop(s, label, [st.cond, ...st.body], head => {
-          const c = cond(st.cond, head);
-          stmts(st.body, c.t);
-          return c.f;
-        });
-      case "doWhile":
-        return loop(s, label, [...st.body, st.cond], (head, target) => {
-          const end = join(stmts(st.body, head), joinAll(target.continues));
-          return cond(st.cond, end).f;
-        });
-      case "for": {
-        const init = stmts(st.init, s);
-        return loop(init, label, [...(st.cond ? [st.cond] : []), ...st.body, ...st.update], head => {
-          const c = st.cond ? cond(st.cond, head) : { t: head, f: DEAD };
-          stmts(st.body, c.t);
-          return c.f;
-        });
-      }
-      case "forEach": {
-        const after = expr(st.iterable, s);
-        return loop(after, label, st.body, head => {
-          stmts(st.body, declare(head, symOf.get(st), true));
-          return head;
-        });
-      }
-      case "switch":
-        return switchBlock(expr(st.selector, s), st.cases, false);
-      case "labeled": {
-        if (["while", "doWhile", "for", "forEach"].includes(st.stmt.kind)) return stmt(st.stmt, s, st.label);
-        const target: Target = { label: st.label, kind: "labeled", breaks: [], continues: [] };
-        targets.push(target);
-        const end = stmt(st.stmt, s);
-        targets.pop();
-        return joinAll([end, ...target.breaks]);
-      }
-      case "block":
-        return stmts(st.stmts, s);
-      case "synchronized":
-        return stmts(st.body, expr(st.monitor, s));
-      case "tryCatch": {
-        const assignedInFinally = assignedIn(st.finallyBody ?? []);
-        if (st.finallyBody) finallies.push(assignedInFinally);
-        const tryEnd = stmts(st.tryBody, s);
-        // A catch block may start anywhere in the try block (JLS 16.2.15).
-        const catchEntry = mayAssign(s, assignedIn(st.tryBody));
-        const catchEnds = st.catches.map(c => stmts(c.body, declare(catchEntry, symOf.get(c), true)));
-        if (st.finallyBody) finallies.pop();
-        const normal = joinAll([tryEnd, ...catchEnds]);
-        if (!st.finallyBody) return normal;
-        const finallyEntry = mayAssign(s, assignedIn([...st.tryBody, ...st.catches.flatMap(c => c.body)]));
-        const finallyEnd = stmts(st.finallyBody, finallyEntry);
-        if (normal.da === "all" || finallyEnd.da === "all") return DEAD;
-        // Assigned after the statement when assigned after the try and catch blocks, or after the finally block.
-        return { da: new Set([...normal.da, ...finallyEnd.da]), maybe: new Set([...normal.maybe, ...finallyEnd.maybe]) };
-      }
-      default:
-        return exprs(childrenOf(st) as Expr[], s);
-    }
-  };
-  const stmts = (ss: Stmt[], s: State): State => ss.reduce((st, x) => stmt(x, st), s);
-
-  stmts(body, { da: new Set(params), maybe: new Set(params) });
+/** A method or constructor body from `entry`: the state where it ends, normally or by a return. */
+function checkBody(flow: Flow, m: MethodDecl, entry: State): State {
+  let s = entry;
+  for (const p of m.params) s = flow.declareAssigned(s, symOf.get(p));
+  const end = flow.stmts(m.body, s);
+  return joinAll([end, ...flow.exits.map(x => x.state)]);
 }

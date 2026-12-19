@@ -898,7 +898,7 @@ public class RecordModernDemo {
     IO.println("assert-ok");
 }
 `,
-      try_with_resources: `public class TwrDemo {
+      try_with_resources: `public class TwrDemo implements AutoCloseable {
     static int closed = 0;
 
     public void close() { closed = closed + 1; }

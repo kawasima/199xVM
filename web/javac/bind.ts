@@ -6,10 +6,11 @@
 // binary name (JLS 13.1). Later passes look these up instead of names.
 
 import type {
-  CatchClause, ClassDecl, ClassType, Expr, LambdaParam, MethodDecl, ParamDecl, Pattern, Stmt, SwitchCase, Type, TypeArg,
+  CatchClause, ClassDecl, ClassType, Expr, FieldDecl, LambdaParam, MethodDecl, ParamDecl, Pattern, Stmt, SwitchCase, Type, TypeArg,
 } from "./ast.js";
+import { completion } from "./flow.js";
+import { lowerRecord, resourceReferences } from "./lower.js";
 import { getKnownClassInfo, hasKnownMethodOwnerPrefix } from "./method-registry.js";
-import { breaksOutOf, breaksTo, canCompleteNormally } from "./tree.js";
 
 /** A local variable, parameter, exception parameter or pattern variable (JLS 4.12.3). */
 export interface LocalSym {
@@ -40,8 +41,25 @@ export const symOf = new WeakMap<object, LocalSym>();
 export const typeNameOf = new WeakMap<Expr, string>();
 /** The local variables a lambda body or a local class uses from around it, in the order of first use. */
 export const capturesOf = new WeakMap<object, LocalSym[]>();
-/** Variables that must be final or effectively final where they are used, with why (JLS 6.5.6.1, 14.11.1). */
+/** Variables that must be final or effectively final where they are used, with why (JLS 6.5.6.1, 14.11.1, 14.20.3). */
 export const mustBeEffectivelyFinal: { sym: LocalSym; reason: string }[] = [];
+
+/** A field: the class that declares it, and its declaration when the compilation unit has it. */
+export interface FieldRef {
+  owner: string;
+  name: string;
+  decl?: FieldDecl;
+}
+
+/** The field each name denotes that is a simple name, `this.name` or `Type.name` (JLS 6.5.6). */
+export const fieldOf = new WeakMap<Expr, FieldRef>();
+
+let prepare: ((f: FieldDecl) => void) | undefined;
+
+/** Bind the initializer of `field` now, if binding has not reached it, so that its value can be evaluated. */
+export function prepareInitializer(field: FieldDecl): void {
+  prepare?.(field);
+}
 
 interface Scope {
   parent?: Scope;
@@ -85,10 +103,29 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     }
     return undefined;
   };
-  const hasField = (cls: string, name: string) => !!inHierarchy(cls, c => {
-    const decl = classes.get(c);
-    return decl ? decl.fields.some(f => f.name === name) : !!getKnownClassInfo(c)?.fields[name];
-  });
+  /** The field `name` of `cls`, declared or inherited (JLS 8.3). */
+  const findField = (cls: string, name: string): FieldRef | undefined => {
+    let found: FieldRef | undefined;
+    inHierarchy(cls, c => {
+      const decl = classes.get(c);
+      const f = decl?.fields.find(f => f.name === name);
+      if (decl ? !f : !getKnownClassInfo(c)?.fields[name]) return false;
+      found = { owner: c, name, ...(f ? { decl: f } : {}) };
+      return true;
+    });
+    return found;
+  };
+  /** The static field `name` a static import brings in, a single-static-import before an on-demand one (JLS 7.5.3, 7.5.4). */
+  const importedField = (name: string): FieldRef | undefined => {
+    const imports = tops[0]?.staticImports ?? [];
+    for (const group of [imports.filter(i => i.name === name), imports.filter(i => i.name === undefined)]) {
+      for (const i of group) {
+        const f = findField(i.owner, name);
+        if (f && (f.decl ? f.decl.isStatic : getKnownClassInfo(f.owner)?.fields[name]?.isStatic)) return f;
+      }
+    }
+    return undefined;
+  };
   /** The member type `name` of `cls`, declared or inherited (JLS 8.5). */
   const memberType = (cls: string, name: string): string | undefined => {
     let found: string | undefined;
@@ -188,7 +225,15 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     for (const nested of decl.nestedClasses) if (!nested.isLocal) enter(nested, own);
   };
 
-  const enterMembers = (decl: ClassDecl, outer: Scope | undefined): void => {
+  /** The field initializers not bound yet, each bound by the first of binding its class's body and evaluating a constant that needs it. */
+  const unboundInitializers = new Map<FieldDecl, () => void>();
+  prepare = f => {
+    const bind = unboundInitializers.get(f);
+    unboundInitializers.delete(f);
+    bind?.();
+  };
+
+  const enterMembers = (decl: ClassDecl, outer: Scope | undefined, outerFrame: Frame | undefined): void => {
     const own: Scope = { parent: outer, cls: decl };
     for (const f of decl.fields) f.type = resolveType(own, f.type);
     for (const c of decl.recordComponents ?? []) c.type = resolveType(own, c.type);
@@ -198,7 +243,13 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       for (const p of m.params) p.type = resolveType(own, p.type);
       m.throwsTypes = m.throwsTypes?.map(t => resolveType(own, t));
     }
-    for (const nested of decl.nestedClasses) if (!nested.isLocal) enterMembers(nested, own);
+    // A record's implicit members depend on the types of those it declares (JLS 8.10.3, 8.10.4).
+    if (decl.kind === "record") lowerRecord(decl);
+    for (const f of decl.fields) {
+      const init = f.initializer;
+      if (init) unboundInitializers.set(f, () => expr(init, own, { cls: decl, parent: outerFrame }));
+    }
+    for (const nested of decl.nestedClasses) if (!nested.isLocal) enterMembers(nested, own, undefined);
   };
 
   // Bodies (JLS 6.3): locals are in scope from their declaration to the end of their block.
@@ -208,7 +259,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     const frame = (): Frame => ({ cls: decl, parent: outerFrame });
     for (const init of decl.initializers) {
       if ("body" in init) block(init.body, own, frame());
-      else if (init.initializer) expr(init.initializer, own, frame());
+      else prepare!(init);
     }
     for (const m of decl.methods) method(m, own, frame());
     for (const nested of decl.nestedClasses) if (!nested.isLocal) bodies(nested, own, undefined);
@@ -269,7 +320,16 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         use(sym, frame);
         return;
       }
-      if (s.cls && hasField(s.cls.name, e.name)) return;
+      const field = s.cls && findField(s.cls.name, e.name);
+      if (field) {
+        fieldOf.set(e, field);
+        return;
+      }
+    }
+    const imported = importedField(e.name);
+    if (imported) {
+      fieldOf.set(e, imported);
+      return;
     }
     const type = resolveSimple(scope, e.name);
     if (type) typeNameOf.set(e, type);
@@ -278,9 +338,18 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   /** A field access whose qualifier names a type or package may name a type itself (JLS 6.5.2). */
   const qualifiedName = (e: Expr & { kind: "fieldAccess" }, scope: Scope, frame: Frame): void => {
     expr(e.object, scope, frame);
+    if (e.object.kind === "this" && !e.object.qualifier) {
+      const field = findField(frame.cls.name, e.field);
+      if (field) fieldOf.set(e, field);
+      return;
+    }
     const owner = typeNameOf.get(e.object);
     if (owner) {
-      if (hasField(owner, e.field)) return;
+      const field = findField(owner, e.field);
+      if (field) {
+        fieldOf.set(e, field);
+        return;
+      }
       const member = memberType(owner, e.field);
       if (member) typeNameOf.set(e, member);
       return;
@@ -362,7 +431,15 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         expr(e.elseExpr, withVars(scope, c.whenFalse), frame);
         return NONE;
       }
-      case "assign": exprs([e.target, e.value], scope, frame); return NONE;
+      case "assign": {
+        exprs([e.target, e.value], scope, frame);
+        // A guard may assign only the variables declared in it (JLS 14.11.1).
+        const sym = symOf.get(e.target);
+        for (let f: Frame | undefined = frame; sym && f && f !== sym.frame; f = f.parent) {
+          if (f.guard) throw new Error(`Cannot assign to ${sym.name}, as it was not declared inside the guard`);
+        }
+        return NONE;
+      }
       case "call":
         if (e.typeArgs) e.typeArgs = e.typeArgs.map(a => resolveTypeArg(scope, a));
         exprs([e.object, ...e.args], scope, frame);
@@ -430,7 +507,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
 
   const localClass = (decl: ClassDecl, scope: Scope, frame: Frame): void => {
     enter(decl, scope);
-    enterMembers(decl, scope);
+    enterMembers(decl, scope, frame);
     bodies(decl, scope, frame);
   };
 
@@ -449,6 +526,11 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         // A local is in scope in its own initializer, where it is not yet assigned (JLS 6.3, 16).
         newSym(scope, frame, s, s.name, s.type, !!s.isFinal, s.init);
         if (s.init) expr(s.init, scope, frame);
+        if (resourceReferences.has(s)) {
+          // A resource that is a variable must be final or effectively final (JLS 14.20.3).
+          const used = s.init && symOf.get(s.init);
+          if (used) mustBeEffectivelyFinal.push({ sym: used, reason: "a try-with-resources statement" });
+        }
         return scope;
       case "localClass": {
         if (scope.types?.has(s.decl.simpleName)) throw new Error(`Duplicate class: ${s.decl.simpleName}`);
@@ -463,8 +545,9 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         const c = expr(s.cond, scope, frame);
         block(s.then, withVars(scope, c.whenTrue), frame);
         block(s.else_ ?? [], withVars(scope, c.whenFalse), frame);
-        const thenCompletes = canCompleteNormally(s.then);
-        const elseCompletes = canCompleteNormally(s.else_ ?? []);
+        if (c.whenTrue.length === 0 && c.whenFalse.length === 0) return scope;
+        const thenCompletes = completion(s.then).normal;
+        const elseCompletes = completion(s.else_ ?? []).normal;
         if (!thenCompletes && elseCompletes) return withVars(scope, c.whenFalse);
         if (thenCompletes && !elseCompletes) return withVars(scope, c.whenTrue);
         return scope;
@@ -472,12 +555,12 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       case "while": {
         const c = expr(s.cond, scope, frame);
         block(s.body, withVars(scope, c.whenTrue), frame);
-        return breaksOutOf(s) ? scope : withVars(scope, c.whenFalse);
+        return afterLoop(scope, c.whenFalse, s.body);
       }
       case "doWhile": {
         block(s.body, scope, frame);
         const c = expr(s.cond, scope, frame);
-        return breaksOutOf(s) ? scope : withVars(scope, c.whenFalse);
+        return afterLoop(scope, c.whenFalse, s.body);
       }
       case "for": {
         const inFor: Scope = { parent: scope };
@@ -486,7 +569,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         const inBody = withVars(inFor, c.whenTrue);
         block(s.body, inBody, frame);
         exprs(s.update, inBody, frame);
-        return breaksOutOf(s) ? scope : withVars(scope, c.whenFalse);
+        return afterLoop(scope, c.whenFalse, s.body);
       }
       case "forEach": {
         expr(s.iterable, scope, frame);
@@ -514,12 +597,16 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       }
       case "labeled": {
         const after = stmt(s.stmt, scope, frame);
-        return breaksTo(s.stmt, s.label) ? scope : after;
+        return after !== scope && completion([s.stmt]).breaks.includes(s.label) ? scope : after;
       }
       case "block": block(s.stmts, scope, frame); return scope;
       default: return scope;
     }
   };
+
+  /** The scope after a loop: with the variables its condition introduces when false, unless a reachable break leaves its body (JLS 6.3.2.3–5). */
+  const afterLoop = (scope: Scope, whenFalse: LocalSym[], body: Stmt[]): Scope =>
+    whenFalse.length === 0 || completion(body).breaks.length > 0 ? scope : withVars(scope, whenFalse);
 
   const catchClause = (c: CatchClause, scope: Scope, frame: Frame): void => {
     c.types = c.types.map(t => resolveClassName(scope, t));
@@ -536,7 +623,11 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     decl.permittedSubclasses = order.filter(d => d.superClass === decl.name || d.interfaces?.includes(decl.name)).map(d => d.name);
     if (decl.permittedSubclasses.length === 0) throw new Error(`Sealed class ${decl.simpleName} must have subclasses`);
   }
-  for (const top of tops) enterMembers(top, undefined);
-  for (const top of tops) bodies(top, undefined, undefined);
+  for (const top of tops) enterMembers(top, undefined, undefined);
+  try {
+    for (const top of tops) bodies(top, undefined, undefined);
+  } finally {
+    prepare = undefined;
+  }
   return order;
 }

@@ -283,6 +283,7 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
       fields[f.name] = {
         descriptor: f.descriptor,
         isStatic: (f.accessFlags & 0x0008) !== 0,
+        ...(f.accessFlags & 0x0010 ? { isFinal: true } : {}),
         ...(f.signature ? { signature: f.signature } : {}),
         ...(f.constant !== undefined ? { constant: f.constant } : {}),
         ...(f.accessFlags & 0x4000 ? { isEnumConstant: true } : {}),

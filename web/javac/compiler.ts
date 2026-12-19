@@ -15,6 +15,7 @@ import type {
   Type,
   TypeArg,
   TypeParam,
+  VarDecl,
 } from "./ast.js";
 import {
   getKnownClassInfo,
@@ -42,10 +43,11 @@ import {
 import type { Bindings, GenericClass, GenericEnv, GenericMethod } from "./generics.js";
 import { bindUnit, capturesOf, symOf, typeNameOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
-import { enumConstantCreations, lowerUnit } from "./lower.js";
-import { canCompleteNormally, childrenOf, containsNode, forEachNode, type Node } from "./tree.js";
+import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences } from "./lower.js";
+import { childrenOf, containsNode, forEachNode, type Node } from "./tree.js";
 import { computeCodeLimits, methodDescriptorSlots } from "./code-limits.js";
-import { checkClassFlow, checkEffectivelyFinal, conditionConstants, exhaustiveSwitches } from "./flow.js";
+import { canCompleteNormally, checkFlow, isEffectivelyFinal } from "./flow.js";
+import { constantOf, convertConstant, narrow as narrowPrimitive, type Constant } from "./constants.js";
 
 /** The single abstract method of a functional interface, erased (JLS 9.8). */
 interface FunctionalSig {
@@ -570,7 +572,7 @@ function mergeTernaryType(ctx: CompileContext, a: Type, b: Type, aExpr?: Expr, b
     if ((pa === "byte" && pb === "short") || (pa === "short" && pb === "byte")) return "short";
     const fits = (t: Type, other: Type, otherExpr?: Expr) => {
       if ((t !== "byte" && t !== "short" && t !== "char") || other !== "int" || !otherExpr) return false;
-      const value = constantValue(ctx, otherExpr);
+      const value = constantOf(otherExpr)?.value;
       return typeof value === "number" && narrowPrimitive(value, t) === value;
     };
     if (fits(pa, pb, bExpr)) return pa;
@@ -1166,7 +1168,7 @@ function thrownByTry(ctx: CompileContext, s: Stmt & { kind: "tryCatch" }): Set<s
   const out = new Set([...inTry].filter(ex => !caught.some(t => isClassSupertype(ctx, t, ex))));
   s.catches.forEach((c, i) => {
     const sym = symOf.get(c)!;
-    if (sym.isFinal || !containsNode(c.body, n => n.kind === "assign" && symOf.get(n.target) === sym)) {
+    if (isEffectivelyFinal(sym)) {
       preciseRethrows.set(sym, caughtBy(ctx, inTry, c.types, s.catches.slice(0, i).flatMap(e => e.types)));
     }
     for (const ex of thrownBy(ctx, c.body)) out.add(ex);
@@ -1453,7 +1455,7 @@ function variableAccess(ctx: CompileContext, emitter: BytecodeEmitter, target: E
     };
   }
   const { field, receiver } = resolved;
-  checkFinalFieldAssignment(ctx, resolved);
+  checkFinalFieldAssignment(ctx, resolved, target.kind === "ident");
   const ref = ctx.cp.addFieldref(resolved.owner, resolved.name, typeToDescriptor(field.type));
   const access = (op: number) => { emitter.emit(op); emitter.emitU16(ref); };
   const label = `field '${resolved.name}'`;
@@ -1474,23 +1476,19 @@ function variableAccess(ctx: CompileContext, emitter: BytecodeEmitter, target: E
 }
 
 /**
- * A final field is assigned only by the constructors and initializers of its
- * own class, through `this` for an instance field (JLS 8.3.1.2, 16); whether
- * it is assigned exactly once there is the flow analysis's to check.
+ * A final field is assigned only if it is blank, by the constructors or the
+ * initializers of its own class, by its simple name or, for an instance
+ * field, as `this.name` (JLS 8.3.1.2, 16); whether it is assigned exactly
+ * once there is the flow analysis's to check.
  */
-function checkFinalFieldAssignment(ctx: CompileContext, target: FieldTarget): void {
+function checkFinalFieldAssignment(ctx: CompileContext, target: FieldTarget, simpleName: boolean): void {
   const decl = ctx.classDecls.get(target.field.owner)?.fields.find(f => f.name === target.name);
-  if (decl ? !decl.isFinal : !isFinalKnownField(target.field.owner, target.name)) return;
+  if (decl ? !decl.isFinal : !getKnownClassInfo(target.field.owner)?.fields[target.name]?.isFinal) return;
   const initializer = target.field.isStatic ? "<clinit>" : "<init>";
-  const viaThis = target.field.isStatic || (target.receiver?.kind === "this" && !target.receiver.qualifier);
-  if (!decl || target.field.owner !== ctx.className || ctx.method.name !== initializer || !viaThis) {
+  const byName = simpleName || (!target.field.isStatic && target.receiver?.kind === "this" && !target.receiver.qualifier);
+  if (!decl || decl.initializer || target.field.owner !== ctx.className || ctx.method.name !== initializer || !byName) {
     throw new Error(`Cannot assign a value to final variable '${target.name}'`);
   }
-}
-
-/** Whether a field of a loaded class is final; loaded fields record no flags but static final constants. */
-function isFinalKnownField(owner: string, name: string): boolean {
-  return getKnownClassInfo(owner)?.fields[name]?.constant !== undefined;
 }
 
 /**
@@ -1823,264 +1821,10 @@ function binaryType(ctx: CompileContext, op: string, a: Type, b: Type): Type {
   return fail();
 }
 
-/** A value of a constant expression: char and the int-like types as numbers, long as a bigint. */
-type Constant = number | bigint | boolean | string;
-
-/** The values of constant fields, evaluated once in their own class's scope; null while being evaluated or when not constant. */
-const fieldConstants = new WeakMap<FieldDecl, Constant | null>();
-
-/** The value of `expr` when it is a constant expression (JLS 15.29), or undefined. */
-function constantValue(ctx: CompileContext, expr: Expr): Constant | undefined {
-  switch (expr.kind) {
-    case "intLit": case "charLit": case "floatLit": case "doubleLit": case "boolLit": case "stringLit": return expr.value;
-    case "longLit": return expr.value;
-    case "ident": {
-      const sym = symOf.get(expr);
-      if (sym) return localConstant(ctx, sym);
-      const resolved = resolveName(ctx, expr.name, expr);
-      return resolved && !("slot" in resolved) ? memberConstant(ctx, resolved.field, expr.name) : undefined;
-    }
-    case "fieldAccess": {
-      const owner = staticClassRefOf(ctx, expr.object);
-      const field = owner ? lookupField(ctx, owner, expr.field) : undefined;
-      return field ? memberConstant(ctx, field, expr.field) : undefined;
-    }
-    case "cast": {
-      if (!isPrimitiveType(expr.type) && expr.type !== "String") return undefined;
-      const value = constantValue(ctx, expr.expr);
-      return value === undefined ? undefined : convertConstant(value, expr.type);
-    }
-    case "ternary": {
-      const cond = constantValue(ctx, expr.cond);
-      const a = constantValue(ctx, expr.thenExpr);
-      const b = constantValue(ctx, expr.elseExpr);
-      if (typeof cond !== "boolean" || a === undefined || b === undefined) return undefined;
-      return convertConstant(cond ? a : b, inferType(ctx, expr));
-    }
-    case "unary": {
-      const value = constantValue(ctx, expr.operand);
-      if (value === undefined) return undefined;
-      if (expr.op === "!") return typeof value === "boolean" ? !value : undefined;
-      const type = inferType(ctx, expr);
-      const v = convertConstant(value, type);
-      if (expr.op === "-") return convertConstant(typeof v === "bigint" ? -v : -(v as number), type);
-      if (expr.op === "~") return convertConstant(typeof v === "bigint" ? ~v : ~(v as number), type);
-      return v;
-    }
-    case "binary": {
-      const left = constantValue(ctx, expr.left);
-      const right = constantValue(ctx, expr.right);
-      if (left === undefined || right === undefined) return undefined;
-      return binaryConstant(ctx, expr.op, left, right, inferType(ctx, expr.left), inferType(ctx, expr.right));
-    }
-    default: return undefined;
-  }
-}
-
-/** The value of a local variable that is a constant variable (JLS 4.12.4). */
-function localConstant(ctx: CompileContext, sym: LocalSym): Constant | undefined {
-  if (!sym.isFinal || !sym.init) return undefined;
-  const type = localType(ctx, sym);
-  if (!isPrimitiveType(type) && !isStringType(ctx, type)) return undefined;
-  const value = constantValue(ctx, sym.init);
-  return value === undefined ? undefined : convertConstant(value, type);
-}
-
-/** The value of field `name` of `owner` or a supertype when it is a constant variable. */
-function memberConstant(ctx: CompileContext, field: ResolvedField, name: string): Constant | undefined {
-  const decl = ctx.classDecls.get(field.owner);
-  if (decl) return fieldConstant(ctx, decl, decl.fields.find(f => f.name === name)!);
-  const value = getKnownClassInfo(field.owner)?.fields[name]?.constant;
-  if (value === undefined) return undefined;
-  return field.type === "boolean" ? value !== 0 : convertConstant(value, field.type);
-}
-
-function fieldConstant(ctx: CompileContext, owner: ClassDecl, field: FieldDecl): Constant | undefined {
-  if (!field.isFinal || !field.initializer) return undefined;
-  if (!fieldConstants.has(field)) {
-    fieldConstants.set(field, null);
-    const scope = { ...classContext(owner, ctx), forwardFields: forwardFields(owner, field) };
-    fieldConstants.set(field, constantVariableValue(scope, field.type, field.initializer) ?? null);
-  }
-  return fieldConstants.get(field) ?? undefined;
-}
-
-/**
- * The value of a final variable of type `type` initialized with `init`: it is
- * a constant variable when its type is primitive or String and `init` is a
- * constant expression (JLS 4.12.4).
- */
-function constantVariableValue(ctx: CompileContext, type: Type, init: Expr): Constant | undefined {
-  if (!isPrimitiveType(type) && type !== "String") return undefined;
-  const value = constantValue(ctx, init);
-  return value === undefined ? undefined : convertConstant(value, type);
-}
-
 /** The fields of `owner` that `field`'s initializer may not use by simple name: itself and those declared after it with the same staticness (JLS 8.3.3). */
 function forwardFields(owner: ClassDecl, field: FieldDecl): Set<string> {
   const fields = owner.fields.slice(owner.fields.indexOf(field));
   return new Set(fields.filter(f => f.isStatic === field.isStatic).map(f => f.name));
-}
-
-function binaryConstant(ctx: CompileContext, op: string, left: Constant, right: Constant, lt: Type, rt: Type): Constant | undefined {
-  if (typeof left === "boolean" && typeof right === "boolean") {
-    switch (op) {
-      case "&&": case "&": return left && right;
-      case "||": case "|": return left || right;
-      case "^": case "!=": return left !== right;
-      case "==": return left === right;
-    }
-    return undefined;
-  }
-  if (typeof left === "string" || typeof right === "string") {
-    if (op !== "+") return undefined;
-    return constantString(left, lt) + constantString(right, rt);
-  }
-  if (typeof left === "boolean" || typeof right === "boolean") return undefined;
-  if (op === "<<" || op === ">>" || op === ">>>") {
-    const type = unaryPromotion(ctx, lt)!;
-    const a = convertConstant(left, type);
-    const n = Number(BigInt.asIntN(32, convertConstant(right, "long") as bigint)) & (type === "long" ? 63 : 31);
-    if (typeof a === "bigint") {
-      if (op === "<<") return BigInt.asIntN(64, a << BigInt(n));
-      if (op === ">>") return a >> BigInt(n);
-      return BigInt.asIntN(64, BigInt.asUintN(64, a) >> BigInt(n));
-    }
-    return op === "<<" ? (a as number) << n : op === ">>" ? (a as number) >> n : ((a as number) >>> n) | 0;
-  }
-  const type = binaryPromotion(ctx, lt, rt)!;
-  const a = convertConstant(left, type) as number | bigint;
-  const b = convertConstant(right, type) as number | bigint;
-  switch (op) {
-    case "<": return a < b;
-    case ">": return a > b;
-    case "<=": return a <= b;
-    case ">=": return a >= b;
-    case "==": return a == b;
-    case "!=": return a != b;
-  }
-  if (typeof a === "bigint" && typeof b === "bigint") {
-    if ((op === "/" || op === "%") && b === 0n) return undefined;
-    switch (op) {
-      case "+": return BigInt.asIntN(64, a + b);
-      case "-": return BigInt.asIntN(64, a - b);
-      case "*": return BigInt.asIntN(64, a * b);
-      case "/": return BigInt.asIntN(64, a / b);
-      case "%": return a % b;
-      case "&": return a & b;
-      case "|": return a | b;
-      case "^": return a ^ b;
-    }
-    return undefined;
-  }
-  const x = a as number, y = b as number;
-  if (type === "int") {
-    if ((op === "/" || op === "%") && y === 0) return undefined;
-    switch (op) {
-      case "+": return (x + y) | 0;
-      case "-": return (x - y) | 0;
-      case "*": return Math.imul(x, y);
-      case "/": return (x / y) | 0;
-      case "%": return x % y;
-      case "&": return x & y;
-      case "|": return x | y;
-      case "^": return x ^ y;
-    }
-    return undefined;
-  }
-  const result = op === "+" ? x + y : op === "-" ? x - y : op === "*" ? x * y : op === "/" ? x / y : op === "%" ? x % y : undefined;
-  return result === undefined ? undefined : convertConstant(result, type);
-}
-
-/** A constant in a string concatenation (JLS 5.1.11); floating-point values are not folded. */
-function constantString(value: Constant, type: Type): string {
-  if (typeof value === "string" || typeof value === "boolean" || typeof value === "bigint") return String(value);
-  if (type === "char") return String.fromCharCode(value);
-  return type === "float" || type === "double" ? floatingString(value, type === "float") : String(value);
-}
-
-/**
- * `value` as Double.toString, or Float.toString with `isFloat`, writes it: of
- * the decimals that round to it, those with the fewest digits, at least two;
- * of them the closest, or of two the one whose last digit is even; plain from
- * 10^-3 up to 10^7 and in scientific notation otherwise, with at least one
- * digit after the point.
- */
-function floatingString(value: number, isFloat: boolean): string {
-  if (Number.isNaN(value)) return "NaN";
-  if (!Number.isFinite(value)) return value > 0 ? "Infinity" : "-Infinity";
-  if (value === 0) return Object.is(value, -0) ? "-0.0" : "0.0";
-  const roundsBack = (d: string, e: number) => {
-    const n = Number(`${d}e${e - d.length + 1}`);
-    return (isFloat ? Math.fround(n) : n) === Math.abs(value);
-  };
-  const exact = exactDecimal(Math.abs(value));
-  let n = 2;
-  let [digits, e] = roundDecimal(exact, n);
-  while (!roundsBack(digits, e)) [digits, e] = roundDecimal(exact, ++n);
-  digits = digits.replace(/0+$/, "") || "0";
-  const sign = value < 0 ? "-" : "";
-  const abs = Math.abs(value);
-  if (abs < 1e-3 || abs >= 1e7) return `${sign}${digits[0]}.${digits.slice(1) || "0"}E${e}`;
-  if (e < 0) return `${sign}0.${"0".repeat(-e - 1)}${digits}`;
-  const whole = digits.slice(0, e + 1).padEnd(e + 1, "0");
-  return `${sign}${whole}.${digits.slice(e + 1) || "0"}`;
-}
-
-/** The exact decimal value of a positive finite double: its digits, and the exponent of the first. */
-function exactDecimal(value: number): { digits: string; exponent: number } {
-  const bits = new DataView(new Float64Array([value]).buffer).getBigUint64(0, true);
-  const biased = Number(bits >> 52n);
-  const fraction = bits & ((1n << 52n) - 1n);
-  const mantissa = biased === 0 ? fraction : fraction | (1n << 52n);
-  const binaryExponent = (biased === 0 ? 1 : biased) - 1075;
-  // mantissa * 2^e is mantissa * 5^-e / 10^-e when e < 0.
-  const digits = binaryExponent >= 0 ? (mantissa << BigInt(binaryExponent)).toString() : (mantissa * 5n ** BigInt(-binaryExponent)).toString();
-  const scale = binaryExponent >= 0 ? 0 : -binaryExponent;
-  const trimmed = digits.replace(/0+$/, "");
-  return { digits: trimmed, exponent: digits.length - 1 - scale };
-}
-
-/** `exact` rounded to `n` significant digits, half to even: its `n` digits, and the exponent of the first. */
-function roundDecimal(exact: { digits: string; exponent: number }, n: number): [string, number] {
-  const head = exact.digits.slice(0, n).padEnd(n, "0");
-  const rest = exact.digits.slice(n);
-  const up = rest.length > 0 && (rest[0] > "5" || (rest[0] === "5" && (/[1-9]/.test(rest.slice(1)) || Number(head[n - 1]) % 2 === 1)));
-  if (!up) return [head, exact.exponent];
-  const rounded = (BigInt(head) + 1n).toString();
-  return rounded.length > n ? [rounded.slice(0, n), exact.exponent + 1] : [rounded, exact.exponent];
-}
-
-/** `value` converted to `type` as a cast would (JLS 5.1.2, 5.1.3); a String stays a String. */
-function convertConstant(value: Constant, type: Type): Constant | undefined {
-  if (type === "String") return typeof value === "string" ? value : undefined;
-  if (type === "boolean") return typeof value === "boolean" ? value : undefined;
-  if (typeof value === "boolean" || typeof value === "string") return undefined;
-  if (type === "long") return typeof value === "bigint" ? value : toLong(value);
-  if (type === "float") return Math.fround(Number(value));
-  if (type === "double") return Number(value);
-  const int = typeof value === "bigint"
-    ? Number(BigInt.asIntN(32, value))
-    : Number.isNaN(value) ? 0 : Math.trunc(Math.min(Math.max(value, -2147483648), 2147483647));
-  return narrowPrimitive(int, type);
-}
-
-/** A floating-point or integer value converted to long (JLS 5.1.3): NaN is 0, and out-of-range values saturate. */
-function toLong(value: number): bigint {
-  if (Number.isNaN(value)) return 0n;
-  if (value >= 9223372036854775807) return 9223372036854775807n;
-  if (value <= -9223372036854775808) return -9223372036854775808n;
-  return BigInt(Math.trunc(value));
-}
-
-/** An int value narrowed to byte, short, char or kept as int (JLS 5.1.3). */
-function narrowPrimitive(value: number, type: Type): number {
-  switch (type) {
-    case "byte": return (value << 24) >> 24;
-    case "short": return (value << 16) >> 16;
-    case "char": return value & 0xffff;
-    default: return value | 0;
-  }
 }
 
 /** A lambda or method reference argument. */
@@ -2161,7 +1905,7 @@ function isAssignableTo(ctx: CompileContext, target: Type, expr: Expr): boolean 
   const narrowed = isPrimitiveType(target) ? target : unboxedType(ctx, target);
   if (narrowed !== "byte" && narrowed !== "short" && narrowed !== "char") return false;
   if (type !== "byte" && type !== "short" && type !== "char" && type !== "int") return false;
-  const value = constantValue(ctx, expr);
+  const value = constantOf(expr)?.value;
   return typeof value === "number" && narrowPrimitive(value, narrowed) === value;
 }
 
@@ -2444,7 +2188,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
 function emitValue(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, expectedType?: Type): Type {
   // A constant expression compiles to its value, a String one to an interned string (JLS 13.1, 15.29).
   const folds = ["ident", "fieldAccess", "binary", "unary", "ternary", "cast"].includes(expr.kind);
-  const constant = folds ? constantValue(ctx, expr) : undefined;
+  const constant = folds ? constantOf(expr)?.value : undefined;
   if (constant !== undefined) {
     const type = inferType(ctx, expr);
     emitConstant(ctx, emitter, constant, type);
@@ -2894,7 +2638,7 @@ function compileAssign(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr
   if (!isCastable(ctx, type, resultType) || (resultType === "String" && !isStringType(ctx, type) && !isSubtypeOf(ctx, type, "String"))) {
     throw new Error(`Type mismatch for ${variable.label}: cannot convert ${typeToDescriptor(resultType)} to ${typeToDescriptor(type)}`);
   }
-  const constant = constantValue(ctx, expr.value);
+  const constant = constantOf(expr.value)?.value;
   const local = variable.local;
   if (local && type === "int" && (expr.op === "+" || expr.op === "-") && typeof constant === "number"
     && isIntegral(valueType) && Math.abs(constant) <= 127) {
@@ -3309,7 +3053,7 @@ function caseConstant(ctx: CompileContext, selectorType: Type, expr: Expr): Cons
   if (!type || !isAssignableTo(ctx, type, expr)) {
     throw new Error(`Constant label of type ${typeToDescriptor(inferType(ctx, expr))} is not compatible with switch selector type ${typeToDescriptor(selectorType)}`);
   }
-  const value = constantValue(ctx, expr);
+  const value = constantOf(expr)?.value;
   if (value === undefined) throw new Error("Constant expression required for a case label");
   return convertConstant(value, type)!;
 }
@@ -3329,7 +3073,7 @@ function checkSwitch(ctx: CompileContext, selectorType: Type, cases: SwitchCase[
   for (const c of cases) {
     if (c.guard && !c.labels.some(l => l.kind === "pattern")) throw new Error("A guard requires a pattern case label");
     // A guard that is the constant true does not guard; one that is the constant false is an error (JLS 14.11.1).
-    const guardValue = c.guard && constantValue(ctx, c.guard);
+    const guardValue = c.guard && constantOf(c.guard)?.value;
     if (guardValue === false) throw new Error("A case label guard must not be the constant false");
     const guarded = c.guard !== undefined && guardValue !== true;
     for (const l of c.labels) {
@@ -3504,7 +3248,6 @@ function compileSwitch(ctx: CompileContext, emitter: BytecodeEmitter, selector: 
           } else {
             if (c.expr) compileForEffect(ctx, emitter, c.expr);
             for (const s of c.stmts ?? []) compileStmt(ctx, emitter, s);
-            if (result && !c.isGroup && emitter.alive) throw new Error("switch rule completes without providing a value");
           }
           if (c.isGroup && !c.expr) {
             fallsThrough = emitter.alive;
@@ -3516,7 +3259,6 @@ function compileSwitch(ctx: CompileContext, emitter: BytecodeEmitter, selector: 
           emitter.patchBranch(next, emitter.pc);
         });
       }
-      if (defaultPc >= 0 || throwsUnmatched) exhaustiveSwitches.add(cases);
       if (defaultPc >= 0) {
         emitter.patchBranch(emitter.emitBranch(0xa7), defaultPc);
       } else if (throwsUnmatched) {
@@ -3526,7 +3268,6 @@ function compileSwitch(ctx: CompileContext, emitter: BytecodeEmitter, selector: 
         emitter.emitInvoke(0xb7, ctx.cp.addMethodref("java/lang/MatchException", "<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V"));
         emitter.emitAthrow();
       }
-      if (result && fallsThrough) throw new Error("switch expression completes without providing a value");
       target.breaks.push(fallThrough);
     }, result === undefined, result);
   });
@@ -3596,8 +3337,7 @@ const IF_ZERO: Record<string, number> = { "==": 0x99, "!=": 0x9a, "<": 0x9b, ">=
 function emitCondJump(ctx: CompileContext, emitter: BytecodeEmitter, cond: Expr, when: boolean, constant = true): number[] {
   const type = inferType(ctx, cond);
   if (!isBooleanType(ctx, type)) throw new Error(`Incompatible types: ${typeToDescriptor(type)} cannot be converted to boolean`);
-  const folded = constantValue(ctx, cond);
-  if (typeof folded === "boolean") conditionConstants.set(cond, folded);
+  const folded = constantOf(cond)?.value;
   const value = constant ? folded : undefined;
   if (value === !when) return [];
   if (value === when) return [emitter.emitBranch(0xa7)];
@@ -3657,7 +3397,7 @@ function emitComparison(ctx: CompileContext, emitter: BytecodeEmitter, cond: Exp
   }
   const type = binaryPromotion(ctx, left, right) ?? "boolean";
   compileExpr(ctx, emitter, cond.left, type);
-  if ((type === "int" || type === "boolean") && constantValue(ctx, cond.right) === 0 && cond.right.kind !== "boolLit") {
+  if ((type === "int" || type === "boolean") && constantOf(cond.right)?.value === 0 && cond.right.kind !== "boolLit") {
     return emitter.emitBranch(IF_ZERO[op]);
   }
   compileExpr(ctx, emitter, cond.right, type);
@@ -3819,8 +3559,6 @@ function compileForEffect(ctx: CompileContext, emitter: BytecodeEmitter, expr: E
 }
 
 function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, label?: string): void {
-  // Code generation leaves out what cannot run, as JLS 14.22 decides it.
-  if (!emitter.alive) throw new Error("Unreachable statement");
   if (label !== undefined && !["while", "for", "doWhile", "forEach", "switch"].includes(stmt.kind)) {
     withJumpTarget(ctx, emitter, label, false, () => compileStmt(ctx, emitter, stmt), false);
     return;
@@ -3834,6 +3572,7 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
       }
       const type = stmt.type ?? inferType(ctx, stmt.init!);
       if (stmt.init) checkAssignable(ctx, type, stmt.init, `local '${stmt.name}'`);
+      if (resourceDecls.has(stmt)) checkResource(ctx, stmt, type);
       // The variable is in scope in its own initializer, where it is not yet assigned (JLS 6.3, 16).
       const local = declareLocal(ctx, sym, type);
       if (stmt.init) {
@@ -4183,12 +3922,27 @@ function compileMethod(classCtx: CompileContext, method: MethodDecl): CompiledCo
       throw new Error(`Unhandled checked exception ${ex.replace(/\//g, ".")} in ${where}: it must be caught or declared to be thrown`);
     }
   }
-  for (const stmt of method.body) compileStmt(ctx, emitter, stmt);
-  if (emitter.alive) {
-    if (method.returnType !== "void") throw new Error(`Missing return statement in ${classCtx.className.replace(/\//g, ".")}.${method.name}`);
-    emitter.emitReturn("void");
+  if (method.returnType !== "void" && canCompleteNormally(method.body)) {
+    throw new Error(`Missing return statement in ${classCtx.className.replace(/\//g, ".")}.${method.name}`);
   }
+  for (const stmt of method.body) compileStmt(ctx, emitter, stmt);
+  if (emitter.alive) emitter.emitReturn("void");
   return { code: emitter.code, exceptionTable: emitter.exceptionTable };
+}
+
+/** A resource of a try-with-resources statement is AutoCloseable, and a field written as one is final (JLS 14.20.3). */
+function checkResource(ctx: CompileContext, decl: VarDecl, type: Type): void {
+  if (!isSubtypeOf(ctx, { className: "java/lang/AutoCloseable" }, type)) {
+    throw new Error(`Incompatible types: try-with-resources not applicable to variable type ${typeToDescriptor(type)}`);
+  }
+  const ref = resourceReferences.has(decl) ? decl.init! : undefined;
+  if (!ref || symOf.has(ref)) return;
+  const field = ref.kind === "ident" ? resolveName(ctx, ref.name, ref) : ref.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, ref.object, ref.field) : undefined;
+  if (!field || "slot" in field) return;
+  const declared = ctx.classDecls.get(field.field.owner)?.fields.find(f => f.name === field.name);
+  if (!(declared ? declared.isFinal : getKnownClassInfo(field.field.owner)?.fields[field.name]?.isFinal)) {
+    throw new Error(`Field ${field.name} used as a try-with-resources resource must be final`);
+  }
 }
 
 function isConstructorCall(s: Stmt): boolean {
@@ -4309,10 +4063,9 @@ export function compileToClassFiles(source: string, implicitClassName?: string):
   const tops = parseAll(lex(source), implicitClassName);
   lowerUnit(tops);
   const decls = bindUnit(tops);
+  checkFlow(decls);
   const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls) };
-  const classFiles = decls.map(decl => ({ name: decl.name, bytes: generateClassFile(decl, unit) }));
-  checkEffectivelyFinal();
-  return classFiles;
+  return decls.map(decl => ({ name: decl.name, bytes: generateClassFile(decl, unit) }));
 }
 
 /** Compile a compilation unit: one class file, or for several a bundle of length-prefixed class files. */
@@ -4384,7 +4137,6 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): Uint8Array {
     method(flags, m.name, descriptor, attributes);
     queue.push(...generatedMethods.splice(0).map(g => (ctx.allMethods.push(g), g)));
   }
-  checkClassFlow(decl, queue);
   if (decl.kind !== "interface" && decl.kind !== "annotation") {
     for (const bridge of bridgeMethods(ctx, decl)) {
       const b = emitBridge(ctx, cp, bridge);

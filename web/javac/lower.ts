@@ -18,6 +18,12 @@ const assignField = (name: string, value: Expr): Stmt => ({ kind: "exprStmt", ex
 /** The creations of enum constants, the only instances an enum class has (JLS 8.9). */
 export const enumConstantCreations = new WeakSet<Expr>();
 
+/** The declarations of resources, whose type must be AutoCloseable (JLS 14.20.3). */
+export const resourceDecls = new WeakSet<VarDecl>();
+
+/** Those of them that stand for a resource written as a variable, which must be final or effectively final (JLS 14.20.3). */
+export const resourceReferences = new WeakSet<VarDecl>();
+
 /** The binary names of the classes `decls` declare, nested ones included, each before the ones it contains. */
 function allClasses(decls: ClassDecl[]): ClassDecl[] {
   return decls.flatMap(d => [d, ...allClasses(d.nestedClasses)]);
@@ -26,9 +32,9 @@ function allClasses(decls: ClassDecl[]): ClassDecl[] {
 /** Add the implicitly declared members to every class of a compilation unit. */
 export function lowerUnit(tops: ClassDecl[]): void {
   for (const decl of allClasses(tops)) {
-    if (decl.kind === "record") lowerRecord(decl);
     if (decl.kind === "enum") lowerEnum(decl);
-    if (decl.kind !== "interface" && decl.kind !== "annotation" && decl.simpleName !== ""
+    // A record's canonical constructor is its default one, added once the types of its members are known.
+    if (decl.kind !== "interface" && decl.kind !== "annotation" && decl.kind !== "record" && decl.simpleName !== ""
       && !decl.methods.some(m => m.name === "<init>")) {
       // The default constructor has the access of its class (JLS 8.8.9); an enum's is private (JLS 8.9.2).
       decl.methods.unshift({ name: "<init>", returnType: "void", params: [], body: [], isStatic: false, ...accessOf(decl) });
@@ -44,14 +50,22 @@ function accessOf(decl: ClassDecl): Pick<MethodDecl, "isPublic" | "isProtected" 
     : decl.access === "private" ? { isPrivate: true } : {};
 }
 
-/** A record's fields, canonical constructor, accessors, and equals, hashCode and toString (JLS 8.10.3). */
-function lowerRecord(decl: ClassDecl): void {
+/**
+ * A record's fields, canonical constructor, accessors, and equals, hashCode
+ * and toString (JLS 8.10.3), each unless the record declares it. Whether it
+ * does depends on the types of what it declares, so this runs once they are
+ * resolved, and what it adds has resolved types.
+ */
+export function lowerRecord(decl: ClassDecl): void {
   const components = decl.recordComponents ?? [];
   const copy = (): ParamDecl[] => components.map(c => ({ name: c.name, type: c.type }));
   const assignAll = (): Stmt[] => components.map(c => assignField(c.name, ident(c.name)));
   decl.fields.unshift(...components.map((c): FieldDecl => ({ name: c.name, type: c.type, isStatic: false, isPrivate: true, isFinal: true })));
   const sameParams = (m: MethodDecl) => m.params.length === components.length
     && m.params.every((p, i) => JSON.stringify(p.type) === JSON.stringify(components[i].type));
+  /** Whether the record declares an instance method with this signature, which it would otherwise inherit (JLS 8.4.2). */
+  const declares = (name: string, params: Type[]) => decl.methods.some(m => m.name === name && !m.isStatic
+    && m.params.length === params.length && m.params.every((p, i) => JSON.stringify(p.type) === JSON.stringify(params[i])));
   const compact = decl.methods.find(m => m.isCompactConstructor);
   if (compact) {
     compact.params = copy();
@@ -63,9 +77,8 @@ function lowerRecord(decl: ClassDecl): void {
     if (decl.methods.some(m => m.name === c.name && m.params.length === 0)) continue;
     decl.methods.push({ name: c.name, returnType: c.type, params: [], body: [{ kind: "return", value: field(c.name) }], isStatic: false, isPublic: true });
   }
-  const declares = (name: string, params: number) => decl.methods.some(m => m.name === name && m.params.length === params && !m.isStatic);
   const OBJECT: Type = { className: "java/lang/Object" };
-  if (!declares("toString", 0)) {
+  if (!declares("toString", [])) {
     // `R[x=1, y=2]`, as java.lang.runtime.ObjectMethods writes it.
     let value: Expr = { kind: "stringLit", value: `${decl.simpleName}[` };
     components.forEach((c, i) => {
@@ -73,9 +86,9 @@ function lowerRecord(decl: ClassDecl): void {
       value = { kind: "binary", op: "+", left: value, right: field(c.name) };
     });
     value = { kind: "binary", op: "+", left: value, right: { kind: "stringLit", value: "]" } };
-    decl.methods.push({ name: "toString", returnType: { className: "java.lang.String" }, params: [], body: [{ kind: "return", value }], isStatic: false, isPublic: true });
+    decl.methods.push({ name: "toString", returnType: "String", params: [], body: [{ kind: "return", value }], isStatic: false, isPublic: true });
   }
-  if (!declares("hashCode", 0)) {
+  if (!declares("hashCode", [])) {
     // 31 * h + the hash code of each component, in order, as ObjectMethods computes it.
     let value: Expr = { kind: "intLit", value: 0 };
     for (const c of components) {
@@ -84,7 +97,7 @@ function lowerRecord(decl: ClassDecl): void {
     }
     decl.methods.push({ name: "hashCode", returnType: "int", params: [], body: [{ kind: "return", value }], isStatic: false, isPublic: true });
   }
-  if (!declares("equals", 1)) {
+  if (!declares("equals", [OBJECT])) {
     // Components compare by ==, by Float.compare or Double.compare, or by Objects.equals.
     const other = (name: string): Expr => ({ kind: "fieldAccess", object: ident("$that"), field: name });
     let value: Expr = { kind: "instanceof", expr: ident("$o"), pattern: { kind: "type", type: { className: decl.name }, name: "$that" } };
@@ -173,6 +186,11 @@ function lowerStatements(top: ClassDecl): void {
     let asserts = false;
     const rewrite = (n: Node) => forEachNode(n, s => {
       if (s.kind === "tryCatch" && s.resources.length > 0) {
+        for (const r of s.resources) {
+          if (r.kind !== "varDecl" && r.kind !== "ident" && r.kind !== "fieldAccess") {
+            throw new Error("A try-with-resources resource must be a variable declaration or a variable");
+          }
+        }
         replaceNode(s, tryWithResources(s));
       } else if (s.kind === "assert") {
         asserts = true;
@@ -221,6 +239,8 @@ function tryWithResources(s: Stmt & { kind: "tryCatch" }): Stmt {
 function closing(resource: VarDecl | Expr, body: Stmt[]): Stmt {
   const n = resourceCount++;
   const decl: VarDecl = resource.kind === "varDecl" ? { ...resource, isFinal: true } : { kind: "varDecl", name: `#resource${n}`, init: resource, isFinal: true };
+  resourceDecls.add(decl);
+  if (resource.kind !== "varDecl") resourceReferences.add(decl);
   const primary = `#primary${n}`;
   const thrown = `#t${n}`;
   const suppressed = `#s${n}`;
