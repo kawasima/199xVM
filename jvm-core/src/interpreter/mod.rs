@@ -610,18 +610,14 @@ pub(in crate::interpreter) fn builtin_loader_named(name: &str) -> Option<LoaderI
 
 /// The time a JAR entry was last modified, in milliseconds since the epoch,
 /// as `ZipEntry.getTime` gives it: the modification time of its extended
-/// timestamp field if it has one, else its MS-DOS date and time, which
-/// `ZipEntry` reads in the default time zone, UTC in this VM. 0 when the
-/// entry has neither.
-fn jar_entry_time(file: &zip::read::ZipFile<'_>) -> i64 {
-    let extended = file.extra_data_fields().find_map(|field| match field {
-        zip::extra_fields::ExtraField::ExtendedTimestamp(timestamp) => timestamp.mod_time(),
-        _ => None,
-    });
+/// timestamp field (`extended`, in seconds) if it has one, else its MS-DOS
+/// date and time, which `ZipEntry` reads in the default time zone, UTC in
+/// this VM. 0 when the entry has neither.
+fn jar_entry_time(extended: Option<u32>, dos: Option<zip::DateTime>) -> i64 {
     if let Some(seconds) = extended {
         return i64::from(seconds) * 1000;
     }
-    let Some(time) = file.last_modified() else {
+    let Some(time) = dos else {
         return 0;
     };
     // Days from 1970-01-01 to the date in the proleptic Gregorian calendar
@@ -1328,7 +1324,11 @@ impl Vm {
     pub fn resource_attributes(&mut self, loader: LoaderId, jar: usize, name: &str) -> Option<(u64, i64)> {
         let entry = self.resource_entry(loader, jar, name)?;
         let file = self.jar_archives[entry.jar_id].by_index_raw(entry.entry_index).ok()?;
-        Some((file.size(), jar_entry_time(&file)))
+        let extended = file.extra_data_fields().find_map(|field| match field {
+            zip::extra_fields::ExtraField::ExtendedTimestamp(timestamp) => timestamp.mod_time(),
+            _ => None,
+        });
+        Some((file.size(), jar_entry_time(extended, file.last_modified())))
     }
 
     /// Parse the class file of `class_id` if it is still pending. A class
