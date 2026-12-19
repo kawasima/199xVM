@@ -2533,6 +2533,16 @@ impl Vm {
 
     // ------------------------------------------------------------------
 
+    /// Initialize `java.lang.System` before a program starts, as the JVM does
+    /// when it is created (HotSpot's `create_vm` runs `System.initPhase1`).
+    /// JDK classes such as `StaticProperty` and `Locale` read what System
+    /// sets up, so System must not first be initialized from inside one of
+    /// their initializers.
+    pub(in crate::interpreter) fn initialize_system(&mut self) -> Result<(), String> {
+        let system = self.core_class_id("java/lang/System")?;
+        self.ensure_class_init(system)
+    }
+
     /// Initialize a class or interface (JVMS §5.5). <clinit> runs to completion
     /// on the current thread, so "being initialized" is only ever seen by a
     /// recursive request from that same thread, which returns at once.

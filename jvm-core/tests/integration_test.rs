@@ -1839,3 +1839,13 @@ fn normalizer_composes_and_decomposes() {
          1d15e: NFD=1d157 1d165- NFC=1d157 1d165- NFKD=1d157 1d165- NFKC=1d157 1d165-\n"
     );
 }
+
+// Expected values from JDK 25.
+#[test]
+fn object_clone_copies_only_cloneable_instances() {
+    let result = run_jar_test("ObjectCloneTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "1,5,2,true {a=b}{a=b, c=d} 19 java.lang.CloneNotSupportedException: ObjectCloneTest$Plain"
+    );
+}

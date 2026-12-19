@@ -342,6 +342,14 @@ impl super::Vm {
                         ("java.class.path", ""),
                         ("user.dir", "/"),
                         ("user.home", "/"),
+                        ("user.name", "user"),
+                        ("java.home", "/"),
+                        ("java.io.tmpdir", "/tmp"),
+                        ("native.encoding", "UTF-8"),
+                        ("sun.jnu.encoding", "UTF-8"),
+                        // The host environment the VM reports: an en_US locale.
+                        ("user.language", "en"),
+                        ("user.country", "US"),
                     ];
                     for (key, val) in sys_props {
                         let k = self.intern_string(key);

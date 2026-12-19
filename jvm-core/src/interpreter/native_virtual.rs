@@ -222,6 +222,15 @@ impl super::Vm {
         }
     }
 
+    /// Whether the class of `this` implements Cloneable.
+    fn is_cloneable(&mut self, this: &JRef) -> bool {
+        let cloneable = self.core_class_id("java/lang/Cloneable").ok();
+        match (self.object_class_id(this), cloneable) {
+            (Some(class_id), Some(cloneable)) => self.is_subtype_of(class_id, cloneable),
+            _ => false,
+        }
+    }
+
     /// Whether `this` is a class loader: its class is ClassLoader or extends it.
     fn is_classloader(&mut self, this: &JRef) -> bool {
         let classloader = self.core_class_id("java/lang/ClassLoader").ok();
@@ -1257,7 +1266,18 @@ impl super::Vm {
                     Some(JValue::Ref(Some(Rc::clone(this))))
                 }
             }
-            (c, "clone") if c == "java/lang/Object" || c.starts_with('[') => {
+            (c, "clone") if _class_name == "java/lang/Object" || c.starts_with('[') => {
+                // Object.clone, reached for any object through super.clone():
+                // per its specification, only an instance of a class that
+                // implements Cloneable (arrays do) may be cloned.
+                if !c.starts_with('[') && !self.is_cloneable(this) {
+                    let exc = self.new_vm_exception_message(
+                        "java/lang/CloneNotSupportedException",
+                        c.replace('/', "."),
+                    );
+                    *self.pending_exception_mut() = Some(exc);
+                    return Some(JValue::Void);
+                }
                 let src = this.borrow();
                 let fields = src.fields.clone();
                 let native = match &src.native {
