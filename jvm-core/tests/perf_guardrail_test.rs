@@ -39,22 +39,22 @@ fn utf16_perf_guardrails() {
     let bundle = bench_bundle();
     const ITERS: usize = 6;
 
-    black_box(run_bench_class(&bundle, "BenchStringUtf16Ascii"));
-    black_box(run_bench_class(&bundle, "BenchStringUtf16Cjk"));
-    black_box(run_bench_class(&bundle, "BenchStringUtf16Emoji"));
-    black_box(run_bench_class(&bundle, "BenchRegexFindAscii"));
-    black_box(run_bench_class(&bundle, "BenchRegexFindCjk"));
-    black_box(run_bench_class(&bundle, "BenchRegexFindEmoji"));
-    black_box(run_bench_class(&bundle, "BenchRegexFindEmptyEmoji"));
+    black_box(run_bench_class(bundle, "BenchStringUtf16Ascii"));
+    black_box(run_bench_class(bundle, "BenchStringUtf16Cjk"));
+    black_box(run_bench_class(bundle, "BenchStringUtf16Emoji"));
+    black_box(run_bench_class(bundle, "BenchRegexFindAscii"));
+    black_box(run_bench_class(bundle, "BenchRegexFindCjk"));
+    black_box(run_bench_class(bundle, "BenchRegexFindEmoji"));
+    black_box(run_bench_class(bundle, "BenchRegexFindEmptyEmoji"));
 
-    let string_ascii = measure(&bundle, "BenchStringUtf16Ascii", ITERS);
-    let string_cjk = measure(&bundle, "BenchStringUtf16Cjk", ITERS);
-    let string_emoji = measure(&bundle, "BenchStringUtf16Emoji", ITERS);
-    let regex_ascii = measure(&bundle, "BenchRegexFindAscii", ITERS);
-    let regex_cjk = measure(&bundle, "BenchRegexFindCjk", ITERS);
-    let regex_emoji = measure(&bundle, "BenchRegexFindEmoji", ITERS);
+    let string_ascii = measure(bundle, "BenchStringUtf16Ascii", ITERS);
+    let string_cjk = measure(bundle, "BenchStringUtf16Cjk", ITERS);
+    let string_emoji = measure(bundle, "BenchStringUtf16Emoji", ITERS);
+    let regex_ascii = measure(bundle, "BenchRegexFindAscii", ITERS);
+    let regex_cjk = measure(bundle, "BenchRegexFindCjk", ITERS);
+    let regex_emoji = measure(bundle, "BenchRegexFindEmoji", ITERS);
 
-    black_box(measure(&bundle, "BenchRegexFindEmptyEmoji", ITERS));
+    black_box(measure(bundle, "BenchRegexFindEmptyEmoji", ITERS));
 
     assert_ratio("string_utf16_cjk / string_utf16_ascii", string_cjk, string_ascii, 6.0);
     assert_ratio(

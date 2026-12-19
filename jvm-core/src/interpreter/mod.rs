@@ -533,7 +533,7 @@ pub struct Vm {
     /// method, by the resolved method's identity. Each entry holds the
     /// resolved method too, so its address names no other method while the
     /// entry exists.
-    selections: FxHashMap<(ClassId, *const Method), (Rc<Method>, Rc<Method>)>,
+    selections: FxHashMap<(ClassId, *const Method), Selection>,
     /// Every superclass and superinterface of a class, built on its first
     /// subtype check.
     supertypes: HashMap<ClassId, Rc<HashSet<ClassId>>>,
@@ -607,6 +607,9 @@ pub(in crate::interpreter) fn builtin_loader_named(name: &str) -> Option<LoaderI
         _ => None,
     }
 }
+
+/// A method selection: the resolved method, then the method selected for it.
+type Selection = (Rc<Method>, Rc<Method>);
 
 /// The time a JAR entry was last modified, in milliseconds since the epoch,
 /// as `ZipEntry.getTime` gives it: the modification time of its extended

@@ -2023,9 +2023,7 @@ fn hijrah_chronology_reads_its_configuration_resource() {
     let result = run_jar_test("HijrahDateTest", "run", "()Ljava/lang/String;");
     assert_eq!(
         result,
-        concat!(
-            "Hijrah-umalqura AH 1448-07-10|30|355|187|2026-02-18|Hijrah-umalqura islamic-umalqura|1300 - 1600|Hijrah-umalqura AH 1448-10-10|AH 1448 Rajab 10",
-        )
+        "Hijrah-umalqura AH 1448-07-10|30|355|187|2026-02-18|Hijrah-umalqura islamic-umalqura|1300 - 1600|Hijrah-umalqura AH 1448-10-10|AH 1448 Rajab 10"
     );
 }
 
