@@ -3,7 +3,7 @@
 // Each is added as the declaration a programmer would write, so that the
 // passes after this one see no difference between them and written ones.
 
-import type { ClassDecl, Expr, FieldDecl, MethodDecl, ParamDecl, Stmt, Type, VarDecl } from "./ast.js";
+import type { ClassDecl, Expr, FieldDecl, MethodDecl, Stmt, Type, VarDecl } from "./ast.js";
 import { containsNode, forEachNode, replaceNode, type Node } from "./tree.js";
 import { erasure, identicalTypes } from "./generics.js";
 

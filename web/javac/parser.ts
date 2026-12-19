@@ -4,6 +4,7 @@ import type {
   NonEmptyArray, ParamDecl, Pattern, StaticImport, Stmt, SwitchCase, SwitchLabel, Type, TypeArg, TypeParam, VarDecl,
 } from "./ast.js";
 import { roundToBinary } from "./constants.js";
+import { typeVariable } from "./generics.js";
 import { hasKnownMethodOwnerPrefix } from "./method-registry.js";
 import { importedTypeName } from "./type-names.js";
 
@@ -132,12 +133,12 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     return name;
   }
 
-  // Type variables in scope (JLS 6.3): innermost scope last, name → erasure.
-  const typeVarScopes: Map<string, string>[] = [];
-  function lookupTypeVar(name: string): string | undefined {
+  // Type parameters in scope (JLS 6.3), innermost scope last: a name denotes the type variable its declaration declares.
+  const typeVarScopes: Map<string, TypeParam>[] = [];
+  function lookupTypeVar(name: string): TypeParam | undefined {
     for (let i = typeVarScopes.length - 1; i >= 0; i--) {
-      const erasure = typeVarScopes[i].get(name);
-      if (erasure !== undefined) return erasure;
+      const p = typeVarScopes[i].get(name);
+      if (p) return p;
     }
     return undefined;
   }
@@ -157,20 +158,17 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   function parseTypeParams(): TypeParam[] | undefined {
     if (!at(TokenKind.Lt)) return undefined;
     advance();
-    const scope = new Map<string, string>();
+    const scope = new Map<string, TypeParam>();
     typeVarScopes.push(scope);
     const params: TypeParam[] = [];
     do {
       while (at(TokenKind.At)) skipAnnotation();
-      const name = ident();
-      scope.set(name, "java/lang/Object");
-      const bounds: Type[] = [];
+      const param: TypeParam = { name: ident(), bounds: [] };
+      scope.set(param.name, param);
       if (match(TokenKind.KwExtends)) {
-        do { bounds.push(parseClassType()); } while (match(TokenKind.BitAnd));
+        do { param.bounds.push(parseClassType()); } while (match(TokenKind.BitAnd));
       }
-      const bound = bounds[0];
-      if (bound && typeof bound === "object" && "className" in bound) scope.set(name, bound.className);
-      params.push({ name, bounds });
+      params.push(param);
     } while (match(TokenKind.Comma));
     expectCloseAngle();
     return params;
@@ -270,8 +268,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       name += "." + ident();
       typeArgs = parseTypeArgs() ?? typeArgs;
     }
-    const varErasure = name.includes(".") || typeArgs ? undefined : lookupTypeVar(name);
-    if (varErasure !== undefined) return { className: varErasure, typeVar: name };
+    const param = name.includes(".") || typeArgs ? undefined : lookupTypeVar(name);
+    if (param) return typeVariable(param);
     return typeArgs ? { className: name, typeArgs } : { className: name };
   }
   function intersection(types: Type[]): ClassType {
@@ -1306,7 +1304,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     const type = parseNonArrayType();
     if (!outer && at(TokenKind.LBracket)) return parseArrayCreation(type, newTok);
     if (typeof type !== "object" || !("className" in type) || type.typeVar) {
-      fail(`Cannot instantiate ${typeof type === "string" ? type : "typeVar" in type ? type.typeVar : "an array"}`, newTok);
+      fail(`Cannot instantiate ${typeof type === "string" ? type : "typeVar" in type ? type.typeVar!.name : "an array"}`, newTok);
     }
     const args = parseArgs();
     const body = at(TokenKind.LBrace) ? parseAnonymousBody(type.className) : undefined;

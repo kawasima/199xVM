@@ -44,8 +44,8 @@ export interface Frame {
 export const symOf = new WeakMap<object, LocalSym>();
 /** The binary name of the class a name in an expression names, such as `Math` in `Math.abs(x)` (JLS 6.5.2). */
 export const typeNameOf = new WeakMap<Expr, string>();
-/** The parameterized types written in each class, its members and their bodies (JLS 4.5). */
-export const parameterizedTypesOf = new WeakMap<ClassDecl, ClassType[]>();
+/** The parameterized and intersection types written in each class, its members and their bodies (JLS 4.5, 4.9). */
+export const writtenTypesOf = new WeakMap<ClassDecl, ClassType[]>();
 /** The local variables a lambda body or a local class uses from around it, in the order of first use. */
 export const capturesOf = new WeakMap<object, LocalSym[]>();
 /** Variables that must be final or effectively final where they are used, with why (JLS 6.5.6.1, 14.11.1, 14.20.3). */
@@ -204,25 +204,17 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       resolvedParams.add(p);
     }
   };
-  const typeParam = (scope: Scope | undefined, name: string): TypeParam | undefined => {
-    for (let s = scope; s; s = s.parent) {
-      const p = s.typeParams?.find(p => p.name === name);
-      if (p) return p;
-    }
-    return undefined;
-  };
-
   function resolveType<T extends Type>(scope: Scope | undefined, t: T): T;
   function resolveType(scope: Scope | undefined, t: Type): Type {
     const r = resolveWrittenType(scope, t);
     if (typeof r === "object" && "className" in r) written(scope, r);
     return r;
   }
-  /** Note a parameterized type written in a class, checked once the bounds of its class's type parameters are known. */
+  /** Note a parameterized or intersection type written in a class, checked with the class's declaration (JLS 4.5, 4.9). */
   const written = (scope: Scope | undefined, t: ClassType): void => {
     let s = scope;
     while (s && !s.cls) s = s.parent;
-    if (t.typeArgs?.length && s?.cls) parameterizedTypesOf.set(s.cls, [...parameterizedTypesOf.get(s.cls) ?? [], t]);
+    if ((t.typeArgs?.length || t.bounds) && !t.typeVar && s?.cls) writtenTypesOf.set(s.cls, [...writtenTypesOf.get(s.cls) ?? [], t]);
   };
   function resolveWrittenType(scope: Scope | undefined, t: Type): Type {
     if (typeof t !== "object") return t;
@@ -231,8 +223,9 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       const bounds = t.bounds.map(b => resolveClassType(scope, b));
       return { className: bounds[0].className, bounds };
     }
-    const param = t.typeVar ? typeParam(scope, t.typeVar) : undefined;
-    if (param && resolvedParams.has(param)) return typeVariable(param);
+    // A type variable's erasure is known once its bounds are resolved; a bound that names its own
+    // or a later type parameter (JLS 4.4) sees the erasure it had when parsed.
+    if (t.typeVar && resolvedParams.has(t.typeVar)) return typeVariable(t.typeVar);
     const className = resolveClassName(scope, t.className);
     if (className === "java/lang/String" && !t.typeArgs && !t.typeVar) return "String";
     if (!t.typeArgs) return { ...t, className };
