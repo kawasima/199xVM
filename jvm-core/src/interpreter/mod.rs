@@ -2617,6 +2617,7 @@ impl Vm {
             None => {}
         }
         self.set_class_init(class_id, ClassInit::InProgress);
+        self.initialize_constant_fields(class_id);
         // Step 7: a class initializes its superclass, then the superinterfaces
         // that declare default methods. An interface initializes neither.
         for supertype in self.supertypes_initialized_first(class_id) {
@@ -2651,6 +2652,37 @@ impl Vm {
         }
         self.set_class_init(class_id, ClassInit::Done);
         Ok(())
+    }
+
+    /// Step 6: each static field with a ConstantValue attribute takes its
+    /// value (JVMS 4.7.2) before any initializer runs.
+    fn initialize_constant_fields(&mut self, class_id: ClassId) {
+        let Some(class) = self.get_class_by_id(class_id) else { return };
+        let cp = &class.constant_pool;
+        let constants: Vec<(String, Result<JValue, JavaStringValue>)> = class
+            .fields
+            .iter()
+            .filter(|field| field.access_flags & ACC_STATIC != 0)
+            .filter_map(|field| {
+                let index = field.attributes.iter().find_map(|attribute| match attribute {
+                    class_file::Attribute::ConstantValue { constantvalue_index } => Some(*constantvalue_index),
+                    _ => None,
+                })?;
+                let value = match cp.entry(index) {
+                    ConstantPoolEntry::Integer(v) => Ok(JValue::Int(*v)),
+                    ConstantPoolEntry::Float(v) => Ok(JValue::Float(*v)),
+                    ConstantPoolEntry::Long(v) => Ok(JValue::Long(*v)),
+                    ConstantPoolEntry::Double(v) => Ok(JValue::Double(*v)),
+                    ConstantPoolEntry::String { string_index } => Err(cp.string_value(*string_index)),
+                    _ => return None,
+                };
+                Some((cp.utf8(field.name_index).to_owned(), value))
+            })
+            .collect();
+        for (name, value) in constants {
+            let value = value.unwrap_or_else(|string| JValue::Ref(Some(self.intern_string_value(string))));
+            self.set_static_field(class_id, &name, value);
+        }
     }
 
     fn set_class_init(&mut self, class_id: ClassId, init: ClassInit) {

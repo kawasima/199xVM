@@ -841,6 +841,13 @@ fn class_initialization_follows_jvms_5_5() {
 }
 
 #[test]
+fn static_fields_take_their_constant_values_before_clinit() {
+    let result = run_jar_test("ConstantValueTest", "run", "()Ljava/lang/String;");
+    // Same output as JDK 25 on the host.
+    assert_eq!(result, "42,1099511627776,NaN,-0.0,\u{e9}t\u{e9},x,true,42");
+}
+
+#[test]
 fn clinit_failure_after_static_read_during_init_throws_ncdfe() {
     // A getstatic that ran while <clinit> was in progress must not remember
     // the owner as initialized once that <clinit> fails.

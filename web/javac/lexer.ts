@@ -397,11 +397,12 @@ export function lex(source: string): Token[] {
       throw new Error(`Malformed octal literal at line ${startLine}:${startCol}`);
     }
 
-    if (/[fF]/.test(last)) best.kind = TokenKind.FloatLiteral;
-    else if (/[dD]/.test(last)) best.kind = TokenKind.DoubleLiteral;
-    else if (/[lL]/.test(last)) best.kind = TokenKind.LongLiteral;
-    else if (best.kind === TokenKind.IntLiteral) best.kind = TokenKind.IntLiteral;
-    else best.kind = TokenKind.DoubleLiteral;
+    // A suffix names the type; the last digit of a hexadecimal integer may be f or d.
+    if (best.kind === TokenKind.IntLiteral) {
+      if (/[lL]/.test(last)) best.kind = TokenKind.LongLiteral;
+    } else {
+      best.kind = /[fF]/.test(last) ? TokenKind.FloatLiteral : TokenKind.DoubleLiteral;
+    }
     return { kind: best.kind, value: matched, len: matched.length };
   }
 

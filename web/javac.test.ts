@@ -9,9 +9,12 @@
 
 import { test, describe } from "node:test";
 import * as assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import initJvm, { run_static } from "../jvm-core/pkg/jvm_core.js";
-import { lex, parseAll, compile, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInfo, resetMethodRegistry } from "./javac.js";
+import { lex, parseAll, compile as compileSource, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInfo, resetMethodRegistry } from "./javac.js";
 import type { KnownClassInfo, MethodSig } from "./javac/method-registry.js";
 
 // Pre-load shim method registry so compiler tests work without bundle.bin being
@@ -74,7 +77,7 @@ const RAOH_TEST_REGISTRY: Record<string, MethodSig> = {
   "net/unit8/raoh/builtin/StringDecoder.trim()": { owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
   "net/unit8/raoh/builtin/StringDecoder.toLowerCase()": { owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
   "net/unit8/raoh/builtin/StringDecoder.email()": { owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
-  "net/unit8/raoh/builtin/StringDecoder.map(Ljava/util/function/Function;)": { owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/Decoder" }, paramTypes: [{ className: "java/util/function/Function" }] },
+  "net/unit8/raoh/builtin/StringDecoder.map(Ljava/util/function/Function;)": { owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/Decoder" }, paramTypes: [{ className: "java/util/function/Function", typeArgs: ["String", { className: "java/lang/Object" }] }] },
   "net/unit8/raoh/builtin/IntDecoder.range(II)": { owner: "net/unit8/raoh/builtin/IntDecoder", returnType: { className: "net/unit8/raoh/builtin/IntDecoder" }, paramTypes: ["int", "int"] },
   "net/unit8/raoh/builtin/IntDecoder.map(Ljava/util/function/Function;)": { owner: "net/unit8/raoh/builtin/IntDecoder", returnType: { className: "net/unit8/raoh/Decoder" }, paramTypes: [{ className: "java/util/function/Function" }] },
   "net/unit8/raoh/map/MapDecoders.field(Ljava/lang/String;Lnet/unit8/raoh/Decoder;)": { owner: "net/unit8/raoh/map/MapDecoders", returnType: { className: "net/unit8/raoh/FieldDecoder" }, paramTypes: ["String", { className: "net/unit8/raoh/Decoder" }], isStatic: true },
@@ -104,6 +107,22 @@ function u32(buf: Uint8Array, offset: number): number {
 }
 
 /** Check .class magic and version */
+// Every compilation's class files, checked by the JDK's verifier at the end.
+const compilations: Uint8Array[][] = [];
+
+function compile(source: string, implicitClassName?: string): Uint8Array {
+  const out = compileSource(source, implicitClassName);
+  compilations.push(classFilesOf(out));
+  return out;
+}
+
+function classFilesOf(out: Uint8Array): Uint8Array[] {
+  if (u32(out, 0) === 0xcafebabe) return [out];
+  const files: Uint8Array[] = [];
+  for (let off = 0; off < out.length; off += 4 + u32(out, off)) files.push(out.subarray(off + 4, off + 4 + u32(out, off)));
+  return files;
+}
+
 function assertValidClassFile(bytes: Uint8Array) {
   assert.equal(u32(bytes, 0), 0xcafebabe, "magic number");
   const major = u16(bytes, 6);
@@ -896,18 +915,15 @@ describe("Parser", () => {
     assert.equal(vd.init?.kind, "switchExpr");
   });
 
-  test("switch with parenthesized type pattern parses", () => {
-    const src = `public class SwParenPattern {
+  test("a parenthesized pattern in a switch label is rejected (removed in Java 21)", () => {
+    assert.throws(() => parse(lex(`public class SwParenPattern {
       public static String run(Object v) {
         return switch (v) {
           case (String s) -> s;
           default -> "x";
         };
       }
-    }`;
-    const cls = parse(lex(src));
-    const ret = cls.methods[0].body[0] as { kind: "return"; value?: { kind: string } };
-    assert.equal(ret.value?.kind, "switchExpr");
+    }`)));
   });
 
   test("instanceof with parenthesized pattern parses", () => {
@@ -2088,6 +2104,21 @@ public class VarInfer {
     assertValidClassFile(bytes);
   });
 
+  test("rejects a constructor reference the raw function type cannot apply (Object to String)", () => {
+    assert.throws(() => compile(`import java.util.function.Function;
+      public class Box {
+        String v;
+        public Box(String v) { this.v = v; }
+      }
+      public class MRCtor1 {
+        public static String run() {
+          Function f = Box::new;
+          Object b = f.apply("z");
+          return "" + b;
+        }
+    }`), /constructor Box\(Ljava\/lang\/Object;\)/);
+  });
+
   test("compiles constructor method reference (one-arg user class)", () => {
     const bytes = compile(`import java.util.function.Function;
       public class Box {
@@ -2096,7 +2127,7 @@ public class VarInfer {
       }
       public class MRCtor1 {
         public static String run() {
-          Function f = Box::new;
+          Function<String, Box> f = Box::new;
           Object b = f.apply("z");
           return "" + b;
         }
@@ -2335,16 +2366,22 @@ public class VarInfer {
     }`), /duplicate switch label/);
   });
 
-  test("switch with case after default is rejected as unreachable", () => {
-    assert.throws(() => compile(`public class SwitchAfterDefault {
-      public static int run(int x) {
+  test("default matches after every other label wherever it is", async () => {
+    assert.equal(await runSnippet(`public class SwitchAfterDefault {
+      static int f(int x) {
         switch (x) {
           default -> { x = 0; }
-          case 1 -> { x = 1; }
+          case 1 -> { x = 10; }
         }
         return x;
       }
-    }`), /unreachable case after unguarded default/);
+      static String g(int x) {
+        StringBuilder sb = new StringBuilder();
+        switch (x) { case 1: sb.append("a"); default: sb.append("d"); case 2: sb.append("b"); }
+        return sb.toString();
+      }
+      public static String run() { return f(1) + ":" + f(5) + ":" + g(1) + g(2) + g(3); }
+    }`, "SwitchAfterDefault"), "10:0:adbbdb");
   });
 
   test("switch with dominated type pattern is rejected", () => {
@@ -2365,18 +2402,6 @@ public class VarInfer {
         return switch (b) {
           case true -> 1;
           case false -> 0;
-        };
-      }
-    }`);
-    assertValidClassFile(bytes);
-  });
-
-  test("switch expression with parenthesized type pattern compiles", () => {
-    const bytes = compile(`public class SwitchParenPattern {
-      public static String run(Object v) {
-        return switch (v) {
-          case (String s) -> s;
-          default -> "x";
         };
       }
     }`);
@@ -2416,7 +2441,7 @@ public class VarInfer {
           default -> -1;
         };
       }
-    }`), /int case label requires int switch selector/);
+    }`), /Constant label of type I is not compatible with switch selector type Z/);
   });
 
   test("switch on int rejects boolean case label", () => {
@@ -2428,7 +2453,7 @@ public class VarInfer {
           default -> -1;
         };
       }
-    }`), /boolean case label requires boolean switch selector/);
+    }`), /Constant label of type Z is not compatible with switch selector type I/);
   });
 
   test("operator '+' rejects boolean operands", () => {
@@ -2438,7 +2463,7 @@ public class VarInfer {
         boolean b = false;
         return a + b;
       }
-    }`), /requires numeric operands/);
+    }`), /Bad operand types for '\+'/);
   });
 
   test("operator '==' rejects int/boolean comparison", () => {
@@ -2446,7 +2471,7 @@ public class VarInfer {
       public static boolean run() {
         return 1 == true;
       }
-    }`), /same primitive type/);
+    }`), /Bad operand types for '=='/);
   });
 
   test("cast rejects int to boolean", () => {
@@ -2485,16 +2510,15 @@ public class VarInfer {
     }`), /Unsupported compound assignment target/);
   });
 
-  test("compound assignment accepts long array index via narrowing conversion", async () => {
-    const result = await runSnippet(`public class LongIndexCompoundRun {
+  test("an array index of type long is rejected (JLS 15.10.3)", () => {
+    assert.throws(() => compile(`public class LongIndexCompound {
       public static String run() {
         int[] arr = new int[2];
         long i = 0;
         arr[i] += 1;
         return "" + arr[0];
       }
-    }`, "LongIndexCompoundRun");
-    assert.equal(result, "1");
+    }`), /Array index must be an int/);
   });
 
   test("assignment allows subtype to supertype in known hierarchy", () => {
@@ -2665,14 +2689,14 @@ public class VarInfer {
     assertValidClassFile(bytes);
   });
 
-  test("switch expression with only total pattern is not exhaustive for reference selector", () => {
-    assert.throws(() => compile(`public class SwitchRefNotExhaustive {
+  test("an unconditional pattern makes a switch expression exhaustive (JLS 14.11.1.1)", () => {
+    assertValidClassFile(compile(`public class SwitchRefExhaustive {
       public static String run(Object v) {
         return switch (v) {
           case Object o -> "o";
         };
       }
-    }`), /not exhaustive/);
+    }`));
   });
 
   test("switch with subtype pattern after supertype pattern is rejected as dominated", () => {
@@ -4479,11 +4503,165 @@ describe("Array creation and initializers", () => {
     ["an array initializer for var", `var a = { 1 };`, /explicit target type/],
     ["an array initializer for a non-array type", `int a = { 1 };`, /non-array type/],
     ["an element not assignable to the component type", `int[] a = { "x" };`, /array element/],
-    ["a generic array creation", `Object o = new java.util.List<String>[2];`, /generic or void array/],
+    ["a generic array creation", `Object o = new java.util.List<String>[2];`, /Generic array creation/],
   ];
   for (const [name, body, message] of errors) {
     test(`rejects ${name}`, () => {
       assert.throws(() => compile(`public class T { static void m() { ${body} } }`), message);
     });
   }
+});
+
+describe("Typing, conversions and control flow as javac compiles them", () => {
+  // Each expected value is what the program prints when javac 25 compiles it.
+  const runs: [string, string, string][] = [
+    ["array dimensions evaluated left to right", `static int n; static int next(int v) { n = n * 10 + v; return v; } public static String run() { int[][] a = new int[next(2)][next(3)]; return n + ":" + a.length + a[1].length; }`, "23:23"],
+    ["a partial multianewarray leaves the remaining dimensions null", `public static String run() { int[][][] a = new int[2][3][]; return "" + a[1].length + (a[1][2] == null); }`, "3true"],
+    ["long and double array initializers", `public static String run() { long[] l = { 1L, 2, 3_000_000_000L }; double[] d = { 1.5, 2, 'a' }; long[][] m = { { 4L }, null }; return "" + (l[0] + l[1] + l[2]) + ":" + (d[0] + d[1] + d[2]) + ":" + m[0][0] + (m[1] == null); }`, "3000000003:100.5:4true"],
+    ["null elements of a multidimensional initializer", `public static String run() { int[][] a = new int[][] { null, { 1 } }; String[][] s = { null }; return "" + (a[0] == null) + a[1][0] + (s[0] == null); }`, "true1true"],
+    ["array creation of a qualified type", `public static String run() { String[] s = new java.lang.String[2]; StringBuilder b = new java.lang.StringBuilder("q"); return s.length + b.toString(); }`, "2q"],
+    ["casts to qualified, array and generic types", `public static String run() { Object o = new int[] { 7 }; Object t = "x"; Object l = new java.util.ArrayList<String>(java.util.List.of("y")); return "" + ((int[]) o)[0] + ((java.lang.String) t).length() + ((java.util.List<String>) l).get(0); }`, "71y"],
+    ["primitive casts of unary expressions", `public static String run() { int a = 3; long big = 1L << 40; return "" + (int) -a + (byte) 200 + (char) 66 + (int) big + (short) -70000 + (float) big; }`, "-3-56B0-44641.0995116E12"],
+    ["casts that unbox and then widen", `public static String run() { Object o = 5; Integer i = 6; long l = (long) i; double d = (double) i; return "" + (int) o + l + d; }`, "566.0"],
+    ["constant variables narrow in assignments", `public static String run() { final int n = 100; byte b = n; final char c = 'A'; byte d = c; Byte e = 1; Character f = 'z'; short s = (short) 1 + 2; return "" + b + d + e + f + s; }`, "100651z3"],
+    ["switch statement groups fall through", `public static String run() { StringBuilder sb = new StringBuilder(); for (int i = 0; i < 3; i++) { switch (i) { case 0: sb.append("a"); case 1: sb.append("b"); break; default: sb.append("c"); } } return sb.toString(); }`, "abbc"],
+    ["break leaves the switch, not the loop", `public static String run() { StringBuilder sb = new StringBuilder(); for (int i = 0; i < 3; i++) { switch (i) { case 1: if (i == 1) break; sb.append("x"); default: sb.append(i); } } return sb.toString(); }`, "02"],
+    ["continue with a label continues the outer loop", `public static String run() { int n = 0; outer: for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) { if (j == 1) continue outer; n++; } } int m = 0; loop: while (m < 5) { m++; do { continue loop; } while (true); } return n + ":" + m; }`, "3:5"],
+    ["break out of a labeled block", `public static String run() { int x = 0; a: { x = 1; if (x == 1) break a; x = 2; } return "" + x; }`, "1"],
+    ["while (true) ends only by return", `static int find(int[] a) { int i = 0; while (true) { if (a[i] > 2) return i; i++; } } public static String run() { return "" + find(new int[] { 1, 2, 3 }); }`, "2"],
+    ["a long result of an expression statement is discarded", `static long f() { return 1L; } static double g() { return 2.0; } public static String run() { f(); g(); Long.parseLong("3"); return "ok"; }`, "ok"],
+    ["an index of a wrapper or char type", `public static String run() { int[] a = { 4, 5, 6 }; Integer i = 1; char c = 2; a[i] += 10; return "" + a[i] + a[c]; }`, "156"],
+    ["float comparisons with NaN are false", `public static String run() { float f = Float.NaN; double d = Double.NaN; return "" + (f < 1) + (f > 1) + (d <= 1) + (d >= 1) + (d != d); }`, "falsefalsefalsefalsetrue"],
+    ["shift counts of type long", `public static String run() { int x = 1 << 33L; long y = 1L << 65; return x + ":" + y; }`, "2:2"],
+    ["the conditional types of mixed branches", `public static String run() { boolean t = true; Integer x = t ? 1 : null; Object o = t ? "s" : 1; long l = t ? 1 : 2L; return "" + x + o + l; }`, "1s1"],
+    ["an empty array initializer with a comma", `public static String run() { int[] a = {,}; int[][] b = { {}, {,} }; return "" + a.length + b[1].length; }`, "00"],
+    ["the type of a switch expression with mixed results", `public static String run() { int x = 1; Object o = switch (x) { case 1 -> 1; default -> 2L; }; Object p = switch (x) { case 2 -> "s"; default -> 3; }; return o.getClass().getSimpleName() + p; }`, "Integer3"],
+    ["an int constant keeps a byte conditional a byte", `public static String run() { boolean t = false; byte b = 5; byte r = t ? b : 7; char c = 'a'; char d = t ? c : 98; return "" + r + d; }`, "7b"],
+    ["a conditional of lambdas takes the target type", `public static String run() { boolean t = true; java.util.function.IntSupplier s = t ? () -> 1 : () -> 2; return "" + s.getAsInt(); }`, "1"],
+    ["final locals in for-each and casts of a switch", `public static String run() { int sum = 0; for (final int v : new int[] { 1, 2 }) sum += v; final long k = 3; return "" + sum + (int) k; }`, "33"],
+    ["case labels are constant expressions", `static final String GREETING = "hi"; static String c(char c) { switch (c) { case 'a': return "a"; case (char) 98: return "b"; default: return "?"; } } static String i(int x) { final int K = 3; switch (x) { case -1: return "m"; case K: return "k"; case 1 + 3: return "four"; case Integer.MAX_VALUE: return "max"; default: return "?"; } } static String w(Integer x) { return switch (x) { case 2 -> "two"; default -> "?"; }; } static String b(byte x) { return switch (x) { case 2 -> "two"; default -> "?"; }; } static String s(String x) { return switch (x) { case GREETING -> "greeting"; case "a" + "b" -> "ab"; default -> "?"; }; } public static String run() { return c('a') + c('b') + i(-1) + i(3) + i(4) + i(2147483647) + i(0) + w(2) + b((byte) 2) + s("hi") + s("ab"); }`, "abmkfourmax?twotwogreetingab"],
+    ["a switch on a library enum", `static String f(java.util.concurrent.TimeUnit u) { switch (u) { case SECONDS: return "s"; case java.util.concurrent.TimeUnit.MINUTES: return "m"; default: return "?"; } } static int g(java.math.RoundingMode m) { return switch (m) { case UP -> 1; case DOWN -> 2; case CEILING, FLOOR -> 3; case HALF_UP, HALF_DOWN, HALF_EVEN -> 4; case UNNECESSARY -> 5; }; } public static String run() { return f(java.util.concurrent.TimeUnit.SECONDS) + f(java.util.concurrent.TimeUnit.MINUTES) + f(java.util.concurrent.TimeUnit.DAYS) + g(java.math.RoundingMode.FLOOR) + g(java.math.RoundingMode.UNNECESSARY); }`, "sm?35"],
+    ["yield from nested statements and fall-through groups", `static int f(int x) { return switch (x) { case 1: yield 1; case 2: x++; default: if (x > 3) yield 5; for (int i = 0; ; i++) { if (i == 2) yield 6 + i; } }; } static String g(int x) { return switch (x) { case 1 -> { try { yield "try"; } finally { x = 0; } } default -> { String s = "d"; while (true) { yield s + x; } } }; } public static String run() { return f(1) + ":" + f(2) + ":" + f(4) + ":" + g(1) + ":" + g(7); }`, "1:8:5:try:d7"],
+    ["a switch expression rule may throw", `static int f(int x) { return switch (x) { case 1 -> throw new IllegalStateException("one"); default -> x; }; } public static String run() { try { f(1); return "no"; } catch (IllegalStateException e) { return e.getMessage() + f(2); } }`, "one2"],
+    ["a null selector throws unless a case is null", `static String f(String s) { switch (s) { case "a": return "a"; default: return "d"; } } static String g(String s) { return switch (s) { case null, default -> "nd"; }; } static String h(Integer x) { return switch (x) { case null -> "null"; case 1 -> "one"; default -> "d"; }; } public static String run() { String r; try { r = f(null); } catch (NullPointerException e) { r = "NPE"; } return r + g(null) + g("x") + h(null) + h(1); }`, "NPEndndnullone"],
+    ["integer and floating-point literals", `public static String run() { return "" + 0xFFFFFFFF + "," + 0x1D + "," + 9007199254740993L + "," + -2147483648 + "," + -9223372036854775808L + "," + +1 + "," + 017 + "," + 0b1111L + "," + -0.0f + "," + 0x1p3f + "," + 0x1.8p1 + "," + (0.1f + 0.2f) + "," + 0x8000_0000; }`, "-1,29,9007199254740993,-2147483648,-9223372036854775808,1,15,15,-0.0,8.0,3.0,0.3,-2147483648"],
+    ["constants of library classes", `public static String run() { float f = Float.NaN; return "" + f + Integer.MAX_VALUE + "," + Long.MIN_VALUE + "," + (int) Character.MAX_VALUE + "," + Byte.MIN_VALUE + "," + (Double.NaN != Double.NaN) + "," + Math.PI; }`, "NaN2147483647,-9223372036854775808,65535,-128,true,3.141592653589793"],
+  ];
+  for (const [name, members, expected] of runs) {
+    test(name, async () => {
+      assert.equal(await runSnippet(`public class T { ${members} }`, "T"), expected);
+    });
+  }
+
+  const source = (body: string, members = "") =>
+    `public class T { ${members} static void m() throws Exception { ${body} } static void g(long[] a) {} }`;
+
+  const accepted: [string, string, string?][] = [
+    ["a null element of a multidimensional array initializer", `int[][] a = new int[][] { null, { 1 } }; int[] b = null; int[] x = {1}; int[] c = true ? null : x;`],
+    ["arrays converted to Object, Cloneable, Serializable and covariant arrays", `Object[] a = new String[1]; Object[] b = new int[1][1]; Object c = new int[1]; Cloneable d = new int[1]; java.io.Serializable e = new int[1];`],
+    ["creation of and casts to qualified, array and generic types", `Object o = new java.lang.String[2]; Object p = new java.lang.StringBuilder(); int[] a = (int[]) o; String s = (java.lang.String) p; java.util.List<String> l = (java.util.List<String>) p; String[] t = (String[]) o;`],
+    ["array creation with a raw or unbounded wildcard component", `Object a = new java.util.List[2]; java.util.List<?>[] b = new java.util.List<?>[2]; Object c = new java.util.List<?>[] {}; java.util.List<String>[] d = null;`],
+    ["dimensions and indexes that promote to int", `byte b = 1; Integer n = 1; int[] a = new int[b]; int[] c = new int['a']; int[] d = new int[n]; int x = a[n] + a[(char) 0];`],
+    ["access to a created array", `int[] a = (new int[2][])[0]; int x = new int[] {1, 2}[0] + new int[2].length;`],
+    ["constants that fit the narrower element or variable type", `byte[] a = { 127, -128, 1 + 1, 'a' }; char[] c = { 65535 }; short[] s = { -32768 }; final int n = 10; byte b = n; byte e = 'a'; char f = 65; Byte g = 1; Character h = 'a'; long x = 1 << 40;`],
+    ["an empty initializer with a comma", `int[] a = {,}; int[] b = new int[] {,};`],
+    ["boxing to a supertype of the wrapper", `Object o = 1; Number n = 1; Comparable<Integer> c = 1; Integer x = true ? 1 : null;`],
+    ["casts that unbox, box and narrow", `Object o = 1; int i = (int) o; Integer w = 1; long l = (long) w; int y = (int) -1;`],
+    ["loops that complete only by return need no return after them", ``, `static int w() { while (true) { } } static int f() { for (;;) { } } static int d() { do { } while (true); }`],
+    ["break and continue with labels", `outer: for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) { if (j == 1) continue outer; } } a: { if (true) break a; int x = 1; }`],
+    ["operators on promoted and boxed operands", `int x = 1 << 2L; Object s = ""; Integer i = 1; boolean b = s == i; int a = 1; boolean c = a == i;`],
+    ["a final variable in an enhanced for", `for (final String s : new String[] { "a" }) { }`],
+  ];
+  for (const [name, body, members] of accepted) {
+    test(`accepts ${name}`, () => {
+      assert.doesNotThrow(() => compile(source(body, members)));
+    });
+  }
+
+  const rejected: [string, string, string, RegExp][] = [
+    ["assigning Object to String", `Object o = 1; String s = o;`, ``, /cannot assign Ljava\/lang\/Object; to Ljava\/lang\/String;/],
+    ["a primitive array as another primitive array", `long[] a = new int[1];`, ``, /cannot assign \[I to \[J/],
+    ["int[] as an element of long[][]", `long[][] a = { new int[] { 1 } };`, ``, /array element: cannot assign \[I to \[J/],
+    ["a primitive array as a reference array", `Object[] a = new int[1];`, ``, /cannot assign \[I to \[Ljava\/lang\/Object;/],
+    ["int[] as Integer[]", `Integer[] a = new int[1];`, ``, /cannot assign \[I to \[Ljava\/lang\/Integer;/],
+    ["a narrowing array conversion", `String[] a = new Object[1];`, ``, /cannot assign \[Ljava\/lang\/Object; to \[Ljava\/lang\/String;/],
+    ["int[] passed for long[]", `g(new int[1]);`, ``, /g\/1/],
+    ["an initializer of a non-reifiable array type", `java.util.List<String>[] a = { null };`, ``, /Generic array creation/],
+    ["a field initializer of a non-reifiable array type", ``, `static java.util.List<String>[] F = {};`, /Generic array creation/],
+    ["a boolean dimension", `Object o = new int[true];`, ``, /Array dimension must be an int, not Z/],
+    ["a long dimension", `Object o = new int[1L];`, ``, /Array dimension must be an int, not J/],
+    ["a boolean index", `int[] a = {1}; int x = a[true];`, ``, /Array index must be an int, not Z/],
+    ["a long index", `int[] a = {1}; int x = a[1L];`, ``, /Array index must be an int, not J/],
+    ["a dimension expression after []", `Object o = new int[2][][0];`, ``, /dimension expression after \[\]/],
+    ["an element constant out of the component's range", `byte[] a = { 128 };`, ``, /array element: cannot assign I to B/],
+    ["a non-constant element narrower than int", `int n = 1; byte[] b = { n };`, ``, /array element: cannot assign I to B/],
+    ["a constant out of a byte's range", `byte b = 128;`, ``, /cannot assign I to B/],
+    ["a constant variable out of a byte's range", `final int n = 200; byte b = n;`, ``, /cannot assign I to B/],
+    ["a negative char constant", `char c = -1;`, ``, /cannot assign I to C/],
+    ["a non-constant int assigned to byte", `byte b; int n = 1; b = n;`, ``, /cannot assign I to B/],
+    ["an int constant boxed to Long", `Long l = 1;`, ``, /cannot assign I to Ljava\/lang\/Long;/],
+    ["a constant out of Byte's range", `Byte b = 128;`, ``, /cannot assign I to Ljava\/lang\/Byte;/],
+    ["boolean as int and int as boolean", `int x = true;`, ``, /cannot assign Z to I/],
+    ["int as boolean", `boolean b = 1;`, ``, /cannot assign I to Z/],
+    ["a double constant assigned to int or float", `float f = 1.0;`, ``, /cannot assign D to F/],
+    ["a non-constant expression narrowed to short", `short s = (short) 1 + 70000;`, ``, /cannot assign I to S/],
+    ["a narrowing return", ``, `static byte r() { int n = 1; return n; }`, /return in r: cannot assign I to B/],
+    ["a narrowing field initializer", ``, `static byte F = 1000;`, /field 'F': cannot assign I to B/],
+    ["an int field initialized with a boolean", ``, `int F = true;`, /field 'F': cannot assign Z to I/],
+    ["an empty element between commas", `int[] a = {1,,};`, ``, /Unexpected token: ,/],
+    ["an element after a leading comma", `int[] a = {,1};`, ``, /Expected \}/],
+    ["a type name used as a value", `int a = 1; Object x = (Integer) - a;`, ``, /Cannot find symbol: variable Integer/],
+    ["a cast from int to boolean", `boolean b = (boolean) 1;`, ``, /Invalid cast from I to Z/],
+    ["a cast from Long to int", `Long o = 1L; int i = (int) o;`, ``, /Invalid cast from Ljava\/lang\/Long; to I/],
+    ["a method that can complete normally without returning", ``, `static int w(boolean b) { if (b) return 1; }`, /Missing return statement in T.w/],
+    ["if (true) as a loop for reachability", ``, `static int w() { if (true) return 1; }`, /Missing return statement in T.w/],
+    ["continue naming a block", `a: { for (int i = 0; i < 3; i++) continue a; }`, ``, /continue label 'a' does not name a loop/],
+    ["assigning a final local", `final int n = 1; n = 2;`, ``, /final variable 'n'/],
+    ["+ on booleans", `boolean a = true; Object o = a + a;`, ``, /Bad operand types for '\+': Z and Z/],
+    ["~ on a double", `Object o = ~1.0;`, ``, /Bad operand type for '~': D/],
+    ["! on an int", `boolean b = !1;`, ``, /Bad operand type for '!': I/],
+    ["== on unrelated reference types", `String s = ""; Integer i = 1; boolean b = s == i;`, ``, /Bad operand types for '=='/],
+    ["var in a compound declaration", `var a = 1, b = 2;`, ``, /'var' is not allowed in a compound declaration/],
+    ["a duplicate constant label", ``, `static int f(int x) { switch (x) { case 1: return 1; case 0 + 1: return 2; } return 0; }`, /duplicate switch label: 1/],
+    ["a case label that is not a constant", ``, `static int f(int x, int y) { switch (x) { case y: return 1; } return 0; }`, /Constant expression required/],
+    ["a case constant out of the selector's range", ``, `static int f(byte x) { switch (x) { case 200: return 1; } return 0; }`, /Constant label of type I is not compatible with switch selector type B/],
+    ["a constant label on an Object selector", ``, `static void f(Object o) { switch (o) { case 1: break; default: break; } }`, /not compatible with switch selector type Ljava\/lang\/Object;/],
+    ["an enum switch expression that misses a constant", ``, `static int f(java.math.RoundingMode m) { return switch (m) { case UP -> 1; }; }`, /switch expression is not exhaustive/],
+    ["a pattern switch statement that is not exhaustive", ``, `static void f(Object o) { switch (o) { case String s: break; } }`, /switch statement is not exhaustive/],
+    ["a case label that is not a constant of the enum", ``, `static int f(java.math.RoundingMode m) { switch (m) { case SECONDS: return 1; } return 0; }`, /not a constant of enum java\/math\/RoundingMode/],
+    ["a switch rule that completes without a value", ``, `static int f(int x) { return switch (x) { case 1 -> { x++; } default -> 2; }; }`, /switch rule completes without providing a value/],
+    ["a switch expression group that completes without a value", ``, `static int f(int x) { return switch (x) { case 1: yield 1; default: x++; }; }`, /switch expression completes without providing a value/],
+    ["break out of a switch expression", ``, `static int f(int x) { for (;;) { int y = switch (x) { case 1 -> { break; } default -> 2; }; } }`, /break outside of loop\/switch/],
+    ["yield outside of a switch expression", ``, `static void f() { yield 1; }`, /yield outside of switch expression/],
+    ["a guard on a constant label", ``, `static int f(Integer x) { return switch (x) { case 1 when x > 0 -> 1; default -> 2; }; }`, /A guard requires a pattern case label/],
+    ["an int literal of 2^31", ``, `static int f() { return 2147483648; }`, /Integer number too large/],
+    ["a hexadecimal int literal wider than 32 bits", ``, `static int f() { return 0x1_0000_0000; }`, /Integer number too large/],
+    ["a float literal too large", ``, `static float f() { return 1e40f; }`, /Floating-point number too large/],
+    ["a nonzero float literal that rounds to zero", ``, `static float f() { return 1e-50f; }`, /Floating-point number too small/],
+  ];
+  for (const [name, body, members, message] of rejected) {
+    test(`rejects ${name}`, () => {
+      assert.throws(() => compile(source(body, members)), message);
+    });
+  }
+});
+
+describe("Class files", () => {
+  // VerifyClasses.java uses the Class-File API, final since JDK 24.
+  const java = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", "java") : "java";
+  const javaVersion = Number(/version "(\d+)/.exec(spawnSync(java, ["-version"], { encoding: "utf8" }).stderr ?? "")?.[1] ?? 0);
+
+  test("every compiled class passes the JDK verifier", { skip: javaVersion < 24 && "needs JDK 24 or later" }, async () => {
+    const root = await mkdtemp(join(tmpdir(), "javac-verify-"));
+    const dirs: string[] = [];
+    for (const [i, files] of compilations.entries()) {
+      const dir = join(root, String(i));
+      await mkdir(dir);
+      for (const f of files) await writeFile(join(dir, readClassName(f).replaceAll("/", ".") + ".class"), f);
+      dirs.push(dir);
+    }
+    const report = execFileSync(java, [new URL("./VerifyClasses.java", import.meta.url).pathname, ...dirs], { encoding: "utf8" });
+    const failures = report.split("\n").filter(line => line.includes(" FAIL "));
+    assert.deepEqual(failures, []);
+  });
 });

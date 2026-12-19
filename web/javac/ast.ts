@@ -1,4 +1,11 @@
-export type Type = "int" | "long" | "short" | "byte" | "char" | "float" | "double" | "boolean" | "void" | "String" | ClassType | { array: Type };
+/** `"null"` is the type of the null literal (JLS 4.1); no declaration has it. */
+export type Type = "int" | "long" | "short" | "byte" | "char" | "float" | "double" | "boolean" | "void" | "String" | "null" | ClassType | ArrayType;
+
+export interface ArrayType {
+  array: Type;
+}
+
+export type NonEmptyArray<T> = [T, ...T[]];
 
 /**
  * A class or interface type. `className` is always the erasure (JLS 4.6), so
@@ -90,9 +97,8 @@ export interface ParamDecl {
 export type SwitchLabel =
   | { kind: "default" }
   | { kind: "null" }
-  | { kind: "bool"; value: boolean }
-  | { kind: "int"; value: number }
-  | { kind: "string"; value: string }
+  /** A constant expression, or the name of an enum constant (JLS 14.11.1). */
+  | { kind: "constant"; expr: Expr }
   | { kind: "typePattern"; typeName: string; bindVar: string }
   | { kind: "recordPattern"; typeName: string; bindVars: string[] };
 
@@ -101,11 +107,13 @@ export interface SwitchCase {
   guard?: Expr;
   expr?: Expr;
   stmts?: Stmt[];
+  /** A switch labeled statement group (`case L:`), which falls through into the next one (JLS 14.11.1). */
+  isGroup?: boolean;
 }
 
 export type Stmt =
   /** `isVar`: declared with `var`, so the type is the initializer's (JLS 14.4.1). */
-  | { kind: "varDecl"; name: string; type: Type; init?: Expr; isVar?: boolean }
+  | { kind: "varDecl"; name: string; type: Type; init?: Expr; isVar?: boolean; isFinal?: boolean }
   | { kind: "assign"; target: Expr; value: Expr }
   | { kind: "compoundAssign"; target: Expr; op: string; value: Expr }
   | { kind: "exprStmt"; expr: Expr }
@@ -128,7 +136,7 @@ export type Stmt =
 
 export type Expr =
   | { kind: "intLit"; value: number }
-  | { kind: "longLit"; value: number }
+  | { kind: "longLit"; value: bigint }
   | { kind: "floatLit"; value: number }
   | { kind: "doubleLit"; value: number }
   | { kind: "charLit"; value: number }
@@ -147,10 +155,9 @@ export type Expr =
   | { kind: "postIncrement"; operand: Expr; op: "++" | "--" }
   | { kind: "preIncrement"; operand: Expr; op: "++" | "--" }
   | { kind: "instanceof"; expr: Expr; checkType: string; bindVar?: string; recordBindVars?: string[] }
-  | { kind: "staticField"; className: string; field: string }
   | { kind: "arrayAccess"; array: Expr; index: Expr }
-  | { kind: "newArray"; type: Type; dims: Expr[] }
-  | { kind: "arrayInit"; type: Type; elements: Expr[] }
+  | { kind: "newArray"; type: ArrayType; dims: NonEmptyArray<Expr> }
+  | { kind: "arrayInit"; type: ArrayType; elements: Expr[] }
   | { kind: "superCall"; args: Expr[] }
   | { kind: "ternary"; cond: Expr; thenExpr: Expr; elseExpr: Expr }
   | { kind: "switchExpr"; selector: Expr; cases: SwitchCase[] }

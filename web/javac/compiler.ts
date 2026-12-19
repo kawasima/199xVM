@@ -38,6 +38,7 @@ import {
 } from "./generics.js";
 import type { Bindings, GenericClass, GenericEnv, GenericMethod } from "./generics.js";
 import { binaryTypeName } from "./type-names.js";
+import { computeCodeLimits, methodDescriptorSlots } from "./code-limits.js";
 
 /** The single abstract method of a functional interface, erased (JLS 9.8). */
 interface FunctionalSig {
@@ -60,6 +61,13 @@ interface CpEntry {
 class ConstantPoolBuilder {
   private entries: CpEntry[] = [{ tag: 0, data: [] }]; // index 0 placeholder
   private utf8Cache = new Map<string, number>();
+  private memberDescriptors = new Map<number, string>();
+
+  descriptorOf(index: number): string {
+    const descriptor = this.memberDescriptors.get(index);
+    if (descriptor === undefined) throw new Error(`Constant #${index} has no descriptor`);
+    return descriptor;
+  }
 
   get count(): number { return this.entries.length; }
 
@@ -102,14 +110,10 @@ class ConstantPoolBuilder {
     return idx;
   }
 
-  addLong(v: number): number {
-    // CONSTANT_Long uses tag 5 and occupies 2 CP entries
-    const hi = Math.floor(v / 0x100000000);
-    const lo = v >>> 0;
-    const data = [
-      (hi >> 24) & 0xff, (hi >> 16) & 0xff, (hi >> 8) & 0xff, hi & 0xff,
-      (lo >> 24) & 0xff, (lo >> 16) & 0xff, (lo >> 8) & 0xff, lo & 0xff,
-    ];
+  addLong(v: bigint): number {
+    const buf = new DataView(new ArrayBuffer(8));
+    buf.setBigInt64(0, v);
+    const data = [...new Uint8Array(buf.buffer)];
     const idx = this.entries.length;
     this.entries.push({ tag: 5, data });
     // Long/Double constants occupy two entries; add a placeholder
@@ -150,6 +154,7 @@ class ConstantPoolBuilder {
       (classIdx >> 8) & 0xff, classIdx & 0xff,
       (natIdx >> 8) & 0xff, natIdx & 0xff,
     ]});
+    this.memberDescriptors.set(idx, descriptor);
     return idx;
   }
 
@@ -161,6 +166,7 @@ class ConstantPoolBuilder {
       (classIdx >> 8) & 0xff, classIdx & 0xff,
       (natIdx >> 8) & 0xff, natIdx & 0xff,
     ]});
+    this.memberDescriptors.set(idx, descriptor);
     return idx;
   }
 
@@ -172,6 +178,7 @@ class ConstantPoolBuilder {
       (classIdx >> 8) & 0xff, classIdx & 0xff,
       (natIdx >> 8) & 0xff, natIdx & 0xff,
     ]});
+    this.memberDescriptors.set(idx, descriptor);
     return idx;
   }
 
@@ -195,6 +202,7 @@ class ConstantPoolBuilder {
       (bootstrapMethodAttrIndex >> 8) & 0xff, bootstrapMethodAttrIndex & 0xff,
       (natIdx >> 8) & 0xff, natIdx & 0xff,
     ]});
+    this.memberDescriptors.set(idx, descriptor);
     return idx;
   }
 
@@ -214,25 +222,21 @@ class ConstantPoolBuilder {
 
 // Bytecode emitter
 class BytecodeEmitter {
+  constructor(readonly cp: ConstantPoolBuilder) {}
   code: number[] = [];
-  maxStack = 0;
-  maxLocals = 0;
   exceptionTable: { startPc: number; endPc: number; handlerPc: number; catchType: number }[] = [];
-  private currentStack = 0;
+  /**
+   * Whether the next instruction can be reached. After goto, return or athrow
+   * nothing is emitted until a branch is patched to land here or a handler
+   * starts, so the method holds no unreachable code (JVMS 4.10.1 needs a
+   * stack map frame for any).
+   */
+  alive = true;
 
-  adjustStack(delta: number) {
-    this.currentStack += delta;
-    if (this.currentStack > this.maxStack) this.maxStack = this.currentStack;
-  }
-
-  emit(byte: number) { this.code.push(byte); }
-  emitU16(v: number) { this.code.push((v >> 8) & 0xff, v & 0xff); }
+  emit(byte: number) { if (this.alive) this.code.push(byte); }
+  emitU16(v: number) { if (this.alive) this.code.push((v >> 8) & 0xff, v & 0xff); }
 
   get pc(): number { return this.code.length; }
-
-  // Stack-tracking emit helpers
-  emitPush(opcode: number) { this.emit(opcode); this.adjustStack(1); }
-  emitPop(opcode: number) { this.emit(opcode); this.adjustStack(-1); }
 
   emitIconst(v: number) {
     if (v >= -1 && v <= 5) {
@@ -249,68 +253,47 @@ class BytecodeEmitter {
       // Use ldc with integer constant
       return false; // caller should handle via ldc
     }
-    this.adjustStack(1);
     return true;
   }
 
-  /** Local variable `idx` holds a value taking `size` slots (JVMS 2.6.1). */
-  useLocal(idx: number, size: number) {
-    if (this.maxLocals < idx + size) this.maxLocals = idx + size;
-  }
 
   emitFload(idx: number) {
-    this.useLocal(idx, 1);
     if (idx <= 3) this.emit(0x22 + idx); // fload_0..3
     else { this.emit(0x17); this.emit(idx); }
-    this.adjustStack(1);
   }
 
   emitFstore(idx: number) {
-    this.useLocal(idx, 1);
     if (idx <= 3) this.emit(0x43 + idx); // fstore_0..3
     else { this.emit(0x38); this.emit(idx); }
-    this.adjustStack(-1);
   }
 
   emitDload(idx: number) {
-    this.useLocal(idx, 2);
     if (idx <= 3) this.emit(0x26 + idx); // dload_0..3
     else { this.emit(0x18); this.emit(idx); }
-    this.adjustStack(1);
   }
 
   emitDstore(idx: number) {
-    this.useLocal(idx, 2);
     if (idx <= 3) this.emit(0x47 + idx); // dstore_0..3
     else { this.emit(0x39); this.emit(idx); }
-    this.adjustStack(-1);
   }
 
-  emitFconst(v: number, cp: ConstantPoolBuilder): void {
-    if (v === 0.0) { this.emit(0x0b); this.adjustStack(1); } // fconst_0
-    else if (v === 1.0) { this.emit(0x0c); this.adjustStack(1); } // fconst_1
-    else if (v === 2.0) { this.emit(0x0d); this.adjustStack(1); } // fconst_2
-    else { this.emitLdc(cp.addFloat(v)); } // ldc adjusts stack
+  emitFconst(v: number): void {
+    if (Object.is(v, 0)) this.emit(0x0b); // fconst_0
+    else if (v === 1.0) this.emit(0x0c); // fconst_1
+    else if (v === 2.0) this.emit(0x0d); // fconst_2
+    else this.emitLdc(this.cp.addFloat(v));
   }
 
-  emitDconst(v: number, cp: ConstantPoolBuilder): void {
-    if (v === 0.0) { this.emit(0x0e); } // dconst_0
-    else if (v === 1.0) { this.emit(0x0f); } // dconst_1
-    else {
-      const cpIdx = cp.addDouble(v);
-      this.emit(0x14); this.emitU16(cpIdx); // ldc2_w
-    }
-    this.adjustStack(1);
+  emitDconst(v: number): void {
+    if (Object.is(v, 0)) this.emit(0x0e); // dconst_0
+    else if (v === 1.0) this.emit(0x0f); // dconst_1
+    else { this.emit(0x14); this.emitU16(this.cp.addDouble(v)); } // ldc2_w
   }
 
-  emitLconst(v: number, cp: ConstantPoolBuilder): void {
-    if (v === 0) { this.emit(0x09); } // lconst_0
-    else if (v === 1) { this.emit(0x0a); } // lconst_1
-    else {
-      const cpIdx = cp.addLong(v);
-      this.emit(0x14); this.emitU16(cpIdx); // ldc2_w
-    }
-    this.adjustStack(1);
+  emitLconst(v: bigint): void {
+    if (v === 0n) this.emit(0x09); // lconst_0
+    else if (v === 1n) this.emit(0x0a); // lconst_1
+    else { this.emit(0x14); this.emitU16(this.cp.addLong(v)); } // ldc2_w
   }
 
   emitLdc(cpIdx: number) {
@@ -321,115 +304,85 @@ class BytecodeEmitter {
       this.emit(0x13); // ldc_w
       this.emitU16(cpIdx);
     }
-    this.adjustStack(1);
   }
 
   emitAload(idx: number) {
-    this.useLocal(idx, 1);
     if (idx <= 3) this.emit(0x2a + idx); // aload_0..3
     else { this.emit(0x19); this.emit(idx); }
-    this.adjustStack(1);
   }
 
   emitAstore(idx: number) {
-    this.useLocal(idx, 1);
     if (idx <= 3) this.emit(0x4b + idx); // astore_0..3
     else { this.emit(0x3a); this.emit(idx); }
-    this.adjustStack(-1);
   }
 
   emitIload(idx: number) {
-    this.useLocal(idx, 1);
     if (idx <= 3) this.emit(0x1a + idx); // iload_0..3
     else { this.emit(0x15); this.emit(idx); }
-    this.adjustStack(1);
   }
 
   emitIstore(idx: number) {
-    this.useLocal(idx, 1);
     if (idx <= 3) this.emit(0x3b + idx); // istore_0..3
     else { this.emit(0x36); this.emit(idx); }
-    this.adjustStack(-1);
   }
 
   emitLload(idx: number) {
-    this.useLocal(idx, 2);
     if (idx <= 3) this.emit(0x1e + idx); // lload_0..3
     else { this.emit(0x16); this.emit(idx); }
-    this.adjustStack(1);
   }
 
   emitLstore(idx: number) {
-    this.useLocal(idx, 2);
     if (idx <= 3) this.emit(0x3f + idx); // lstore_0..3
     else { this.emit(0x37); this.emit(idx); }
-    this.adjustStack(-1);
   }
 
-  emitInvokevirtual(cpIdx: number, argCount: number, hasReturn: boolean) {
-    this.emit(0xb6);
-    this.emitU16(cpIdx);
-    // pops objectref + args, pushes result (if non-void)
-    this.adjustStack(-(argCount + 1) + (hasReturn ? 1 : 0));
+  emitInvoke(opcode: number, ref: number) {
+    this.emit(opcode);
+    this.emitU16(ref);
+    if (opcode === 0xb9) { this.emit(methodDescriptorSlots(this.cp.descriptorOf(ref)).args + 1); this.emit(0); }
+    if (opcode === 0xba) { this.emit(0); this.emit(0); }
   }
 
-  emitInvokespecial(cpIdx: number, argCount: number, hasReturn: boolean) {
-    this.emit(0xb7);
-    this.emitU16(cpIdx);
-    this.adjustStack(-(argCount + 1) + (hasReturn ? 1 : 0));
-  }
-
-  emitInvokestatic(cpIdx: number, argCount: number, hasReturn: boolean) {
-    this.emit(0xb8);
-    this.emitU16(cpIdx);
-    this.adjustStack(-argCount + (hasReturn ? 1 : 0));
-  }
-
-  emitInvokeinterface(cpIdx: number, argCount: number, hasReturn: boolean) {
-    this.emit(0xb9);
-    this.emitU16(cpIdx);
-    this.emit(argCount + 1); // count
-    this.emit(0); // reserved
-    this.adjustStack(-(argCount + 1) + (hasReturn ? 1 : 0));
-  }
-
-  emitInvokedynamic(cpIdx: number, argCount: number, hasReturn: boolean) {
-    this.emit(0xba);
-    this.emitU16(cpIdx);
-    this.emit(0);
-    this.emit(0);
-    this.adjustStack(-argCount + (hasReturn ? 1 : 0));
-  }
-
-  // Branch helpers: emit placeholder offset, return patch position
+  /** A branch whose offset `patchBranch` fills in; -1 when the branch is unreachable. */
   emitBranch(opcode: number): number {
+    if (!this.alive) return -1;
     this.emit(opcode);
     const patchPos = this.code.length;
-    this.emitU16(0); // placeholder
+    this.emitU16(0);
+    if (opcode === 0xa7) this.alive = false; // goto
     return patchPos;
   }
 
+  /** Point the branch at `targetPc`; a branch to the current pc makes the code here reachable. */
   patchBranch(patchPos: number, targetPc: number) {
-    const offset = targetPc - (patchPos - 1); // relative to opcode position
+    if (patchPos < 0) return;
+    const offset = targetPc - (patchPos - 1);
     this.code[patchPos] = (offset >> 8) & 0xff;
     this.code[patchPos + 1] = offset & 0xff;
+    if (targetPc === this.pc) this.alive = true;
+  }
+
+  /** Start code that a jump not emitted here reaches, such as an exception handler, returning its pc. */
+  startTarget(reachable: boolean): number {
+    this.alive = reachable;
+    return this.pc;
+  }
+
+  emitAthrow() {
+    this.emit(0xbf);
+    this.alive = false;
   }
 
   emitReturn(type: Type) {
     if (type === "void") this.emit(0xb1);
-    else if (type === "long") { this.emit(0xad); this.adjustStack(-1); } // lreturn
-    else if (type === "float") { this.emit(0xae); this.adjustStack(-1); } // freturn
-    else if (type === "double") { this.emit(0xaf); this.adjustStack(-1); } // dreturn
-    else if (type === "int" || type === "boolean" || type === "short" || type === "byte" || type === "char") { this.emit(0xac); this.adjustStack(-1); }
-    else { this.emit(0xb0); this.adjustStack(-1); } // areturn
+    else if (type === "long") this.emit(0xad); // lreturn
+    else if (type === "float") this.emit(0xae); // freturn
+    else if (type === "double") this.emit(0xaf); // dreturn
+    else if (type === "int" || type === "boolean" || type === "short" || type === "byte" || type === "char") this.emit(0xac);
+    else this.emit(0xb0); // areturn
+    this.alive = false;
   }
 
-  // For if_icmpge etc: pops 2, pushes 0
-  adjustStackForCompare() { this.adjustStack(-2); }
-  // For iaload/aaload: pops 2 (arrayref + index), pushes 1 (element)
-  adjustStackForArrayLoad() { this.adjustStack(-1); }
-  // Exception handler entry point: pushes exception object onto empty stack
-  adjustStackForCatch() { this.adjustStack(1); }
 }
 
 // Type descriptor helpers
@@ -474,17 +427,12 @@ function parameterLocals(params: ParamDecl[], first: number): { locals: LocalVar
 }
 
 function isRefType(t: Type): boolean {
-  return t !== "int" && t !== "long" && t !== "short" && t !== "byte" && t !== "char"
-    && t !== "float" && t !== "double" && t !== "boolean" && t !== "void";
+  return !isPrimitiveType(t) && t !== "void";
 }
 
 function isPrimitiveType(t: Type): boolean {
   return t === "int" || t === "long" || t === "short" || t === "byte" || t === "char"
     || t === "float" || t === "double" || t === "boolean";
-}
-
-function isIntegralType(t: Type): boolean {
-  return t === "int" || t === "long" || t === "short" || t === "byte" || t === "char";
 }
 
 function sameType(a: Type, b: Type): boolean {
@@ -496,73 +444,8 @@ function sameType(a: Type, b: Type): boolean {
   return false;
 }
 
-const WIDENING_RANK: Record<string, number> = {
-  byte: 0, short: 1, int: 2, long: 3, float: 4, double: 5, char: 2 /* char → int level */
-};
-
-function isAssignable(to: Type, from: Type): boolean {
-  if (sameType(to, from)) return true;
-  if (isRefType(to) && isRefType(from)) return true;
-  // byte/short/char are all ints on JVM — allow narrowing assignments between them and int
-  if (isIntLike(to) && isIntLike(from)) return true;
-  const toR = typeof to === "string" ? WIDENING_RANK[to] : undefined;
-  const fromR = typeof from === "string" ? WIDENING_RANK[from] : undefined;
-  if (toR !== undefined && fromR !== undefined) return toR >= fromR;
-  return false;
-}
-
 function isKnownClass(ctx: CompileContext, cls: string): boolean {
   return cls === "java/lang/Object" || ctx.classSupers.has(cls) || !!getKnownClassInfo(cls);
-}
-
-function isAssignableInContext(ctx: CompileContext, to: Type, from: Type): boolean {
-  if (sameType(to, from)) return true;
-
-  // Widening primitive conversions
-  if (isPrimitiveType(to) && isPrimitiveType(from)) return isAssignable(to, from);
-  // Boxing, then widening reference conversion (JLS 5.1.7).
-  if (isPrimitiveType(from)) {
-    const boxed = boxedType(from);
-    return !!boxed && isRefType(to) && isAssignableInContext(ctx, to, boxed);
-  }
-  if (isPrimitiveType(to)) return unboxesTo(ctx, to, from);
-
-  // Array assignments: exact array type or to Object.
-  if (typeof to === "object" && "array" in to) {
-    return typeof from === "object" && "array" in from && isAssignableInContext(ctx, to.array, from.array);
-  }
-  if (typeof from === "object" && "array" in from) {
-    const toCls = toInternalClassName(ctx, to);
-    return toCls === "java/lang/Object";
-  }
-
-  const toCls = toInternalClassName(ctx, to);
-  const fromCls = toInternalClassName(ctx, from);
-  if (!toCls || !fromCls) return isAssignable(to, from);
-  if (toCls === "java/lang/Object") return true;
-  if (fromCls === "java/lang/Object") return true;
-  if (isClassSupertype(ctx, toCls, fromCls)) return true;
-
-  // If both classes are known in hierarchy and not related, reject.
-  if (isKnownClass(ctx, toCls) && isKnownClass(ctx, fromCls)) return false;
-  // Unknown external hierarchy: keep permissive compatibility.
-  return true;
-}
-
-function isCastConvertible(to: Type, from: Type): boolean {
-  if (sameType(to, from)) return true;
-  const toPrim = isPrimitiveType(to);
-  const fromPrim = isPrimitiveType(from);
-  if (toPrim && fromPrim) {
-    // All numeric primitives can cast between each other
-    const numerics: string[] = ["byte", "short", "char", "int", "long", "float", "double"];
-    return numerics.includes(to as string) && numerics.includes(from as string);
-  }
-  // Unboxing cast: reference → primitive (e.g., (int) someObject)
-  if (toPrim && !fromPrim) return true;
-  // Boxing cast: primitive → reference (e.g., (Object) someInt)
-  if (!toPrim && fromPrim) return true;
-  return true;
 }
 
 /** Map from primitive type to its wrapper class and unbox method. */
@@ -588,15 +471,37 @@ const BOX_INFO: Record<string, { wrapper: string; desc: string }> = {
   char:    { wrapper: "java/lang/Character", desc: "(C)Ljava/lang/Character;" },
 };
 
-function mergeTernaryType(a: Type, b: Type): Type {
+/**
+ * The type of a conditional expression whose operands have types `a` and `b`
+ * (JLS 15.25): boolean, a numeric type, or else the boxed operands' least
+ * upper bound. `bExpr`, when given, is the operand of type `b`, for the rule
+ * that an int constant does not widen a byte, short or char operand.
+ */
+function mergeTernaryType(ctx: CompileContext, a: Type, b: Type, aExpr?: Expr, bExpr?: Expr): Type {
   if (sameType(a, b)) return a;
-  const numOrder = ["byte", "short", "char", "int", "long", "float", "double"] as const;
-  const ai = numOrder.indexOf(a as typeof numOrder[number]);
-  const bi = numOrder.indexOf(b as typeof numOrder[number]);
-  if (ai >= 0 && bi >= 0) return numOrder[Math.max(ai, bi)];
-  if ((a === "int" && b === "boolean") || (a === "boolean" && b === "int")) return "int";
-  if (isRefType(a) && isRefType(b)) return { className: "java/lang/Object" };
-  return a;
+  if (isBooleanType(ctx, a) && isBooleanType(ctx, b)) return "boolean";
+  const pa = isPrimitiveType(a) ? a : unboxedType(ctx, a);
+  const pb = isPrimitiveType(b) ? b : unboxedType(ctx, b);
+  if (pa && pb && pa !== "boolean" && pb !== "boolean") {
+    if ((pa === "byte" && pb === "short") || (pa === "short" && pb === "byte")) return "short";
+    const fits = (t: Type, other: Type, otherExpr?: Expr) => {
+      if ((t !== "byte" && t !== "short" && t !== "char") || other !== "int" || !otherExpr) return false;
+      const value = constantValue(ctx, otherExpr);
+      return typeof value === "number" && narrowPrimitive(value, t) === value;
+    };
+    if (fits(pa, pb, bExpr)) return pa;
+    if (fits(pb, pa, aExpr)) return pb;
+    return binaryPromotion(ctx, pa, pb)!;
+  }
+  const ra = isPrimitiveType(a) ? boxedType(a)! : a;
+  const rb = isPrimitiveType(b) ? boxedType(b)! : b;
+  if (ra === "null") return rb;
+  if (rb === "null") return ra;
+  if (isSubtypeOf(ctx, ra, rb)) return ra;
+  if (isSubtypeOf(ctx, rb, ra)) return rb;
+  const cls = toInternalClassName(ctx, ra);
+  const common = cls && ownerSearchOrder(ctx, cls).find(c => isSubtypeOf(ctx, { className: c }, rb));
+  return { className: common || "java/lang/Object" };
 }
 
 /** Resolve a simple class name against wildcard (on-demand) package imports. */
@@ -1020,15 +925,16 @@ function classRefOf(ctx: CompileContext, t: Type): string {
 }
 
 /** `t` with the class names in it, its type arguments' included, resolved. */
-function resolveTypeNames(ctx: CompileContext, t: Type): Type {
+function resolveTypeNames<T extends Type>(scope: TypeNameScope, t: T): T;
+function resolveTypeNames(scope: TypeNameScope, t: Type): Type {
   if (typeof t !== "object") return t;
-  if ("array" in t) return { array: resolveTypeNames(ctx, t.array) };
-  const className = resolveClassName(ctx, t.className);
+  if ("array" in t) return { array: resolveTypeNames(scope, t.array) };
+  const className = resolveTypeName(scope, t.className);
   if (!t.typeArgs) return className === t.className ? t : { ...t, className };
   const typeArgs = t.typeArgs.map(arg =>
     typeof arg === "object" && "wildcard" in arg
-      ? (arg.bound ? { ...arg, bound: resolveTypeNames(ctx, arg.bound) } : arg)
-      : resolveTypeNames(ctx, arg));
+      ? (arg.bound ? { ...arg, bound: resolveTypeNames(scope, arg.bound) } : arg)
+      : resolveTypeNames(scope, arg));
   return { ...t, className, typeArgs };
 }
 
@@ -1068,6 +974,8 @@ interface ResolvedMethodCandidate {
   instParamTypes?: Type[];
   /** The type of the invocation expression (JLS 15.12.3): the return type with type arguments substituted. */
   resultType?: Type;
+  /** A signature polymorphic method (JVMS 2.9.3): its descriptor returns what the context of the call needs. */
+  isSignaturePolymorphic?: boolean;
 }
 
 /**
@@ -1170,11 +1078,22 @@ function emitInvoke(
     : ctx.cp.addMethodref(owner, method, desc);
   const argCount = target.paramTypes.length;
   const hasReturn = target.returnType !== "void";
-  if (kind === "static") emitter.emitInvokestatic(mRef, argCount, hasReturn);
-  else if (kind === "special") emitter.emitInvokespecial(mRef, argCount, hasReturn);
-  else if (isInterface) emitter.emitInvokeinterface(mRef, argCount, hasReturn);
-  else emitter.emitInvokevirtual(mRef, argCount, hasReturn);
+  if (kind === "static") emitter.emitInvoke(0xb8, mRef);
+  else if (kind === "special") emitter.emitInvoke(0xb7, mRef);
+  else if (isInterface) emitter.emitInvoke(0xb9, mRef);
+  else emitter.emitInvoke(0xb6, mRef);
   if (hasReturn && target.resultType) emitGenericCast(ctx, emitter, target.returnType, target.resultType);
+  const declaring = ctx.classDecls.get(target.owner);
+  for (const t of target.decl?.throwsTypes ?? []) {
+    addThrown(ctx, declaring ? resolveClassNameInDecl(declaring, ctx.classDecls, t) : resolveClassName(ctx, t));
+  }
+}
+
+/** Record that the code being compiled may throw `exClass`, when it is a checked exception (JLS 11.1.1). */
+function addThrown(ctx: CompileContext, exClass: string): void {
+  const isSub = (sup: string) => isClassSupertypeInMaps(ctx.classSupers, sup, exClass);
+  if (isSub("java/lang/Throwable") && (isSub("java/lang/RuntimeException") || isSub("java/lang/Error"))) return;
+  ctx.thrown?.add(exClass);
 }
 
 /** The constructor that `new owner(args)` or `super(args)` calls; `created` is the type being instantiated. */
@@ -1241,9 +1160,10 @@ function iterationElementType(ctx: CompileContext, iterable: Type): Type {
   return arg ? upperBound(arg) : OBJECT_TYPE;
 }
 
-/** The type of an invocation, Object when it does not resolve. */
-function resultTypeOf(resolved: ResolvedMethodCandidate | undefined): Type {
-  return resolved ? resolved.resultType ?? resolved.returnType : OBJECT_TYPE;
+/** The type of an invocation; `unresolved` is the error when it does not resolve. */
+function resultTypeOf(resolved: ResolvedMethodCandidate | undefined, unresolved: () => Error): Type {
+  if (!resolved) throw unresolved();
+  return resolved.resultType ?? resolved.returnType;
 }
 
 /** The class type `new C<...>(...)` creates, before a diamond's type arguments are inferred. */
@@ -1374,6 +1294,7 @@ function resolveMethodCandidateByTypes(
       decl: m.decl,
       instParamTypes: inst.paramTypes,
       resultType: inst.resultType,
+      isSignaturePolymorphic: m.isSignaturePolymorphic,
     };
   };
   const n = argTypes.length;
@@ -1381,7 +1302,8 @@ function resolveMethodCandidateByTypes(
   const fixedArity = overloads.filter(m => m.paramTypes.length === n);
 
   // A signature polymorphic method takes the arguments as they are typed and
-  // returns Object (JLS 15.12.3); the cast or statement around it does the rest.
+  // returns Object, unless a cast or an expression statement gives the call
+  // another result type (JLS 15.12.3); see compileCall.
   const polymorphic = overloads.length === 1 && overloads[0].isSignaturePolymorphic ? overloads[0] : undefined;
   if (polymorphic) {
     return toCandidate({ ...polymorphic, paramTypes: argTypes, returnType: OBJECT_TYPE }, false);
@@ -1539,21 +1461,42 @@ function isPrimitiveWidening(to: Type, from: Type): boolean {
 
 /**
  * `sub` is a subtype of `sup` (JLS 4.10), as far as the source and the loaded
- * classes tell. Unlike assignment checks, an unknown class is no subtype of
- * anything but itself and Object.
+ * classes tell: an unknown class is no subtype of anything but itself and Object.
  */
 function isSubtypeOf(ctx: CompileContext, sup: Type, sub: Type): boolean {
+  if (sameType(sup, sub)) return true;
   if (isPrimitiveType(sup) || isPrimitiveType(sub)) {
     return isPrimitiveType(sup) && isPrimitiveType(sub) && isPrimitiveWidening(sup, sub);
   }
-  const supCls = toInternalClassName(ctx, sup);
-  if (typeof sub === "object" && "array" in sub) {
-    if (typeof sup === "object" && "array" in sup) return isSubtypeOf(ctx, sup.array, sub.array);
+  if (sub === "null") return isRefType(sup);
+  if (isArrayType(sub)) {
+    if (isArrayType(sup)) {
+      return isPrimitiveType(sup.array) || isPrimitiveType(sub.array)
+        ? sameType(sup.array, sub.array)
+        : isSubtypeOf(ctx, sup.array, sub.array);
+    }
+    const supCls = toInternalClassName(ctx, sup);
     return supCls === "java/lang/Object" || supCls === "java/lang/Cloneable" || supCls === "java/io/Serializable";
   }
+  if (isArrayType(sup)) return false;
+  const supCls = toInternalClassName(ctx, sup);
   const subCls = toInternalClassName(ctx, sub);
-  if (!supCls || !subCls) return false;
-  return isClassSupertype(ctx, supCls, subCls);
+  return !!supCls && !!subCls && isClassSupertype(ctx, supCls, subCls);
+}
+
+/**
+ * Widening reference conversion (JLS 5.1.5): `sub` is a subtype of `sup`, or
+ * one of two classes has supertypes this compiler cannot see, which is let through.
+ */
+function isWideningReference(ctx: CompileContext, sup: Type, sub: Type): boolean {
+  if (isSubtypeOf(ctx, sup, sub)) return true;
+  const supCls = toInternalClassName(ctx, sup);
+  const subCls = toInternalClassName(ctx, sub);
+  return !!supCls && !!subCls && (!isKnownClass(ctx, supCls) || !isKnownClass(ctx, subCls));
+}
+
+function isArrayType(t: Type): t is { array: Type } {
+  return typeof t === "object" && "array" in t;
 }
 
 /** Wrapper class of a primitive type, and the primitive type a wrapper unboxes to. */
@@ -1567,16 +1510,230 @@ function unboxedType(ctx: CompileContext, t: Type): Type | undefined {
   return Object.keys(UNBOX_INFO).find(p => UNBOX_INFO[p].wrapper === cls) as Type | undefined;
 }
 
-/**
- * Unboxing, then widening primitive conversion (JLS 5.1.8). A reference that
- * is not a wrapper (a type argument this compiler could not infer, erased to
- * Object or a bound such as Number) is converted through Number, or through
- * the wrapper of `to` for char and boolean.
- */
-function unboxesTo(ctx: CompileContext, to: Type, from: Type): boolean {
-  const unboxed = unboxedType(ctx, from);
-  if (unboxed) return isPrimitiveWidening(to, unboxed);
-  return toInternalClassName(ctx, from) === "java/lang/Object" && to !== "void";
+function isBooleanType(ctx: CompileContext, t: Type): boolean {
+  return t === "boolean" || unboxedType(ctx, t) === "boolean";
+}
+
+/** The type of `a op b` (JLS 15.17-15.24), failing for operand types the operator does not take. */
+function binaryType(ctx: CompileContext, op: string, a: Type, b: Type): Type {
+  const fail = (): never => {
+    throw new Error(`Bad operand types for '${op}': ${typeToDescriptor(a)} and ${typeToDescriptor(b)}`);
+  };
+  const isString = (t: Type) => t === "String" || toInternalClassName(ctx, t) === "java/lang/String";
+  switch (op) {
+    case "+":
+      if (isString(a) || isString(b)) return "String";
+      return binaryPromotion(ctx, a, b) ?? fail();
+    case "-": case "*": case "/": case "%":
+      return binaryPromotion(ctx, a, b) ?? fail();
+    case "<<": case ">>": case ">>>": {
+      const left = unaryPromotion(ctx, a);
+      const right = unaryPromotion(ctx, b);
+      const integral = (t: Type | undefined) => t === "int" || t === "long";
+      return integral(left) && integral(right) ? left! : fail();
+    }
+    case "&": case "|": case "^": {
+      if (isBooleanType(ctx, a) && isBooleanType(ctx, b)) return "boolean";
+      const t = binaryPromotion(ctx, a, b);
+      return t === "int" || t === "long" ? t : fail();
+    }
+    case "&&": case "||":
+      return isBooleanType(ctx, a) && isBooleanType(ctx, b) ? "boolean" : fail();
+    case "<": case ">": case "<=": case ">=":
+      return binaryPromotion(ctx, a, b) ? "boolean" : fail();
+    case "==": case "!=": {
+      if (isPrimitiveType(a) || isPrimitiveType(b)) {
+        const numeric = !!binaryPromotion(ctx, a, b);
+        return numeric || (isBooleanType(ctx, a) && isBooleanType(ctx, b)) ? "boolean" : fail();
+      }
+      return isCastable(ctx, a, b) ? "boolean" : fail();
+    }
+  }
+  return fail();
+}
+
+/** A value of a constant expression: char and the int-like types as numbers, long as a bigint. */
+type Constant = number | bigint | boolean | string;
+
+const fieldsBeingEvaluated = new Set<FieldDecl>();
+
+/** The value of `expr` when it is a constant expression (JLS 15.29), or undefined. */
+function constantValue(ctx: CompileContext, expr: Expr): Constant | undefined {
+  switch (expr.kind) {
+    case "intLit": case "charLit": case "floatLit": case "doubleLit": case "boolLit": case "stringLit": return expr.value;
+    case "longLit": return expr.value;
+    case "ident": {
+      const local = findLocal(ctx, expr.name);
+      if (local) return local.constant;
+      const own = ctx.fieldMap.get(expr.name);
+      return own ? fieldConstant(ctx, own) : memberConstant(ctx, ctx.className, expr.name);
+    }
+    case "fieldAccess": {
+      const owner = staticClassRefOf(ctx, expr.object);
+      return owner ? memberConstant(ctx, owner, expr.field) : undefined;
+    }
+    case "cast": {
+      const value = constantValue(ctx, expr.expr);
+      return value === undefined ? undefined : convertConstant(value, expr.type);
+    }
+    case "ternary": {
+      const cond = constantValue(ctx, expr.cond);
+      const a = constantValue(ctx, expr.thenExpr);
+      const b = constantValue(ctx, expr.elseExpr);
+      if (typeof cond !== "boolean" || a === undefined || b === undefined) return undefined;
+      return convertConstant(cond ? a : b, inferType(ctx, expr));
+    }
+    case "unary": {
+      const value = constantValue(ctx, expr.operand);
+      if (value === undefined) return undefined;
+      if (expr.op === "!") return typeof value === "boolean" ? !value : undefined;
+      const type = inferType(ctx, expr);
+      const v = convertConstant(value, type);
+      if (expr.op === "-") return convertConstant(typeof v === "bigint" ? -v : -(v as number), type);
+      if (expr.op === "~") return convertConstant(typeof v === "bigint" ? ~v : ~(v as number), type);
+      return v;
+    }
+    case "binary": {
+      const left = constantValue(ctx, expr.left);
+      const right = constantValue(ctx, expr.right);
+      if (left === undefined || right === undefined) return undefined;
+      return binaryConstant(ctx, expr.op, left, right, inferType(ctx, expr.left), inferType(ctx, expr.right));
+    }
+    default: return undefined;
+  }
+}
+
+/** The value of field `name` of `owner` or a supertype when it is a constant variable. */
+function memberConstant(ctx: CompileContext, owner: string, name: string): Constant | undefined {
+  const field = lookupField(ctx, owner, name);
+  if (!field) return undefined;
+  const decl = ctx.classDecls.get(field.owner);
+  if (decl) return fieldConstant(ctx, decl.fields.find(f => f.name === name));
+  const value = getKnownClassInfo(field.owner)?.fields[name]?.constant;
+  if (value === undefined) return undefined;
+  return field.type === "boolean" ? value !== 0 : convertConstant(value, field.type);
+}
+
+/** A final field initialized with a constant expression is a constant variable (JLS 4.12.4). */
+function fieldConstant(ctx: CompileContext, field: FieldDecl | undefined): Constant | undefined {
+  if (!field?.isFinal || !field.initializer || fieldsBeingEvaluated.has(field)) return undefined;
+  fieldsBeingEvaluated.add(field);
+  try {
+    const value = constantValue(ctx, field.initializer);
+    return value === undefined ? undefined : convertConstant(value, field.type);
+  } finally {
+    fieldsBeingEvaluated.delete(field);
+  }
+}
+
+function binaryConstant(ctx: CompileContext, op: string, left: Constant, right: Constant, lt: Type, rt: Type): Constant | undefined {
+  if (typeof left === "boolean" && typeof right === "boolean") {
+    switch (op) {
+      case "&&": case "&": return left && right;
+      case "||": case "|": return left || right;
+      case "^": case "!=": return left !== right;
+      case "==": return left === right;
+    }
+    return undefined;
+  }
+  if (typeof left === "string" || typeof right === "string") {
+    if (op !== "+") return undefined;
+    const a = constantString(left, lt), b = constantString(right, rt);
+    return a === undefined || b === undefined ? undefined : a + b;
+  }
+  if (typeof left === "boolean" || typeof right === "boolean") return undefined;
+  if (op === "<<" || op === ">>" || op === ">>>") {
+    const type = unaryPromotion(ctx, lt)!;
+    const a = convertConstant(left, type);
+    const n = Number(BigInt.asIntN(32, convertConstant(right, "long") as bigint)) & (type === "long" ? 63 : 31);
+    if (typeof a === "bigint") {
+      if (op === "<<") return BigInt.asIntN(64, a << BigInt(n));
+      if (op === ">>") return a >> BigInt(n);
+      return BigInt.asIntN(64, BigInt.asUintN(64, a) >> BigInt(n));
+    }
+    return op === "<<" ? (a as number) << n : op === ">>" ? (a as number) >> n : ((a as number) >>> n) | 0;
+  }
+  const type = binaryPromotion(ctx, lt, rt)!;
+  const a = convertConstant(left, type) as number | bigint;
+  const b = convertConstant(right, type) as number | bigint;
+  switch (op) {
+    case "<": return a < b;
+    case ">": return a > b;
+    case "<=": return a <= b;
+    case ">=": return a >= b;
+    case "==": return a == b;
+    case "!=": return a != b;
+  }
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if ((op === "/" || op === "%") && b === 0n) return undefined;
+    switch (op) {
+      case "+": return BigInt.asIntN(64, a + b);
+      case "-": return BigInt.asIntN(64, a - b);
+      case "*": return BigInt.asIntN(64, a * b);
+      case "/": return BigInt.asIntN(64, a / b);
+      case "%": return a % b;
+      case "&": return a & b;
+      case "|": return a | b;
+      case "^": return a ^ b;
+    }
+    return undefined;
+  }
+  const x = a as number, y = b as number;
+  if (type === "int") {
+    if ((op === "/" || op === "%") && y === 0) return undefined;
+    switch (op) {
+      case "+": return (x + y) | 0;
+      case "-": return (x - y) | 0;
+      case "*": return Math.imul(x, y);
+      case "/": return (x / y) | 0;
+      case "%": return x % y;
+      case "&": return x & y;
+      case "|": return x | y;
+      case "^": return x ^ y;
+    }
+    return undefined;
+  }
+  const result = op === "+" ? x + y : op === "-" ? x - y : op === "*" ? x * y : op === "/" ? x / y : op === "%" ? x % y : undefined;
+  return result === undefined ? undefined : convertConstant(result, type);
+}
+
+/** A constant in a string concatenation (JLS 5.1.11); floating-point values are not folded. */
+function constantString(value: Constant, type: Type): string | undefined {
+  if (typeof value === "string" || typeof value === "boolean" || typeof value === "bigint") return String(value);
+  if (type === "char") return String.fromCharCode(value);
+  return type === "float" || type === "double" ? undefined : String(value);
+}
+
+/** `value` converted to `type` as a cast would (JLS 5.1.2, 5.1.3); a String stays a String. */
+function convertConstant(value: Constant, type: Type): Constant | undefined {
+  if (type === "String") return typeof value === "string" ? value : undefined;
+  if (type === "boolean") return typeof value === "boolean" ? value : undefined;
+  if (typeof value === "boolean" || typeof value === "string") return undefined;
+  if (type === "long") return typeof value === "bigint" ? value : toLong(value);
+  if (type === "float") return Math.fround(Number(value));
+  if (type === "double") return Number(value);
+  const int = typeof value === "bigint"
+    ? Number(BigInt.asIntN(32, value))
+    : Number.isNaN(value) ? 0 : Math.trunc(Math.min(Math.max(value, -2147483648), 2147483647));
+  return narrowPrimitive(int, type);
+}
+
+/** A floating-point or integer value converted to long (JLS 5.1.3): NaN is 0, and out-of-range values saturate. */
+function toLong(value: number): bigint {
+  if (Number.isNaN(value)) return 0n;
+  if (value >= 9223372036854775807) return 9223372036854775807n;
+  if (value <= -9223372036854775808) return -9223372036854775808n;
+  return BigInt(Math.trunc(value));
+}
+
+/** An int value narrowed to byte, short, char or kept as int (JLS 5.1.3). */
+function narrowPrimitive(value: number, type: Type): number {
+  switch (type) {
+    case "byte": return (value << 24) >> 24;
+    case "short": return (value << 16) >> 16;
+    case "char": return value & 0xffff;
+    default: return value | 0;
+  }
 }
 
 /** A lambda or method reference argument. */
@@ -1637,7 +1794,7 @@ function isStrictInvocationCompatible(ctx: CompileContext, param: Type, arg: Typ
   if (isPrimitiveType(param) || isPrimitiveType(arg)) {
     return isPrimitiveType(param) && isPrimitiveType(arg) && isPrimitiveWidening(param, arg);
   }
-  return isAssignableInContext(ctx, param, arg);
+  return isWideningReference(ctx, param, arg);
 }
 
 /** Loose invocation context: strict, or boxing or unboxing followed by widening (JLS 5.3). */
@@ -1646,10 +1803,122 @@ function isLooseInvocationCompatible(ctx: CompileContext, param: Type, arg: Type
   if (isFunctionalArg(argExpr)) return false;
   if (isPrimitiveType(arg) && isRefType(param)) {
     const boxed = boxedType(arg);
-    return !!boxed && isAssignableInContext(ctx, param, boxed);
+    return !!boxed && isWideningReference(ctx, param, boxed);
   }
-  if (isRefType(arg) && isPrimitiveType(param)) return unboxesTo(ctx, param, arg);
-  return false;
+  const unboxed = isPrimitiveType(param) ? unboxedType(ctx, arg) : undefined;
+  return !!unboxed && isPrimitiveWidening(param, unboxed);
+}
+
+/**
+ * Assignment context (JLS 5.2): what an invocation allows loosely, and a
+ * constant expression of type byte, short, char or int narrowed to byte, short
+ * or char (boxed to Byte, Short or Character) when its value fits.
+ */
+function isAssignableTo(ctx: CompileContext, target: Type, expr: Expr): boolean {
+  if (isFunctionalArg(expr)) return isFunctionalArgCompatible(ctx, target, expr);
+  if (expr.kind === "switchExpr") {
+    let assignable = true;
+    visitSwitchResults(ctx, expr, result => { assignable &&= isAssignableTo(ctx, target, result); });
+    return assignable;
+  }
+  if (isReferenceConditional(ctx, expr)) return [expr.thenExpr, expr.elseExpr].every(e => isAssignableTo(ctx, target, e));
+  const type = inferType(ctx, expr);
+  if (isLooseInvocationCompatible(ctx, target, type)) return true;
+  const narrowed = isPrimitiveType(target) ? target : unboxedType(ctx, target);
+  if (narrowed !== "byte" && narrowed !== "short" && narrowed !== "char") return false;
+  if (type !== "byte" && type !== "short" && type !== "char" && type !== "int") return false;
+  const value = constantValue(ctx, expr);
+  return typeof value === "number" && narrowPrimitive(value, narrowed) === value;
+}
+
+/**
+ * A conditional that is neither boolean nor numeric (JLS 15.25): in an
+ * assignment or invocation context it is a poly expression, and the target
+ * type must accept each operand.
+ */
+function isReferenceConditional(ctx: CompileContext, expr: Expr): expr is Expr & { kind: "ternary" } {
+  if (expr.kind !== "ternary") return false;
+  const operands = [expr.thenExpr, expr.elseExpr];
+  return operands.some(isFunctionalArg)
+    || !operands.every(o => { const t = inferType(ctx, o); return isPrimitiveType(t) || unboxedType(ctx, t); });
+}
+
+/** Visit each result expression and yielded value of a switch expression with the variables in scope where it is. */
+function visitSwitchResults(ctx: CompileContext, expr: Expr & { kind: "switchExpr" }, visit: (result: Expr) => void): void {
+  const scoped = (fn: () => void) => withScopedLocals(ctx, fn);
+  const visitStmts = (stmts: Stmt[]) => scoped(() => stmts.forEach(visitStmt));
+  const visitCases = (cases: SwitchCase[], results: boolean) => {
+    for (const c of cases) scoped(() => {
+      for (const l of c.labels) for (const b of patternBindings(ctx, l)) addLocal(ctx, b.name, b.type, true);
+      if (c.expr && results) visit(c.expr);
+      visitStmts(c.stmts ?? []);
+    });
+  };
+  const visitStmt = (s: Stmt): void => {
+    switch (s.kind) {
+      case "yield": visit(s.value); break;
+      case "varDecl": addLocal(ctx, s.name, s.isVar && s.init ? inferType(ctx, s.init) : s.type, true); break;
+      case "block": visitStmts(s.stmts); break;
+      case "labeled": visitStmt(s.stmt); break;
+      case "if": visitStmts(s.then); visitStmts(s.else_ ?? []); break;
+      case "while": case "doWhile": case "synchronized": visitStmts(s.body); break;
+      case "for": scoped(() => { if (s.init) visitStmt(s.init); visitStmts(s.body); }); break;
+      case "forEach": scoped(() => {
+        addLocal(ctx, s.varName, s.isVar ? iterationElementType(ctx, inferType(ctx, s.iterable)) : s.varType, true);
+        visitStmts(s.body);
+      }); break;
+      case "tryCatch":
+        visitStmts(s.tryBody);
+        for (const c of s.catches) scoped(() => { addLocal(ctx, c.varName, { className: resolveClassName(ctx, c.exType) }, true); visitStmts(c.body); });
+        visitStmts(s.finallyBody ?? []);
+        break;
+      case "switch": visitCases(s.cases, false); break;
+    }
+  };
+  visitCases(expr.cases, true);
+}
+
+function checkAssignable(ctx: CompileContext, target: Type, expr: Expr, what: string): void {
+  if (!isAssignableTo(ctx, target, expr)) {
+    if (isFunctionalArg(expr) && !functionTypeOf(ctx, target)) {
+      throw new Error(`Unsupported functional interface for lambda/method reference: ${typeToDescriptor(target)}`);
+    }
+    throw new Error(`Type mismatch for ${what}: cannot assign ${typeToDescriptor(inferType(ctx, expr))} to ${typeToDescriptor(target)}`);
+  }
+}
+
+/** Casting context (JLS 5.5). */
+function isCastable(ctx: CompileContext, target: Type, type: Type): boolean {
+  if (isPrimitiveType(target) && isPrimitiveType(type)) {
+    return target === type || (target !== "boolean" && type !== "boolean");
+  }
+  if (isPrimitiveType(target)) {
+    const unboxed = unboxedType(ctx, type);
+    return unboxed ? isPrimitiveWidening(target, unboxed) : isWideningReference(ctx, type, boxedType(target)!);
+  }
+  if (isPrimitiveType(type)) return isWideningReference(ctx, target, boxedType(type)!);
+  if (type === "null" || isWideningReference(ctx, target, type) || isWideningReference(ctx, type, target)) return true;
+  if (isArrayType(target) && isArrayType(type)) {
+    return !isPrimitiveType(target.array) && !isPrimitiveType(type.array) && isCastable(ctx, target.array, type.array);
+  }
+  const isInterface = (t: Type) => !isArrayType(t) && isInterfaceType(ctx, toInternalClassName(ctx, t) ?? "");
+  return (isInterface(target) && !isArrayType(type)) || (isInterface(type) && !isArrayType(target));
+}
+
+/** Unary numeric promotion (JLS 5.6): the promoted type, or undefined for a non-numeric type. */
+function unaryPromotion(ctx: CompileContext, type: Type): Type | undefined {
+  const t = isPrimitiveType(type) ? type : unboxedType(ctx, type);
+  if (t === undefined || t === "boolean") return undefined;
+  return t === "byte" || t === "short" || t === "char" ? "int" : t;
+}
+
+/** Binary numeric promotion (JLS 5.6), or undefined when an operand is not numeric. */
+function binaryPromotion(ctx: CompileContext, a: Type, b: Type): Type | undefined {
+  const pa = unaryPromotion(ctx, a);
+  const pb = unaryPromotion(ctx, b);
+  if (!pa || !pb) return undefined;
+  for (const t of ["double", "float", "long"] as const) if (pa === t || pb === t) return t;
+  return "int";
 }
 
 function resolveUnqualifiedMethodCandidate(
@@ -1684,6 +1953,13 @@ function findLocal(ctx: CompileContext, name: string): LocalVar | undefined {
   return undefined;
 }
 
+/** The local `name` as the target of an assignment, which a final local with an initializer cannot be (JLS 4.12.4). */
+function assignedLocal(ctx: CompileContext, name: string) {
+  const local = findLocal(ctx, name);
+  if (local?.isFinal) throw new Error(`Cannot assign a value to final variable '${name}'`);
+  return local;
+}
+
 function addLocal(ctx: CompileContext, name: string, type: Type, synthetic = false): number {
   // In Java, a local variable cannot shadow another local or parameter in an enclosing scope.
   // Skip synthetic locals in the check — they use compiler-internal names that may collide.
@@ -1697,7 +1973,7 @@ function addLocal(ctx: CompileContext, name: string, type: Type, synthetic = fal
   }
   const slot = ctx.nextSlot;
   ctx.nextSlot += slotSize(type);
-  ctx.locals.push({ name, type, slot, synthetic });
+  ctx.locals.push({ name, type: resolveTypeNames(ctx, type), slot, synthetic });
   return slot;
 }
 
@@ -1711,7 +1987,7 @@ function inferType(ctx: CompileContext, expr: Expr): Type {
     case "charLit": return "char";
     case "stringLit": return "String";
     case "boolLit": return "boolean";
-    case "nullLit": return { className: "java/lang/Object" };
+    case "nullLit": return "null";
     case "this": return thisType(ctx);
     case "ident": {
       const loc = findLocal(ctx, expr.name);
@@ -1720,48 +1996,16 @@ function inferType(ctx: CompileContext, expr: Expr): Type {
       if (field) return field.type;
       const inherited = ctx.inheritedFieldMap.get(expr.name);
       if (inherited) return inheritedFieldType(ctx, expr.name, inherited);
-      return { className: expr.name };
+      throw new Error(`Cannot find symbol: variable ${expr.name}`);
     }
-    case "binary": {
-      if (["+", "-", "*", "/", "%"].includes(expr.op)) {
-        const lt0 = inferType(ctx, expr.left);
-        const rt0 = inferType(ctx, expr.right);
-        // String concatenation
-        if (expr.op === "+" && (lt0 === "String" || rt0 === "String")) return "String";
-        // Binary numeric promotion unboxes its operands first (JLS 5.6).
-        const lt = unboxedType(ctx, lt0) ?? lt0;
-        const rt = unboxedType(ctx, rt0) ?? rt0;
-        // Numeric promotion
-        if (lt === "double" || rt === "double") return "double";
-        if (lt === "float" || rt === "float") return "float";
-        if (lt === "long" || rt === "long") return "long";
-        return "int"; // byte/short/char promote to int
-      }
-      if (["<<", ">>", ">>>"].includes(expr.op)) {
-        const lt0 = inferType(ctx, expr.left);
-        const lt = unboxedType(ctx, lt0) ?? lt0;
-        return lt === "long" ? "long" : "int";
-      }
-      if (["&", "|", "^"].includes(expr.op)) {
-        const lt0 = inferType(ctx, expr.left);
-        const rt0 = inferType(ctx, expr.right);
-        const lt = unboxedType(ctx, lt0) ?? lt0;
-        const rt = unboxedType(ctx, rt0) ?? rt0;
-        if (lt === "boolean" && rt === "boolean") return "boolean";
-        if (lt === "long" || rt === "long") return "long";
-        return "int";
-      }
-      return "boolean"; // comparison operators
-    }
+    case "binary": return binaryType(ctx, expr.op, inferType(ctx, expr.left), inferType(ctx, expr.right));
     case "unary": {
-      if (expr.op === "!") return "boolean";
-      const t0 = inferType(ctx, expr.operand);
-      const t = unboxedType(ctx, t0) ?? t0;
-      if (expr.op === "~") return t === "long" ? "long" : "int";
-      if (t === "double") return "double";
-      if (t === "float") return "float";
-      if (t === "long") return "long";
-      return "int";
+      const t = inferType(ctx, expr.operand);
+      const promoted = expr.op === "!" ? (isBooleanType(ctx, t) ? "boolean" : undefined) : unaryPromotion(ctx, t);
+      if (!promoted || (expr.op === "~" && promoted !== "int" && promoted !== "long")) {
+        throw new Error(`Bad operand type for '${expr.op}': ${typeToDescriptor(t)}`);
+      }
+      return promoted;
     }
     case "newExpr": {
       const created = newExprType(ctx, expr);
@@ -1772,29 +2016,23 @@ function inferType(ctx: CompileContext, expr: Expr): Type {
     case "call": {
       const classRef = expr.object && staticClassRefOf(ctx, expr.object);
       if (classRef) {
-        return resultTypeOf(resolveMethodCandidate(ctx, classRef, expr.method, expr.args, true));
+        return resultTypeOf(resolveMethodCandidate(ctx, classRef, expr.method, expr.args, true),
+          () => cannotResolveMethod(ctx, classRef, expr.method, expr.args));
       }
       if (expr.object) {
         const objType = inferType(ctx, expr.object);
-        const ownerClass = toInternalClassName(ctx, objType) ?? "java/lang/Object";
-        const resolved = resolveMethodCandidate(ctx, ownerClass, expr.method, expr.args, false, objType);
-        if (resolved) return resultTypeOf(resolved);
-      } else {
-        const resolved = resolveUnqualifiedMethodCandidate(ctx, expr.method, expr.args);
-        if (resolved) return resultTypeOf(resolved);
-        // Static import-on-demand method
-        if (ctx.staticWildcardImports.length > 0) {
-          for (const owner of ctx.staticWildcardImports) {
-            const resolved = resolveMethodCandidate(ctx, owner, expr.method, expr.args, true);
-            if (resolved) return resultTypeOf(resolved);
-          }
-        }
+        const ownerClass = isArrayType(objType) ? "java/lang/Object" : toInternalClassName(ctx, objType) ?? "java/lang/Object";
+        return resultTypeOf(resolveMethodCandidate(ctx, ownerClass, expr.method, expr.args, false, objType),
+          () => cannotResolveMethod(ctx, ownerClass, expr.method, expr.args));
       }
-      return OBJECT_TYPE;
+      const resolved = resolveUnqualifiedMethodCandidate(ctx, expr.method, expr.args)
+        ?? ctx.staticWildcardImports.map((owner: string) => resolveMethodCandidate(ctx, owner, expr.method, expr.args, true)).find(Boolean);
+      return resultTypeOf(resolved, () => cannotResolveMethod(ctx, ctx.className, expr.method, expr.args));
     }
     case "staticCall": {
       const internalName = resolveClassName(ctx, expr.className);
-      return resultTypeOf(resolveMethodCandidate(ctx, internalName, expr.method, expr.args, true));
+      return resultTypeOf(resolveMethodCandidate(ctx, internalName, expr.method, expr.args, true),
+        () => cannotResolveMethod(ctx, internalName, expr.method, expr.args));
     }
     case "fieldAccess": {
       const classRef = staticClassRefOf(ctx, expr.object);
@@ -1817,33 +2055,25 @@ function inferType(ctx: CompileContext, expr: Expr): Type {
     case "postIncrement": return inferType(ctx, expr.operand);
     case "preIncrement": return inferType(ctx, expr.operand);
     case "instanceof": return "boolean";
-    case "staticField":
-      return lookupField(ctx, resolveClassName(ctx, expr.className), expr.field)?.type ?? { className: "java/lang/Object" };
     case "arrayAccess": {
       const arrType = inferType(ctx, expr.array);
-      if (typeof arrType === "object" && "array" in arrType) return arrType.array;
-      return "int"; // fallback
+      if (!isArrayType(arrType)) throw new Error(`Array required, but ${typeToDescriptor(arrType)} found`);
+      if (unaryPromotion(ctx, inferType(ctx, expr.index)) !== "int") {
+        throw new Error(`Array index must be an int, not ${typeToDescriptor(inferType(ctx, expr.index))}`);
+      }
+      return arrType.array;
     }
     case "arrayInit":
     case "newArray": return resolveTypeNames(ctx, expr.type);
     case "superCall": return "void";
-    case "ternary": return mergeTernaryType(inferType(ctx, expr.thenExpr), inferType(ctx, expr.elseExpr));
+    case "ternary": return mergeTernaryType(ctx, inferType(ctx, expr.thenExpr), inferType(ctx, expr.elseExpr), expr.thenExpr, expr.elseExpr);
     case "switchExpr": {
       let current: Type | undefined;
-      for (const c of expr.cases) {
-        if (c.expr) {
-          const t = inferType(ctx, c.expr);
-          current = current ? mergeTernaryType(current, t) : t;
-        } else if (c.stmts) {
-          for (const s of c.stmts) {
-            if (s.kind === "yield") {
-              const t = inferType(ctx, s.value);
-              current = current ? mergeTernaryType(current, t) : t;
-            }
-          }
-        }
-      }
-      return current ?? { className: "java/lang/Object" };
+      visitSwitchResults(ctx, expr, e => {
+        const t = inferType(ctx, e);
+        current = current ? mergeTernaryType(ctx, current, t, undefined, e) : t;
+      });
+      return current ?? OBJECT_TYPE;
     }
     case "lambda": return { className: "java/lang/Object" };
     case "methodRef": return { className: "java/lang/Object" };
@@ -1889,31 +2119,48 @@ function emitArrayOf(ctx: CompileContext, emitter: BytecodeEmitter, elemType: Ty
   emitIntConst(ctx, emitter, elements.length);
   emitNewArray(ctx, emitter, elemType);
   elements.forEach((element, i) => {
-    emitter.emitPush(0x59); // dup
+    emitter.emit(0x59); // dup
     emitIntConst(ctx, emitter, i);
     compileExpr(ctx, emitter, element, elemType);
     emitter.emit(arrayStoreOpcode(elemType));
-    emitter.adjustStack(-3);
   });
 }
 
-function emitArrayCreation(ctx: CompileContext, emitter: BytecodeEmitter, type: Type, dims: Expr[]): void {
+/** The index of an array access, promoted to int (JLS 15.10.3); inferring the access checks its type. */
+function compileIndex(ctx: CompileContext, emitter: BytecodeEmitter, access: Expr & { kind: "arrayAccess" }): void {
+  inferType(ctx, access);
+  compileExpr(ctx, emitter, access.index);
+  emitAssignmentConversion(ctx, emitter, inferType(ctx, access.index), "int");
+}
+
+function emitArrayCreation(ctx: CompileContext, emitter: BytecodeEmitter, type: ArrayType, dims: Expr[]): void {
   for (const dim of dims) {
-    ensureAssignable(ctx, "int", inferType(ctx, dim), "array dimension");
-    compileExpr(ctx, emitter, dim, "int");
+    const dimType = inferType(ctx, dim);
+    if (unaryPromotion(ctx, dimType) !== "int") {
+      throw new Error(`Array dimension must be an int, not ${typeToDescriptor(dimType)}`);
+    }
+    compileExpr(ctx, emitter, dim);
+    emitAssignmentConversion(ctx, emitter, dimType, "int");
   }
   if (dims.length === 1) {
-    emitNewArray(ctx, emitter, (type as { array: Type }).array);
+    emitNewArray(ctx, emitter, type.array);
     return;
   }
   emitter.emit(0xc5); // multianewarray
   emitter.emitU16(ctx.cp.addClass(typeToDescriptor(type)));
   emitter.emit(dims.length);
-  emitter.adjustStack(1 - dims.length);
 }
 
 function emitIntConst(ctx: CompileContext, emitter: BytecodeEmitter, value: number): void {
   if (!emitter.emitIconst(value)) emitter.emitLdc(ctx.cp.addInteger(value));
+}
+
+function emitConstant(ctx: CompileContext, emitter: BytecodeEmitter, value: Constant, type: Type): void {
+  if (typeof value === "string") emitter.emitLdc(ctx.cp.addString(value));
+  else if (type === "long") emitter.emitLconst(value as bigint);
+  else if (type === "float") emitter.emitFconst(value as number);
+  else if (type === "double") emitter.emitDconst(value as number);
+  else emitIntConst(ctx, emitter, typeof value === "boolean" ? +value : value as number);
 }
 
 /**
@@ -1941,41 +2188,19 @@ function compileCallArgs(
 }
 
 function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, expectedType?: Type): void {
+  // A name of a constant variable compiles to its value (JLS 13.1).
+  const constant = expr.kind === "ident" || expr.kind === "fieldAccess" ? constantValue(ctx, expr) : undefined;
+  if (constant !== undefined) {
+    emitConstant(ctx, emitter, constant, inferType(ctx, expr));
+    return;
+  }
   switch (expr.kind) {
-    case "intLit": {
-      if (!emitter.emitIconst(expr.value)) {
-        const cpIdx = ctx.cp.addInteger(expr.value);
-        emitter.emitLdc(cpIdx);
-      }
+    case "intLit": case "longLit": case "floatLit": case "doubleLit": case "charLit": case "boolLit":
+      emitConstant(ctx, emitter, expr.value, inferType(ctx, expr));
       break;
-    }
-    case "longLit": {
-      emitter.emitLconst(expr.value, ctx.cp);
-      break;
-    }
-    case "floatLit": {
-      emitter.emitFconst(expr.value, ctx.cp);
-      break;
-    }
-    case "doubleLit": {
-      emitter.emitDconst(expr.value, ctx.cp);
-      break;
-    }
-    case "charLit": {
-      // char is stored as int on JVM
-      if (!emitter.emitIconst(expr.value)) {
-        const cpIdx = ctx.cp.addInteger(expr.value);
-        emitter.emitLdc(cpIdx);
-      }
-      break;
-    }
     case "stringLit": {
       const cpIdx = ctx.cp.addString(expr.value);
       emitter.emitLdc(cpIdx);
-      break;
-    }
-    case "boolLit": {
-      emitter.emitIconst(expr.value ? 1 : 0);
       break;
     }
     case "nullLit": {
@@ -2017,9 +2242,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
         emitGenericCast(ctx, emitter, inherited.type, inheritedFieldType(ctx, expr.name, inherited));
         break;
       }
-      // Must be a class name reference — push as-is (will be consumed by field/method access)
-      // We handle this in the call/fieldAccess cases
-      break;
+      throw new Error(`Cannot find symbol: variable ${expr.name}`);
     }
     case "binary": {
       const leftRaw = inferType(ctx, expr.left);
@@ -2040,12 +2263,10 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
         compileExpr(ctx, emitter, operand);
         if (raw !== type) emitAssignmentConversion(ctx, emitter, raw, type);
       };
+      binaryType(ctx, expr.op, leftRaw, rightRaw);
 
       // Logical operators with short-circuit
       if (expr.op === "&&") {
-        if (!(leftType === "boolean" && rightType === "boolean")) {
-          throw new Error("Operator '&&' requires boolean operands");
-        }
         compileOperand(expr.left, leftRaw, leftType);
         const patchFalse = emitter.emitBranch(0x99); // ifeq
         compileOperand(expr.right, rightRaw, rightType);
@@ -2056,9 +2277,6 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
         break;
       }
       if (expr.op === "||") {
-        if (!(leftType === "boolean" && rightType === "boolean")) {
-          throw new Error("Operator '||' requires boolean operands");
-        }
         compileOperand(expr.left, leftRaw, leftType);
         const patchEvalRight = emitter.emitBranch(0x99); // ifeq
         emitter.emitIconst(1);
@@ -2079,66 +2297,14 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
         break;
       }
 
-      // Numeric promotion: determine the promoted type
-      function promoteNumeric(a: Type, b: Type): Type {
-        if (a === "double" || b === "double") return "double";
-        if (a === "float" || b === "float") return "float";
-        if (a === "long" || b === "long") return "long";
-        return "int";
-      }
-      function promoteIntegral(a: Type, b: Type): Type {
-        return (a === "long" || b === "long") ? "long" : "int";
-      }
-
-      // Type check for arithmetic operators
-      if (["+", "-", "*", "/", "%"].includes(expr.op)) {
-        if (!isPrimitiveType(leftType) || !isPrimitiveType(rightType) || leftType === "boolean" || rightType === "boolean") {
-          throw new Error(`Operator '${expr.op}' requires numeric operands`);
-        }
-      }
-      if (["&", "|", "^"].includes(expr.op)) {
-        if (!isIntegralType(leftType) || !isIntegralType(rightType)) {
-          throw new Error(`Operator '${expr.op}' requires integral operands`);
-        }
-      }
-      if (["<<", ">>", ">>>"].includes(expr.op)) {
-        if (!isIntegralType(leftType) || !isIntegralType(rightType)) {
-          throw new Error(`Operator '${expr.op}' requires integral operands`);
-        }
-      }
-      if (["<", ">", "<=", ">="].includes(expr.op)) {
-        if (!isPrimitiveType(leftType) || !isPrimitiveType(rightType) || leftType === "boolean" || rightType === "boolean") {
-          throw new Error(`Operator '${expr.op}' requires numeric operands`);
-        }
-      }
-      if (expr.op === "==" || expr.op === "!=") {
-        const leftRef = isRefType(leftType);
-        const rightRef = isRefType(rightType);
-        if (leftRef !== rightRef) {
-          throw new Error(`Operator '${expr.op}' requires operands of compatible categories`);
-        }
-        if (!leftRef && !rightRef && !sameType(leftType, rightType)) {
-          // Allow numeric comparison with promotion
-          if (leftType === "boolean" || rightType === "boolean") {
-            throw new Error(`Operator '${expr.op}' requires operands of the same primitive type`);
-          }
-        }
-      }
-
-      const promoted = (expr.op === "==" || expr.op === "!=")
-        && (isRefType(leftType) || isRefType(rightType))
-        ? leftType // ref compare, no promotion
-        : ["&", "|", "^"].includes(expr.op)
-          ? promoteIntegral(leftType, rightType)
-        : promoteNumeric(leftType, rightType);
+      const promoted = refEquality ? leftType : binaryPromotion(ctx, leftType, rightType)!;
 
       if (["<<", ">>", ">>>"].includes(expr.op)) {
-        const promotedLeft = leftType === "long" ? "long" : "int";
+        const promotedLeft = unaryPromotion(ctx, leftType)!;
         compileOperand(expr.left, leftRaw, leftType);
-        emitWideningConversion(emitter, leftType, promotedLeft);
+        emitPrimitiveConversion(emitter, leftType, promotedLeft);
         compileOperand(expr.right, rightRaw, rightType);
-        emitWideningConversion(emitter, rightType, "int");
-        emitNarrowingConversion(emitter, rightType, "int");
+        emitPrimitiveConversion(emitter, rightType, "int");
         if (promotedLeft === "long") {
           if (expr.op === "<<") emitter.emit(0x79); // lshl
           else if (expr.op === ">>") emitter.emit(0x7b); // lshr
@@ -2153,9 +2319,9 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
 
       // Emit operands with widening
       compileOperand(expr.left, leftRaw, leftType);
-      if (!isRefType(leftType)) emitWideningConversion(emitter, leftType, promoted);
+      if (!isRefType(leftType)) emitPrimitiveConversion(emitter, leftType, promoted);
       compileOperand(expr.right, rightRaw, rightType);
-      if (!isRefType(rightType)) emitWideningConversion(emitter, rightType, promoted);
+      if (!isRefType(rightType)) emitPrimitiveConversion(emitter, rightType, promoted);
 
       // Emit operation based on promoted type
       if (promoted === "double") {
@@ -2166,7 +2332,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
           case "/": emitter.emit(0x6f); break; // ddiv
           case "%": emitter.emit(0x73); break; // drem
           case "==": case "!=": case "<": case ">": case "<=": case ">=": {
-            emitter.emitPush(0x97); // dcmpl → int
+            emitter.emit(expr.op === "<" || expr.op === "<=" ? 0x98 : 0x97); // dcmpg / dcmpl: NaN makes the comparison false
             const jumpOp = { "==": 0x9a, "!=": 0x99, "<": 0x9c, ">": 0x9e, "<=": 0x9d, ">=": 0x9b }[expr.op]!;
             const patchFalse = emitter.emitBranch(jumpOp);
             emitter.emitIconst(1);
@@ -2186,7 +2352,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
           case "/": emitter.emit(0x6e); break; // fdiv
           case "%": emitter.emit(0x72); break; // frem
           case "==": case "!=": case "<": case ">": case "<=": case ">=": {
-            emitter.emitPush(0x95); // fcmpl → int
+            emitter.emit(expr.op === "<" || expr.op === "<=" ? 0x96 : 0x95); // fcmpg / fcmpl: NaN makes the comparison false
             const jumpOp = { "==": 0x9a, "!=": 0x99, "<": 0x9c, ">": 0x9e, "<=": 0x9d, ">=": 0x9b }[expr.op]!;
             const patchFalse = emitter.emitBranch(jumpOp);
             emitter.emitIconst(1);
@@ -2209,7 +2375,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
           case "|": emitter.emit(0x81); break; // lor
           case "^": emitter.emit(0x83); break; // lxor
           case "==": case "!=": case "<": case ">": case "<=": case ">=": {
-            emitter.emitPush(0x94); // lcmp → int
+            emitter.emit(0x94); // lcmp → int
             const jumpOp = { "==": 0x9a, "!=": 0x99, "<": 0x9c, ">": 0x9e, "<=": 0x9d, ">=": 0x9b }[expr.op]!;
             const patchFalse = emitter.emitBranch(jumpOp);
             emitter.emitIconst(1);
@@ -2252,33 +2418,20 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
       break;
     }
     case "unary": {
-      const operandRaw = inferType(ctx, expr.operand);
-      const operandType = unboxedType(ctx, operandRaw) ?? operandRaw;
+      const promoted = inferType(ctx, expr);
       compileExpr(ctx, emitter, expr.operand);
-      if (operandRaw !== operandType) emitAssignmentConversion(ctx, emitter, operandRaw, operandType);
+      emitAssignmentConversion(ctx, emitter, inferType(ctx, expr.operand), promoted);
       if (expr.op === "-") {
-        if (operandType === "double") emitter.emit(0x77); // dneg
-        else if (operandType === "float") emitter.emit(0x76); // fneg
-        else if (operandType === "long") emitter.emit(0x75); // lneg
-        else if (isPrimitiveType(operandType) && operandType !== "boolean") emitter.emit(0x74); // ineg
-        else throw new Error("Unary '-' requires numeric operand");
-      }
-      if (expr.op === "!") {
-        if (operandType !== "boolean") throw new Error("Unary '!' requires boolean operand");
-        // XOR with 1
+        emitter.emit(promoted === "double" ? 0x77 : promoted === "float" ? 0x76 : promoted === "long" ? 0x75 : 0x74); // dneg, fneg, lneg, ineg
+      } else if (expr.op === "!") {
         emitter.emitIconst(1);
         emitter.emit(0x82); // ixor
-      }
-      if (expr.op === "~") {
-        if (!isIntegralType(operandType)) throw new Error("Unary '~' requires integral operand");
-        if (operandType === "long") {
-          emitter.emitLconst(-1, ctx.cp);
+      } else if (expr.op === "~") {
+        if (promoted === "long") {
+          emitter.emitLconst(-1n);
           emitter.emit(0x83); // lxor
         } else {
-          emitter.emitIconst(-1) || (() => {
-            const cpIdx = ctx.cp.addInteger(-1);
-            emitter.emitLdc(cpIdx);
-          })();
+          emitter.emitIconst(-1);
           emitter.emit(0x82); // ixor
         }
       }
@@ -2316,41 +2469,13 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
     }
     case "cast": {
       const srcType = inferType(ctx, expr.expr);
-      if (!isCastConvertible(expr.type, srcType)) {
+      if (!isCastable(ctx, expr.type, srcType)) {
         throw new Error(`Invalid cast from ${typeToDescriptor(srcType)} to ${typeToDescriptor(expr.type)}`);
       }
-      compileExpr(ctx, emitter, expr.expr);
-      if (isPrimitiveType(expr.type) && isRefType(srcType)) {
-        // Unboxing cast: (int) someObject → checkcast Integer; invokevirtual intValue
-        const info = UNBOX_INFO[expr.type as string];
-        if (info) {
-          const classIdx = ctx.cp.addClass(info.wrapper);
-          emitter.emit(0xc0); // checkcast
-          emitter.emitU16(classIdx);
-          const methodRef = ctx.cp.addMethodref(info.wrapper, info.method, info.desc);
-          emitter.emit(0xb6); // invokevirtual
-          emitter.emitU16(methodRef);
-        }
-      } else if (isRefType(expr.type) && isPrimitiveType(srcType)) {
-        // Boxing cast: (Object) someInt → invokestatic Integer.valueOf(int)
-        const info = BOX_INFO[srcType as string];
-        if (info) {
-          const methodRef = ctx.cp.addMethodref(info.wrapper, "valueOf", info.desc);
-          emitter.emit(0xb8); // invokestatic
-          emitter.emitU16(methodRef);
-        }
-      } else if (isRefType(expr.type)) {
-        const castClass = typeof expr.type === "object" && "className" in expr.type
-          ? resolveClassName(ctx, expr.type.className)
-          : "java/lang/Object";
-        const classIdx = ctx.cp.addClass(castClass);
-        emitter.emit(0xc0); // checkcast
-        emitter.emitU16(classIdx);
-      } else if (isPrimitiveType(expr.type) && isPrimitiveType(srcType)) {
-        // Numeric cast: try widening first, then narrowing
-        emitWideningConversion(emitter, srcType, expr.type);
-        emitNarrowingConversion(emitter, srcType, expr.type);
-      }
+      let produced = srcType;
+      if (expr.expr.kind === "call") produced = compileCall(ctx, emitter, expr.expr, expr.type);
+      else compileExpr(ctx, emitter, expr.expr);
+      emitCastConversion(ctx, emitter, produced, expr.type);
       break;
     }
     case "instanceof": {
@@ -2363,28 +2488,21 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
       // (The actual binding is handled in compileStmt for if-instanceof patterns)
       break;
     }
-    case "staticField": {
-      const ownerClass = resolveClassName(ctx, expr.className);
-      const desc = typeToDescriptor(requireField(ctx, ownerClass, expr.field).type);
-      const fieldRef = ctx.cp.addFieldref(ownerClass, expr.field, desc);
-      emitter.emit(0xb2); emitter.emitU16(fieldRef);
-      break;
-    }
     case "newArray": {
       emitArrayCreation(ctx, emitter, resolveTypeNames(ctx, expr.type), expr.dims);
       break;
     }
     case "arrayInit": {
-      const elemType = (resolveTypeNames(ctx, expr.type) as { array: Type }).array;
+      const elemType = resolveTypeNames(ctx, expr.type).array;
       for (const element of expr.elements) {
-        ensureAssignable(ctx, elemType, inferType(ctx, element), "array element");
+        checkAssignable(ctx, elemType, element, "array element");
       }
       emitArrayOf(ctx, emitter, elemType, expr.elements);
       break;
     }
     case "arrayAccess": {
       compileExpr(ctx, emitter, expr.array);
-      compileExpr(ctx, emitter, expr.index);
+      compileIndex(ctx, emitter, expr);
       emitter.emit(arrayLoadOpcode(inferType(ctx, expr)));
       break;
     }
@@ -2396,28 +2514,26 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
     }
     case "ternary": {
       // cond ? thenExpr : elseExpr
-      if (inferType(ctx, expr.cond) !== "boolean") {
-        throw new Error("Ternary condition must be boolean");
+      checkCondition(ctx, expr.cond, "conditional expression");
+      if (inferType(ctx, expr.thenExpr) === "void" || inferType(ctx, expr.elseExpr) === "void") {
+        throw new Error("Ternary branches must have values");
       }
-      const thenType = inferType(ctx, expr.thenExpr);
-      const elseType = inferType(ctx, expr.elseExpr);
-      const refCompatible = isRefType(thenType) && isRefType(elseType);
-      if (!refCompatible && !isAssignableInContext(ctx, thenType, elseType) && !isAssignableInContext(ctx, elseType, thenType)) {
-        throw new Error("Ternary branches must have compatible types");
-      }
-      compileExpr(ctx, emitter, expr.cond);
-      const patchElse = emitter.emitBranch(0x99); // ifeq — jump to else if cond == 0
-      compileExpr(ctx, emitter, expr.thenExpr);
-      const patchEnd = emitter.emitBranch(0xa7); // goto — skip else
+      // Each operand is converted to the type of the conditional (JLS 15.25); a lambda takes the target type.
+      const resultType = inferType(ctx, expr);
+      const compileOperand = (operand: Expr) => compileExpr(ctx, emitter, operand, isFunctionalArg(operand) ? expectedType : resultType);
+      const patchElse = emitCondJump(ctx, emitter, expr.cond, false);
+      compileOperand(expr.thenExpr);
+      const patchEnd = emitter.emitBranch(0xa7);
       emitter.patchBranch(patchElse, emitter.pc);
-      compileExpr(ctx, emitter, expr.elseExpr);
+      compileOperand(expr.elseExpr);
       emitter.patchBranch(patchEnd, emitter.pc);
       break;
     }
-    case "switchExpr": {
-      compileSwitchExpr(ctx, emitter, expr, expectedType);
-      break;
-    }
+    case "switchExpr":
+      // In an assignment or invocation context the switch is a poly expression whose
+      // results are converted to the target type (JLS 15.28.1).
+      compileSwitch(ctx, emitter, expr.selector, expr.cases, undefined, expectedType ?? inferType(ctx, expr));
+      return;
     case "lambda": {
       if (!expectedType) {
         throw new Error("Lambda expression requires target type context");
@@ -2490,7 +2606,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
       });
       const bootstrapIdx = ctx.lambdaBootstraps.length - 1;
       const indyIdx = ctx.cp.addInvokeDynamic(bootstrapIdx, sig.samMethod, invokedDesc);
-      emitter.emitInvokedynamic(indyIdx, capturedTypes.length, true);
+      emitter.emitInvoke(0xba, indyIdx);
       break;
     }
     case "methodRef": {
@@ -2552,7 +2668,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
         });
         const bootstrapIdx = ctx.lambdaBootstraps.length - 1;
         const indyIdx = ctx.cp.addInvokeDynamic(bootstrapIdx, sig.samMethod, invokedDescriptorCtor);
-        emitter.emitInvokedynamic(indyIdx, 0, true);
+        emitter.emitInvoke(0xba, indyIdx);
         break;
       }
 
@@ -2629,7 +2745,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
       });
       const bootstrapIdx = ctx.lambdaBootstraps.length - 1;
       const indyIdx = ctx.cp.addInvokeDynamic(bootstrapIdx, sig.samMethod, invokedDescriptor);
-      emitter.emitInvokedynamic(indyIdx, captureTypes.length, true);
+      emitter.emitInvoke(0xba, indyIdx);
       break;
     }
     case "classLit": {
@@ -2650,28 +2766,41 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
  * invocation context does (JLS 5.2, 5.3): widen a primitive, box a primitive,
  * or unbox a wrapper and widen the result.
  */
+/**
+ * Convert the value on the stack from `from` to `to` as assignment and
+ * invocation contexts do (JLS 5.2, 5.3): widening, constant narrowing,
+ * boxing then widening reference, or unboxing then widening. A reference
+ * converted to a primitive without being of a wrapper type is cast to the
+ * wrapper of `to` first, as a cast does (JLS 5.5).
+ */
 function emitAssignmentConversion(ctx: CompileContext, emitter: BytecodeEmitter, from: Type, to: Type): void {
   if (isPrimitiveType(from) && isPrimitiveType(to)) {
-    emitWideningConversion(emitter, from, to);
+    emitPrimitiveConversion(emitter, from, to);
   } else if (isPrimitiveType(from) && isRefType(to)) {
-    const info = BOX_INFO[from as string];
-    if (!info) return;
-    emitter.emit(0xb8); // invokestatic
-    emitter.emitU16(ctx.cp.addMethodref(info.wrapper, "valueOf", info.desc));
+    const boxedFrom = unboxedType(ctx, to) ?? from;
+    emitAssignmentConversion(ctx, emitter, from, boxedFrom);
+    const info = BOX_INFO[boxedFrom as string];
+    emitter.emitInvoke(0xb8, ctx.cp.addMethodref(info.wrapper, "valueOf", info.desc));
   } else if (isRefType(from) && isPrimitiveType(to)) {
-    const unboxed = unboxedType(ctx, from);
-    const info = UNBOX_INFO[(unboxed ?? to) as string];
-    if (!info) return;
-    // Number declares a xxxValue() for every numeric primitive type.
-    const owner = unboxed || to === "char" || to === "boolean" ? info.wrapper : "java/lang/Number";
-    const fromClass = toInternalClassName(ctx, from);
-    if (fromClass !== owner) {
-      emitter.emit(0xc0); // checkcast
-      emitter.emitU16(ctx.cp.addClass(owner));
+    let unboxed = unboxedType(ctx, from);
+    if (!unboxed) {
+      emitCheckcast(ctx, emitter, boxedType(to)!);
+      unboxed = to;
     }
-    emitter.emit(0xb6); // invokevirtual
-    emitter.emitU16(ctx.cp.addMethodref(owner, info.method, info.desc));
-    if (unboxed) emitWideningConversion(emitter, unboxed, to);
+    const info = UNBOX_INFO[unboxed as string];
+    emitter.emitInvoke(0xb6, ctx.cp.addMethodref(info.wrapper, info.method, info.desc));
+    emitAssignmentConversion(ctx, emitter, unboxed, to);
+  }
+}
+
+/** Convert the value on the stack from `from` to `to` as a cast does (JLS 5.5): also narrowing, and a checked cast between reference types. */
+function emitCastConversion(ctx: CompileContext, emitter: BytecodeEmitter, from: Type, to: Type): void {
+  if (isRefType(from) && isRefType(to)) {
+    if (from !== "null" && !isSubtypeOf(ctx, to, from)) emitCheckcast(ctx, emitter, to);
+  } else if (isRefType(to) && !unboxedType(ctx, to)) {
+    emitAssignmentConversion(ctx, emitter, from, boxedType(from)!);
+  } else {
+    emitAssignmentConversion(ctx, emitter, from, to);
   }
 }
 
@@ -2694,7 +2823,7 @@ function compileIncDec(
   if (!isPrimitiveType(numeric) || numeric === "boolean") {
     throw new Error(`Operator '${delta > 0 ? "++" : "--"}' requires a numeric variable`);
   }
-  const local = operand.kind === "ident" ? findLocal(ctx, operand.name) : undefined;
+  const local = operand.kind === "ident" ? assignedLocal(ctx, operand.name) : undefined;
   if (local && varType === "int") {
     if (wantValue && postfix) emitter.emitIload(local.slot);
     emitter.emit(0x84); emitter.emit(local.slot); emitter.emit(delta & 0xff); // iinc
@@ -2715,41 +2844,39 @@ function compileIncDec(
     const fieldRef = ctx.cp.addFieldref(field.owner, field.name, typeToDescriptor(field.type));
     if (field.isStatic) {
       emitter.emit(0xb2); emitter.emitU16(fieldRef); // getstatic
-      emitter.adjustStack(1);
       under = 0;
-      store = () => { emitter.emit(0xb3); emitter.emitU16(fieldRef); emitter.adjustStack(-1); }; // putstatic
+      store = () => { emitter.emit(0xb3); emitter.emitU16(fieldRef); }; // putstatic
     } else {
       compileExpr(ctx, emitter, field.receiver);
-      emitter.emit(0x59); emitter.adjustStack(1); // dup
+      emitter.emit(0x59); // dup
       emitter.emit(0xb4); emitter.emitU16(fieldRef); // getfield
       under = 1;
-      store = () => { emitter.emit(0xb5); emitter.emitU16(fieldRef); emitter.adjustStack(-2); }; // putfield
+      store = () => { emitter.emit(0xb5); emitter.emitU16(fieldRef); }; // putfield
     }
   } else if (operand.kind === "arrayAccess") {
     compileExpr(ctx, emitter, operand.array);
-    compileExpr(ctx, emitter, operand.index);
-    emitter.emit(0x5c); emitter.adjustStack(2); // dup2
-    emitter.emit(arrayLoadOpcode(varType)); emitter.adjustStackForArrayLoad();
+    compileIndex(ctx, emitter, operand);
+    emitter.emit(0x5c); // dup2
+    emitter.emit(arrayLoadOpcode(varType));
     under = 2;
-    store = () => { emitter.emit(arrayStoreOpcode(varType)); emitter.adjustStack(-3); };
+    store = () => { emitter.emit(arrayStoreOpcode(varType)); };
   } else {
     throw new Error("Invalid operand for ++/--: not a variable");
   }
 
   // dup, dup_x1, dup_x2; dup2, dup2_x1, dup2_x2 for a long or double.
   const wide = varType === "long" || varType === "double";
-  const keepValue = () => { emitter.emit((wide ? 0x5c : 0x59) + under); emitter.adjustStack(1); };
+  const keepValue = () => { emitter.emit((wide ? 0x5c : 0x59) + under); };
   if (wantValue && postfix) keepValue();
   if (numeric !== varType) emitAssignmentConversion(ctx, emitter, varType, numeric);
   const computeType = numeric === "long" || numeric === "float" || numeric === "double" ? numeric : "int";
-  if (computeType === "long") emitter.emitLconst(1, ctx.cp);
-  else if (computeType === "float") emitter.emitFconst(1, ctx.cp);
-  else if (computeType === "double") emitter.emitDconst(1, ctx.cp);
+  if (computeType === "long") emitter.emitLconst(1n);
+  else if (computeType === "float") emitter.emitFconst(1);
+  else if (computeType === "double") emitter.emitDconst(1);
   else emitter.emitIconst(1);
   const addOps: Record<string, [number, number]> = { int: [0x60, 0x64], long: [0x61, 0x65], float: [0x62, 0x66], double: [0x63, 0x67] };
   emitter.emit(addOps[computeType][delta > 0 ? 0 : 1]);
-  emitter.adjustStack(-1);
-  emitNarrowingConversion(emitter, computeType, numeric);
+  emitPrimitiveConversion(emitter, computeType, numeric);
   if (numeric !== varType) emitAssignmentConversion(ctx, emitter, numeric, varType);
   if (wantValue && !postfix) keepValue();
   store();
@@ -2794,7 +2921,7 @@ function compileStringConcat(ctx: CompileContext, emitter: BytecodeEmitter, expr
   emitter.emit(0xbb); emitter.emitU16(sbClass); // new
   emitter.emit(0x59); // dup
   const initRef = ctx.cp.addMethodref("java/lang/StringBuilder", "<init>", "()V");
-  emitter.emitInvokespecial(initRef, 0, false);
+  emitter.emitInvoke(0xb7, initRef);
 
   // .append() for each part
   for (const part of parts) {
@@ -2819,54 +2946,37 @@ function compileStringConcat(ctx: CompileContext, emitter: BytecodeEmitter, expr
       appendDesc = "(Ljava/lang/Object;)Ljava/lang/StringBuilder;";
     }
     const appendRef = ctx.cp.addMethodref("java/lang/StringBuilder", "append", appendDesc);
-    emitter.emitInvokevirtual(appendRef, 1, true);
+    emitter.emitInvoke(0xb6, appendRef);
   }
 
   // .toString()
   const toStringRef = ctx.cp.addMethodref("java/lang/StringBuilder", "toString", "()Ljava/lang/String;");
-  emitter.emitInvokevirtual(toStringRef, 0, true);
+  emitter.emitInvoke(0xb6, toStringRef);
 }
 
-function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr & { kind: "call" }): void {
-  // Handle System.out.println specially
-  if (expr.object?.kind === "fieldAccess" &&
-      expr.object.object.kind === "ident" && expr.object.object.name === "System" &&
-      expr.object.field === "out") {
-    // getstatic System.out
-    const fieldRef = ctx.cp.addFieldref("java/lang/System", "out", "Ljava/io/PrintStream;");
-    emitter.emit(0xb2); // getstatic
-    emitter.emitU16(fieldRef);
-
-    const argType = expr.args.length > 0 ? inferType(ctx, expr.args[0]) : "void";
-    for (const arg of expr.args) compileExpr(ctx, emitter, arg);
-
-    let desc: string;
-    if (argType === "int" || argType === "short" || argType === "byte") desc = "(I)V";
-    else if (argType === "long") desc = "(J)V";
-    else if (argType === "float") desc = "(F)V";
-    else if (argType === "double") desc = "(D)V";
-    else if (argType === "char") desc = "(C)V";
-    else if (argType === "boolean") desc = "(Z)V";
-    else if (argType === "String") desc = "(Ljava/lang/String;)V";
-    else desc = "(Ljava/lang/Object;)V";
-    const mRef = ctx.cp.addMethodref("java/io/PrintStream", expr.method, desc);
-    emitter.emitInvokevirtual(mRef, expr.args.length, false);
-    return;
-  }
-
+/**
+ * Compile a method invocation, returning the type it leaves on the stack.
+ * `polymorphicResult` is the result type the context gives a signature
+ * polymorphic method (JLS 15.12.3): the type of a cast around the call, or void
+ * for an expression statement.
+ */
+function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr & { kind: "call" }, polymorphicResult: Type = OBJECT_TYPE): Type {
+  const invoke = (kind: InvokeKind, owner: string, resolved: ResolvedMethodCandidate): Type => {
+    const target = resolved.isSignaturePolymorphic ? { ...resolved, returnType: polymorphicResult, resultType: undefined } : resolved;
+    emitInvoke(ctx, emitter, kind, owner, expr.method, target, expr.args);
+    return target.resultType ?? target.returnType;
+  };
   if (expr.object) {
-    const objType = inferType(ctx, expr.object);
-
     // ClassName.method(...)
     const classRef = staticClassRefOf(ctx, expr.object);
     if (classRef) {
       const resolved = resolveMethodCandidate(ctx, classRef, expr.method, expr.args, true);
       if (!resolved) throw cannotResolveStaticMethod(ctx, classRef, expr.method, expr.args);
-      emitInvoke(ctx, emitter, "static", classRef, expr.method, resolved, expr.args);
-      return;
+      return invoke("static", classRef, resolved);
     }
 
     // Instance method call
+    const objType = inferType(ctx, expr.object);
     compileExpr(ctx, emitter, expr.object);
     const ownerClass = toInternalClassName(ctx, objType) ?? "java/lang/Object";
     const resolved = resolveMethodCandidate(ctx, ownerClass, expr.method, expr.args, false, objType);
@@ -2874,19 +2984,19 @@ function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr &
     // The symbolic reference names the receiver's static type, so its kind
     // (not the kind of the class that declares the method) picks
     // invokeinterface/InterfaceMethodref or invokevirtual/Methodref.
-    emitInvoke(ctx, emitter, "virtual", ownerClass, expr.method, resolved, expr.args);
+    return invoke("virtual", ownerClass, resolved);
   } else {
     // Unqualified method call — call on this or static
     const resolved = resolveUnqualifiedMethodCandidate(ctx, expr.method, expr.args);
     if (resolved) {
       if (resolved.isStatic) {
-        emitInvoke(ctx, emitter, "static", resolved.owner, expr.method, resolved, expr.args);
+        return invoke("static", resolved.owner, resolved);
       } else {
         if (ctx.ownerIsStatic) {
           throw new Error(`Cannot call instance method '${expr.method}' from static context`);
         }
         emitter.emitAload(0); // this
-        emitInvoke(ctx, emitter, "virtual", resolved.owner, expr.method, resolved, expr.args);
+        return invoke("virtual", resolved.owner, resolved);
       }
     } else if (ctx.staticWildcardImports.length > 0) {
       // Try static-import-on-demand owners in order
@@ -2901,7 +3011,7 @@ function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr &
         }
       }
       if (!resolved) throw cannotResolveStaticMethod(ctx, ownerClass, expr.method, expr.args);
-      emitInvoke(ctx, emitter, "static", ownerClass, expr.method, resolved, expr.args);
+      return invoke("static", ownerClass, resolved);
     } else {
       throw new Error(`Cannot resolve unqualified method call: ${expr.method}/${expr.args.length}`);
     }
@@ -2966,18 +3076,12 @@ function emitPendingExitActions(ctx: CompileContext, emitter: BytecodeEmitter, m
     const action = actions[i];
     if (action.kind === "monitor") {
       emitter.emitAload(action.slot);
-      emitter.emitPop(0xc3); // monitorexit
+      emitter.emit(0xc3); // monitorexit
     } else {
       withScopedLocals(ctx, () => {
         for (const s of action.body) compileStmt(ctx, emitter, s);
       });
     }
-  }
-}
-
-function ensureAssignable(ctx: CompileContext, target: Type, value: Type, reason: string): void {
-  if (!isAssignableInContext(ctx, target, value)) {
-    throw new Error(`Type mismatch for ${reason}: cannot assign ${typeToDescriptor(value)} to ${typeToDescriptor(target)}`);
   }
 }
 
@@ -3299,109 +3403,26 @@ function isPatternTotalForSelector(ctx: CompileContext, selectorType: Type, patt
   return isClassSupertype(ctx, patternClass, selectorClass);
 }
 
-function validateSwitchSemanticsCompile(ctx: CompileContext, selectorType: Type, cases: SwitchCase[], isExpr: boolean): void {
-  let seenTotalNonNullPattern = false;
-  let seenNullCase = false;
-  const unguardedPatterns: string[] = [];
-
-  for (const c of cases) {
-    const hasGuard = !!c.guard;
-    for (const l of c.labels) {
-      if (l.kind === "bool" && selectorType !== "boolean") {
-        throw new Error("boolean case label requires boolean switch selector");
-      }
-      if (l.kind === "int" && selectorType !== "int") {
-        throw new Error("int case label requires int switch selector");
-      }
-      if (l.kind === "null" && !isRefType(selectorType)) {
-        throw new Error("null case label requires reference switch selector");
-      }
-      if (l.kind === "string" && !isRefType(selectorType)) {
-        throw new Error("String case label requires reference switch selector");
-      }
-      if ((l.kind === "typePattern" || l.kind === "recordPattern") && !isRefType(selectorType)) {
-        throw new Error("type pattern case requires reference switch selector");
-      }
-      if (l.kind === "null") {
-        seenNullCase = true;
-        if (seenTotalNonNullPattern) {
-          // Non-null total patterns do not dominate null.
-        }
-      } else {
-        if (seenTotalNonNullPattern) {
-          throw new Error("switch label is dominated by previous total type pattern");
-        }
-      }
-      if (l.kind === "typePattern" || l.kind === "recordPattern") {
-        const pat = resolveClassName(ctx, l.typeName);
-        if (!hasGuard) {
-          for (const prev of unguardedPatterns) {
-            if (isClassSupertype(ctx, prev, pat)) {
-              throw new Error(`dominated switch label pattern: ${"typeName" in l ? l.typeName : pat}`);
-            }
-          }
-          unguardedPatterns.push(pat);
-          if (isPatternTotalForSelector(ctx, selectorType, "typeName" in l ? l.typeName : pat)) {
-            seenTotalNonNullPattern = true;
-          }
-        }
-      }
-    }
-    if (c.guard && inferType(ctx, c.guard) !== "boolean") {
-      throw new Error("switch guard must be boolean");
-    }
-  }
-
-  if (isExpr) {
-    const hasUnguardedDefault = cases.some(c => !c.guard && c.labels.some(l => l.kind === "default"));
-    if (hasUnguardedDefault) return;
-    const hasTrue = cases.some(c => !c.guard && c.labels.some(l => l.kind === "bool" && l.value));
-    const hasFalse = cases.some(c => !c.guard && c.labels.some(l => l.kind === "bool" && !l.value));
-    const exhaustiveBoolean = selectorType === "boolean" && hasTrue && hasFalse;
-    const exhaustiveRef = isRefType(selectorType) && seenNullCase && seenTotalNonNullPattern;
-    if (!exhaustiveBoolean && !exhaustiveRef) {
-      throw new Error("switch expression is not exhaustive: provide default or exhaustive labels");
-    }
-  }
-}
-
 function resolveClassDecl(ctx: CompileContext, typeName: string): ClassDecl | undefined {
   const internal = resolveClassName(ctx, typeName);
   return ctx.classDecls.get(internal) ?? ctx.classDecls.get(typeName);
 }
 
-function isIntLike(t: Type): boolean {
-  return t === "int" || t === "short" || t === "byte" || t === "char" || t === "boolean";
-}
+const PRIMITIVE_CONVERSION_OPCODES: Record<string, number> = {
+  IJ: 0x85, IF: 0x86, ID: 0x87, JI: 0x88, JF: 0x89, JD: 0x8a,
+  FI: 0x8b, FJ: 0x8c, FD: 0x8d, DI: 0x8e, DJ: 0x8f, DF: 0x90,
+};
 
-function emitWideningConversion(emitter: BytecodeEmitter, from: Type, to: Type): void {
-  if (sameType(from, to)) return;
-  if (isIntLike(from) && isIntLike(to)) return; // all stored as int on JVM
-  if (isIntLike(from) && to === "long") { emitter.emit(0x85); return; } // i2l
-  if (isIntLike(from) && to === "float") { emitter.emit(0x86); return; } // i2f
-  if (isIntLike(from) && to === "double") { emitter.emit(0x87); return; } // i2d
-  if (from === "long" && to === "float") { emitter.emit(0x89); return; } // l2f
-  if (from === "long" && to === "double") { emitter.emit(0x8a); return; } // l2d
-  if (from === "float" && to === "double") { emitter.emit(0x8d); return; } // f2d
-}
-
-function emitNarrowingConversion(emitter: BytecodeEmitter, from: Type, to: Type): void {
-  if (sameType(from, to)) return;
-  // Narrowing from int-like to sub-int types
-  if (isIntLike(from) && to === "byte") { emitter.emit(0x91); return; } // i2b
-  if (isIntLike(from) && to === "char") { emitter.emit(0x92); return; } // i2c
-  if (isIntLike(from) && to === "short") { emitter.emit(0x93); return; } // i2s
-  // Long narrowing
-  if (from === "long" && isIntLike(to)) { emitter.emit(0x88); return; } // l2i
-  if (from === "long" && to === "float") { emitter.emit(0x89); return; } // l2f (widening, but used in cast)
-  if (from === "long" && to === "double") { emitter.emit(0x8a); return; } // l2d
-  // Float narrowing
-  if (from === "float" && isIntLike(to)) { emitter.emit(0x8b); return; } // f2i
-  if (from === "float" && to === "long") { emitter.emit(0x8c); return; } // f2l
-  // Double narrowing
-  if (from === "double" && isIntLike(to)) { emitter.emit(0x8e); return; } // d2i
-  if (from === "double" && to === "long") { emitter.emit(0x8f); return; } // d2l
-  if (from === "double" && to === "float") { emitter.emit(0x90); return; } // d2f
+/** Widening or narrowing primitive conversion of the value on the stack (JLS 5.1.2, 5.1.3, 5.1.4). */
+function emitPrimitiveConversion(emitter: BytecodeEmitter, from: Type, to: Type): void {
+  const kind = (t: Type) => t === "long" ? "J" : t === "float" ? "F" : t === "double" ? "D" : "I";
+  const opcode = PRIMITIVE_CONVERSION_OPCODES[kind(from) + kind(to)];
+  if (opcode !== undefined) emitter.emit(opcode);
+  const fits = to === "byte" ? from === "byte"
+    : to === "short" ? from === "byte" || from === "short"
+    : to === "char" ? from === "char"
+    : true;
+  if (!fits) emitter.emit(to === "byte" ? 0x91 : to === "char" ? 0x92 : 0x93); // i2b / i2c / i2s
 }
 
 function emitStoreLocalByType(emitter: BytecodeEmitter, slot: number, t: Type): void {
@@ -3434,219 +3455,300 @@ function bindPatternLabelLocals(
   const checkClass = resolveClassName(ctx, label.typeName);
   const classIdx = ctx.cp.addClass(checkClass);
   emitter.emit(0xc0); emitter.emitU16(classIdx); // checkcast
+  const bindings = patternBindings(ctx, label);
 
   if (label.kind === "typePattern") {
-    const slot = addLocal(ctx, label.bindVar, { className: checkClass });
-    if (emitter.maxLocals <= slot) emitter.maxLocals = slot + 1;
-    emitter.emitAstore(slot);
+    emitter.emitAstore(addLocal(ctx, label.bindVar, bindings[0].type));
     return;
-  }
-
-  const recordDecl = resolveClassDecl(ctx, label.typeName);
-  if (!recordDecl?.isRecord || !recordDecl.recordComponents) {
-    throw new Error(`record pattern requires known record declaration: ${label.typeName}`);
-  }
-  if (recordDecl.recordComponents.length !== label.bindVars.length) {
-    throw new Error(`record pattern arity mismatch for ${label.typeName}`);
   }
   const recSlot = addLocal(ctx, "$rec_pat", { className: checkClass }, true);
-  if (emitter.maxLocals <= recSlot) emitter.maxLocals = recSlot + 1;
   emitter.emitAstore(recSlot);
-
-  for (let i = 0; i < label.bindVars.length; i++) {
-    const c = recordDecl.recordComponents[i];
+  bindings.forEach(({ name, type, component }) => {
     emitter.emitAload(recSlot);
-    const mRef = ctx.cp.addMethodref(checkClass, c.name, "()" + typeToDescriptor(c.type));
-    emitter.emitInvokevirtual(mRef, 0, true);
-    const slot = addLocal(ctx, label.bindVars[i], c.type);
-    if (emitter.maxLocals <= slot) emitter.maxLocals = slot + 1;
-    emitStoreLocalByType(emitter, slot, c.type);
-  }
+    emitter.emitInvoke(0xb6, ctx.cp.addMethodref(checkClass, component!, "()" + typeToDescriptor(type)));
+    emitStoreLocalByType(emitter, addLocal(ctx, name, type), type);
+  });
 }
 
-function emitSwitchLabelMatch(
-  ctx: CompileContext,
-  emitter: BytecodeEmitter,
-  selectorSlot: number,
-  selectorType: Type,
-  label: SwitchLabel,
-): number {
-  if (label.kind === "default") return emitter.emitBranch(0xa7); // goto
-  if (label.kind === "bool") {
-    if (selectorType !== "boolean") {
-      throw new Error("boolean case label requires boolean switch selector");
-    }
-    emitter.emitIload(selectorSlot);
-    emitter.emitIconst(label.value ? 1 : 0);
-    return emitter.emitBranch(0x9f); // if_icmpeq
-  }
-  if (label.kind === "int") {
-    if (selectorType !== "int") {
-      throw new Error("int case label requires int switch selector");
-    }
-    emitter.emitIload(selectorSlot);
-    if (!emitter.emitIconst(label.value)) {
-      emitter.emitLdc(ctx.cp.addInteger(label.value));
-    }
-    return emitter.emitBranch(0x9f); // if_icmpeq
-  }
-  if (label.kind === "null") {
-    if (!isRefType(selectorType)) throw new Error("null case label requires reference switch selector");
-    emitter.emitAload(selectorSlot);
-    return emitter.emitBranch(0xc6); // ifnull
-  }
-  if (label.kind === "string") {
-    if (selectorType !== "String" && !(typeof selectorType === "object" && "className" in selectorType)) {
-      throw new Error("String case label requires reference switch selector");
-    }
-    emitter.emitAload(selectorSlot);
-    const patchNull = emitter.emitBranch(0xc6); // ifnull -> skip this label
-    emitter.emitAload(selectorSlot);
-    emitter.emitLdc(ctx.cp.addString(label.value));
-    const equalsRef = ctx.cp.addMethodref("java/lang/String", "equals", "(Ljava/lang/Object;)Z");
-    emitter.emitInvokevirtual(equalsRef, 1, true);
-    const patchMatch = emitter.emitBranch(0x9a); // ifne
-    emitter.patchBranch(patchNull, emitter.pc);
-    return patchMatch;
-  }
-  // type/record pattern
-  if (!isRefType(selectorType)) throw new Error("type pattern case requires reference switch selector");
-  emitter.emitAload(selectorSlot);
-  const checkClass = resolveClassName(ctx, label.typeName);
-  const classIdx = ctx.cp.addClass(checkClass);
-  emitter.emit(0xc1); // instanceof
-  emitter.emitU16(classIdx);
-  return emitter.emitBranch(0x9a); // ifne
+/** The variables a type or record pattern binds and their types (JLS 14.30.1); a record pattern names each one's component. */
+function patternBindings(ctx: CompileContext, label: SwitchLabel): { name: string; type: Type; component?: string }[] {
+  if (label.kind === "typePattern") return [{ name: label.bindVar, type: { className: resolveClassName(ctx, label.typeName) } }];
+  if (label.kind !== "recordPattern") return [];
+  const components = resolveClassDecl(ctx, label.typeName)?.recordComponents;
+  if (!components) throw new Error(`record pattern requires known record declaration: ${label.typeName}`);
+  if (components.length !== label.bindVars.length) throw new Error(`record pattern arity mismatch for ${label.typeName}`);
+  return label.bindVars.map((name, i) => ({ name, type: components[i].type, component: components[i].name }));
 }
 
-function compileSwitchCaseStmts(ctx: CompileContext, emitter: BytecodeEmitter, c: SwitchCase): void {
-  if (c.expr) {
-    compileExpr(ctx, emitter, c.expr);
-    emitter.emit(0x57); // pop
+function isPatternLabel(label: SwitchLabel): label is SwitchLabel & { kind: "typePattern" | "recordPattern" } {
+  return label.kind === "typePattern" || label.kind === "recordPattern";
+}
+
+function enumConstantsOf(ctx: CompileContext, type: Type): string[] | undefined {
+  const cls = classTypeOf(type)?.className;
+  if (!cls) return undefined;
+  const decl = ctx.classDecls.get(cls);
+  if (decl) return decl.kind === "enum" ? decl.fields.filter(f => f.isEnumConstant).map(f => f.name) : undefined;
+  const info = getKnownClassInfo(cls);
+  if (info?.superClass !== "java/lang/Enum") return undefined;
+  return Object.keys(info.fields).filter(name => info.fields[name].isEnumConstant);
+}
+
+/** The type a case constant must be assignable to for a switch on `selectorType` (JLS 14.11.1). */
+function caseConstantType(ctx: CompileContext, selectorType: Type): Type | undefined {
+  if (selectorType === "String") return "String";
+  const type = isPrimitiveType(selectorType) ? selectorType : unboxedType(ctx, selectorType);
+  return type === "int" || type === "char" || type === "short" || type === "byte" || type === "boolean" ? type : undefined;
+}
+
+/** The value of a case constant; an enum constant is its name. */
+function caseConstant(ctx: CompileContext, selectorType: Type, expr: Expr): Constant {
+  const enumConstants = enumConstantsOf(ctx, selectorType);
+  if (enumConstants) {
+    const enumClass = classTypeOf(selectorType)!.className;
+    const name = expr.kind === "ident" ? expr.name
+      : expr.kind === "fieldAccess" && staticClassRefOf(ctx, expr.object) === enumClass ? expr.field : undefined;
+    if (name === undefined || !enumConstants.includes(name)) throw new Error(`Case label is not a constant of enum ${enumClass}`);
+    return name;
+  }
+  const type = caseConstantType(ctx, selectorType);
+  if (!type || !isAssignableTo(ctx, type, expr)) {
+    throw new Error(`Constant label of type ${typeToDescriptor(inferType(ctx, expr))} is not compatible with switch selector type ${typeToDescriptor(selectorType)}`);
+  }
+  const value = constantValue(ctx, expr);
+  if (value === undefined) throw new Error("Constant expression required for a case label");
+  return convertConstant(value, type)!;
+}
+
+/**
+ * Check the labels of a switch block (JLS 14.11.1) and whether it covers every
+ * value (JLS 14.11.1.1). Returns whether a value no label matches throws
+ * MatchException: a switch expression or enhanced switch statement without default.
+ */
+function checkSwitch(ctx: CompileContext, selectorType: Type, cases: SwitchCase[], isExpr: boolean): boolean {
+  const constants = new Set<Constant>();
+  const patterns: string[] = [];
+  let defaults = 0;
+  let nulls = 0;
+  let unconditional = false;
+  let covered = false;
+  for (const c of cases) {
+    if (c.guard && !c.labels.some(isPatternLabel)) throw new Error("A guard requires a pattern case label");
+    for (const l of c.labels) {
+      if (l.kind === "default") {
+        if (++defaults > 1) throw new Error("switch cannot have more than one default label");
+        continue;
+      }
+      if (l.kind === "null") {
+        if (!isRefType(selectorType)) throw new Error("null case label requires reference switch selector");
+        if (++nulls > 1) throw new Error("duplicate switch label: null");
+        continue;
+      }
+      if (unconditional) throw new Error("switch label is dominated by a preceding unconditional pattern");
+      if (l.kind === "constant") {
+        const value = caseConstant(ctx, selectorType, l.expr);
+        if (constants.has(value)) throw new Error(`duplicate switch label: ${String(value)}`);
+        constants.add(value);
+        continue;
+      }
+      if (!isRefType(selectorType)) throw new Error("type pattern case requires reference switch selector");
+      const pattern = resolveClassName(ctx, l.typeName);
+      if (patterns.some(p => isClassSupertype(ctx, p, pattern))) throw new Error(`dominated switch label pattern: ${l.typeName}`);
+      if (c.guard) continue;
+      patterns.push(pattern);
+      const total = isPatternTotalForSelector(ctx, selectorType, l.typeName);
+      covered ||= total;
+      unconditional ||= total && l.kind === "typePattern";
+    }
+  }
+  const enumConstants = enumConstantsOf(ctx, selectorType);
+  const enhanced = isExpr || nulls > 0 || patterns.length > 0 || cases.some(c => c.labels.some(isPatternLabel))
+    || (!enumConstants && !caseConstantType(ctx, selectorType));
+  if (!enhanced || defaults > 0) return false;
+  covered ||= enumConstants?.every(name => constants.has(name)) ?? false;
+  covered ||= caseConstantType(ctx, selectorType) === "boolean" && constants.has(true) && constants.has(false);
+  if (!covered) throw new Error(`switch ${isExpr ? "expression" : "statement"} is not exhaustive: provide default or exhaustive labels`);
+  return true;
+}
+
+/** Branch when `label` matches the selector, returning the branch to patch; -1 for default, which matches after every other label. */
+function emitLabelMatch(ctx: CompileContext, emitter: BytecodeEmitter, slot: number, selectorType: Type, label: SwitchLabel): number {
+  if (label.kind === "default") return -1;
+  emitLoadLocalByType(emitter, slot, selectorType);
+  if (label.kind === "null") return emitter.emitBranch(0xc6); // ifnull
+  if (isPatternLabel(label)) {
+    emitter.emit(0xc1); emitter.emitU16(ctx.cp.addClass(resolveClassName(ctx, label.typeName))); // instanceof
+    return emitter.emitBranch(0x9a); // ifne
+  }
+  const value = caseConstant(ctx, selectorType, label.expr);
+  const enumClass = enumConstantsOf(ctx, selectorType) && classTypeOf(selectorType)!.className;
+  if (enumClass) {
+    emitter.emit(0xb2); emitter.emitU16(ctx.cp.addFieldref(enumClass, value as string, `L${enumClass};`)); // getstatic
+    return emitter.emitBranch(0xa5); // if_acmpeq
+  }
+  const type = caseConstantType(ctx, selectorType)!;
+  if (isPrimitiveType(selectorType)) {
+    emitConstant(ctx, emitter, value, type);
+    return emitter.emitBranch(0x9f); // if_icmpeq
+  }
+  const isNull = emitter.emitBranch(0xc6); // ifnull
+  emitLoadLocalByType(emitter, slot, selectorType);
+  let match: number;
+  if (type === "String") {
+    emitConstant(ctx, emitter, value, type);
+    emitter.emitInvoke(0xb6, ctx.cp.addMethodref("java/lang/String", "equals", "(Ljava/lang/Object;)Z"));
+    match = emitter.emitBranch(0x9a); // ifne
+  } else {
+    emitAssignmentConversion(ctx, emitter, selectorType, type);
+    emitConstant(ctx, emitter, value, type);
+    match = emitter.emitBranch(0x9f); // if_icmpeq
+  }
+  emitter.patchBranch(isNull, emitter.pc);
+  return match;
+}
+
+/**
+ * A switch statement, or with `result` a switch expression whose value is
+ * left on the stack (JLS 14.11, 15.28). The labels are tried in order, default
+ * last; a statement group falls through into the next one.
+ */
+function compileSwitch(ctx: CompileContext, emitter: BytecodeEmitter, selector: Expr, cases: SwitchCase[], label: string | undefined, result?: Type): void {
+  withScopedLocals(ctx, () => {
+    const selectorType = inferType(ctx, selector);
+    const throwsUnmatched = checkSwitch(ctx, selectorType, cases, result !== undefined);
+    const slot = addLocal(ctx, "$switch", selectorType, true);
+    compileExpr(ctx, emitter, selector, selectorType);
+    if (isRefType(selectorType) && !cases.some(c => c.labels.some(l => l.kind === "null"))) {
+      emitter.emit(0x59); // dup
+      emitter.emitInvoke(0xb8, ctx.cp.addMethodref("java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+      emitter.emit(0x57); // pop
+    }
+    emitStoreLocalByType(emitter, slot, selectorType);
+    const reachable = emitter.alive;
+    withJumpTarget(ctx, emitter, label, false, target => {
+      let fallThrough = -1;
+      let defaultPc = -1;
+      for (const c of cases) {
+        const matches = c.labels.map(l => emitLabelMatch(ctx, emitter, slot, selectorType, l));
+        const next = emitter.emitBranch(0xa7); // goto: the next case's labels
+        const isDefault = c.labels.some(l => l.kind === "default");
+        const bodyPc = isDefault ? emitter.startTarget(reachable) : emitter.pc;
+        if (isDefault) defaultPc = bodyPc;
+        for (const m of matches) emitter.patchBranch(m, bodyPc);
+        withScopedLocals(ctx, () => {
+          const pattern = c.labels.find(isPatternLabel);
+          if (pattern) bindPatternLabelLocals(ctx, emitter, slot, selectorType, pattern);
+          let guardFail = -1;
+          if (c.guard) {
+            checkCondition(ctx, c.guard, "switch guard");
+            guardFail = emitCondJump(ctx, emitter, c.guard, false);
+          }
+          emitter.patchBranch(fallThrough, emitter.pc);
+          if (c.expr && result) {
+            compileExpr(ctx, emitter, c.expr, result);
+          } else {
+            if (c.expr) compileStmt(ctx, emitter, { kind: "exprStmt", expr: c.expr });
+            for (const s of c.stmts ?? []) compileStmt(ctx, emitter, s);
+            if (result && !c.isGroup && emitter.alive) throw new Error("switch rule completes without providing a value");
+          }
+          if (c.isGroup && !c.expr) fallThrough = emitter.emitBranch(0xa7);
+          else target.breaks.push(emitter.emitBranch(0xa7));
+          emitter.patchBranch(guardFail, emitter.pc);
+        });
+        emitter.patchBranch(next, emitter.pc);
+      }
+      if (defaultPc >= 0) {
+        emitter.patchBranch(emitter.emitBranch(0xa7), defaultPc);
+      } else if (throwsUnmatched) {
+        emitter.emit(0xbb); emitter.emitU16(ctx.cp.addClass("java/lang/MatchException")); // new
+        emitter.emit(0x59); // dup
+        emitter.emit(0x01); emitter.emit(0x01); // aconst_null, aconst_null
+        emitter.emitInvoke(0xb7, ctx.cp.addMethodref("java/lang/MatchException", "<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V"));
+        emitter.emitAthrow();
+      }
+      if (result && fallThrough >= 0) throw new Error("switch expression completes without providing a value");
+      target.breaks.push(fallThrough);
+    }, result === undefined, result);
+  });
+}
+
+/** A statement that `break` or `continue` can leave (JLS 14.15, 14.16); `continues` is present for a loop. */
+interface JumpTarget {
+  label?: string;
+  breakable: boolean;
+  breaks: number[];
+  continues?: number[];
+  /** A switch expression's result type, which `yield` converts its value to. */
+  result?: Type;
+  exitDepth: number;
+}
+
+/** The innermost target with `label`, or without one the innermost that `unlabeled` accepts. */
+function findJumpTarget(ctx: CompileContext, label: string | undefined, unlabeled: (t: JumpTarget) => boolean): JumpTarget | undefined {
+  for (let i = ctx.jumpTargets.length - 1; i >= 0; i--) {
+    const t: JumpTarget = ctx.jumpTargets[i];
+    if (label === undefined ? unlabeled(t) : t.label === label) return t;
+    // No jump leaves a switch expression (JLS 15.28.1).
+    if (t.result) return undefined;
+  }
+  return undefined;
+}
+
+/** Compile `body` as a jump target; a break lands after it. */
+function withJumpTarget(ctx: CompileContext, emitter: BytecodeEmitter, label: string | undefined, isLoop: boolean, body: (target: JumpTarget) => void, breakable = true, result?: Type): void {
+  const target: JumpTarget = { label, breakable, breaks: [], continues: isLoop ? [] : undefined, result, exitDepth: getExitActions(ctx).length };
+  ctx.jumpTargets.push(target);
+  body(target);
+  ctx.jumpTargets.pop();
+  for (const p of target.breaks) emitter.patchBranch(p, emitter.pc);
+}
+
+/**
+ * A loop that runs `test`, which emits the branch leaving the loop (-1 for
+ * none), then `body`, then `update`, where a continue lands.
+ */
+function compileLoop(ctx: CompileContext, emitter: BytecodeEmitter, label: string | undefined, test: () => number, body: () => void, update = () => {}): void {
+  withJumpTarget(ctx, emitter, label, true, target => {
+    const loopStart = emitter.pc;
+    const exit = test();
+    body();
+    for (const p of target.continues!) emitter.patchBranch(p, emitter.pc);
+    update();
+    emitter.patchBranch(emitter.emitBranch(0xa7), loopStart);
+    emitter.patchBranch(exit, emitter.pc);
+  });
+}
+
+/**
+ * Branch when `cond` is `when`, returning the branch to patch, or -1 when a
+ * constant condition never branches; a constant condition emits no test, so
+ * `while (true)` has no exit (JLS 14.22).
+ */
+function emitCondJump(ctx: CompileContext, emitter: BytecodeEmitter, cond: Expr, when: boolean): number {
+  const value = constantValue(ctx, cond);
+  if (value === !when) return -1;
+  if (value === when) return emitter.emitBranch(0xa7);
+  compileExpr(ctx, emitter, cond, "boolean");
+  emitAssignmentConversion(ctx, emitter, inferType(ctx, cond), "boolean");
+  return emitter.emitBranch(when ? 0x9a : 0x99); // ifne / ifeq
+}
+
+function checkCondition(ctx: CompileContext, cond: Expr, what: string): void {
+  if (!isBooleanType(ctx, inferType(ctx, cond))) throw new Error(`${what} condition must be boolean`);
+}
+
+function compileBlock(ctx: CompileContext, emitter: BytecodeEmitter, stmts: Stmt[]): void {
+  withScopedLocals(ctx, () => {
+    for (const s of stmts) compileStmt(ctx, emitter, s);
+  });
+}
+
+/** Compile `stmt`; `label` is the label it carries, which a loop or switch takes as its own jump target. */
+function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, label?: string): void {
+  if (label !== undefined && !["while", "for", "doWhile", "forEach", "switch"].includes(stmt.kind)) {
+    withJumpTarget(ctx, emitter, label, false, () => compileStmt(ctx, emitter, stmt), false);
     return;
   }
-  for (const s of c.stmts ?? []) compileStmt(ctx, emitter, s);
-}
-
-function compileSwitchStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Extract<Stmt, { kind: "switch" }>): void {
-  withScopedLocals(ctx, () => {
-    const selectorType = inferType(ctx, stmt.selector);
-    validateSwitchSemanticsCompile(ctx, selectorType, stmt.cases, false);
-    const selectorSlot = addLocal(ctx, "$switch_sel", selectorType, true);
-    if (emitter.maxLocals <= selectorSlot) emitter.maxLocals = selectorSlot + 1;
-    if (selectorType === "int" || selectorType === "boolean") {
-      compileExpr(ctx, emitter, stmt.selector, selectorType);
-      emitter.emitIstore(selectorSlot);
-    } else {
-      compileExpr(ctx, emitter, stmt.selector, selectorType);
-      emitter.emitAstore(selectorSlot);
-    }
-
-    const endPatches: number[] = [];
-    for (const c of stmt.cases) {
-      const matches = c.labels.map(l => ({ label: l, patch: emitSwitchLabelMatch(ctx, emitter, selectorSlot, selectorType, l) }));
-      const patchNext = emitter.emitBranch(0xa7); // no match -> next case checks
-      const bodyStart = emitter.pc;
-      for (const m of matches) emitter.patchBranch(m.patch, bodyStart);
-      withScopedLocals(ctx, () => {
-        const patternLabel = c.labels.find(l => l.kind === "typePattern" || l.kind === "recordPattern");
-        if (patternLabel) {
-          bindPatternLabelLocals(ctx, emitter, selectorSlot, selectorType, patternLabel);
-        }
-        if (c.guard) {
-          if (inferType(ctx, c.guard) !== "boolean") {
-            throw new Error("switch guard must be boolean");
-          }
-          compileExpr(ctx, emitter, c.guard, "boolean");
-          const guardFail = emitter.emitBranch(0x99); // ifeq
-          compileSwitchCaseStmts(ctx, emitter, c);
-          endPatches.push(emitter.emitBranch(0xa7));
-          emitter.patchBranch(guardFail, emitter.pc);
-        } else {
-          compileSwitchCaseStmts(ctx, emitter, c);
-          endPatches.push(emitter.emitBranch(0xa7));
-        }
-      });
-      emitter.patchBranch(patchNext, emitter.pc);
-    }
-    for (const p of endPatches) emitter.patchBranch(p, emitter.pc);
-  });
-}
-
-function compileSwitchExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Extract<Expr, { kind: "switchExpr" }>, expectedType?: Type): void {
-  const resultType = expectedType ?? inferType(ctx, expr);
-  withScopedLocals(ctx, () => {
-    const selectorType = inferType(ctx, expr.selector);
-    validateSwitchSemanticsCompile(ctx, selectorType, expr.cases, true);
-    const selectorSlot = addLocal(ctx, "$switch_expr_sel", selectorType, true);
-    if (emitter.maxLocals <= selectorSlot) emitter.maxLocals = selectorSlot + 1;
-    if (selectorType === "int" || selectorType === "boolean") {
-      compileExpr(ctx, emitter, expr.selector, selectorType);
-      emitter.emitIstore(selectorSlot);
-    } else {
-      compileExpr(ctx, emitter, expr.selector, selectorType);
-      emitter.emitAstore(selectorSlot);
-    }
-
-    const endPatches: number[] = [];
-    for (const c of expr.cases) {
-      const matches = c.labels.map(l => ({ label: l, patch: emitSwitchLabelMatch(ctx, emitter, selectorSlot, selectorType, l) }));
-      const patchNext = emitter.emitBranch(0xa7); // no match -> next checks
-      const bodyStart = emitter.pc;
-      for (const m of matches) emitter.patchBranch(m.patch, bodyStart);
-      withScopedLocals(ctx, () => {
-        const patternLabel = c.labels.find(l => l.kind === "typePattern" || l.kind === "recordPattern");
-        if (patternLabel) {
-          bindPatternLabelLocals(ctx, emitter, selectorSlot, selectorType, patternLabel);
-        }
-        if (c.guard) {
-          if (inferType(ctx, c.guard) !== "boolean") {
-            throw new Error("switch guard must be boolean");
-          }
-          compileExpr(ctx, emitter, c.guard, "boolean");
-          const guardFail = emitter.emitBranch(0x99); // ifeq
-          if (c.expr) {
-            compileExpr(ctx, emitter, c.expr, resultType);
-            endPatches.push(emitter.emitBranch(0xa7));
-          } else {
-            let yielded = false;
-            for (const s of c.stmts ?? []) {
-              if (s.kind === "yield") {
-                compileExpr(ctx, emitter, s.value, resultType);
-                endPatches.push(emitter.emitBranch(0xa7));
-                yielded = true;
-                break;
-              }
-              compileStmt(ctx, emitter, s);
-            }
-            if (!yielded) throw new Error("switch expression block must yield a value");
-          }
-          emitter.patchBranch(guardFail, emitter.pc);
-        } else if (c.expr) {
-          compileExpr(ctx, emitter, c.expr, resultType);
-          endPatches.push(emitter.emitBranch(0xa7));
-        } else {
-          let yielded = false;
-          for (const s of c.stmts ?? []) {
-            if (s.kind === "yield") {
-              compileExpr(ctx, emitter, s.value, resultType);
-              endPatches.push(emitter.emitBranch(0xa7));
-              yielded = true;
-              break;
-            }
-            compileStmt(ctx, emitter, s);
-          }
-          if (!yielded) throw new Error("switch expression block must yield a value");
-        }
-      });
-      emitter.patchBranch(patchNext, emitter.pc);
-    }
-    if (endPatches.length === 0) throw new Error("switch expression has no producible branch");
-    for (const p of endPatches) emitter.patchBranch(p, emitter.pc);
-  });
-}
-
-function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt): void {
   switch (stmt.kind) {
     case "varDecl": {
       // A `var` local has the type of its initializer (JLS 14.4.1).
@@ -3658,29 +3760,32 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         }
       }
       const slot = addLocal(ctx, stmt.name, declType);
-      if (emitter.maxLocals <= slot) emitter.maxLocals = slot + 1;
+      const local = ctx.locals[ctx.locals.length - 1];
+      local.isFinal = stmt.isFinal && !!stmt.init;
+      // A final local initialized with a constant expression is a constant variable (JLS 4.12.4).
+      if (local.isFinal) {
+        const value = constantValue(ctx, stmt.init!);
+        if (value !== undefined) local.constant = convertConstant(value, declType);
+      }
       if (stmt.init) {
-        const init = stmt.init;
-        const initType = inferType(ctx, init);
-        ensureAssignable(ctx, declType, initType, `local '${stmt.name}'`);
-        compileExpr(ctx, emitter, init, declType);
+        checkAssignable(ctx, declType, stmt.init, `local '${stmt.name}'`);
+        compileExpr(ctx, emitter, stmt.init, declType);
         emitStoreLocalByType(emitter, slot, declType);
       }
       break;
     }
     case "assign": {
       if (stmt.target.kind === "ident") {
-        const loc = findLocal(ctx, stmt.target.name);
+        const loc = assignedLocal(ctx, stmt.target.name);
         if (loc) {
-          const valType = inferType(ctx, stmt.value);
-          ensureAssignable(ctx, loc.type, valType, `local '${stmt.target.name}'`);
+          checkAssignable(ctx, loc.type, stmt.value, `local '${stmt.target.name}'`);
           compileExpr(ctx, emitter, stmt.value, loc.type);
           emitStoreLocalByType(emitter, loc.slot, loc.type);
         } else {
           // Field assignment
           const field = ctx.fieldMap.get(stmt.target.name);
           if (field) {
-            ensureAssignable(ctx, field.type, inferType(ctx, stmt.value), `field '${stmt.target.name}'`);
+            checkAssignable(ctx, field.type, stmt.value, `field '${stmt.target.name}'`);
             if (field.isStatic) {
               compileExpr(ctx, emitter, stmt.value, field.type);
               const fRef = ctx.cp.addFieldref(ctx.className, field.name, typeToDescriptor(field.type));
@@ -3698,8 +3803,7 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
       } else if (stmt.target.kind === "fieldAccess") {
         const target = resolveFieldAccessTarget(ctx, stmt.target.object, stmt.target.field);
         const targetType = target.field.type;
-        const valType = inferType(ctx, stmt.value);
-        ensureAssignable(ctx, targetType, valType, `field '${stmt.target.field}'`);
+        checkAssignable(ctx, targetType, stmt.value, `field '${stmt.target.field}'`);
         if (!target.classRef) {
           compileExpr(ctx, emitter, stmt.target.object);
           if (target.field.isStatic) emitter.emit(0x57); // pop
@@ -3710,8 +3814,9 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         emitter.emitU16(fieldRef);
       } else if (stmt.target.kind === "arrayAccess") {
         compileExpr(ctx, emitter, stmt.target.array);
-        compileExpr(ctx, emitter, stmt.target.index);
+        compileIndex(ctx, emitter, stmt.target);
         const elemType = inferType(ctx, stmt.target);
+        checkAssignable(ctx, elemType, stmt.value, "array element");
         compileExpr(ctx, emitter, stmt.value, elemType);
         emitter.emit(arrayStoreOpcode(elemType));
       }
@@ -3722,12 +3827,13 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
       const emitBinaryIntoTarget = (leftExpr: Expr, targetType: Type, targetLabel: string): Type => {
         const binaryExpr: Expr = { kind: "binary", op: stmt.op, left: leftExpr, right: stmt.value };
         const resultType = inferType(ctx, binaryExpr);
-        ensureAssignable(ctx, targetType, resultType, targetLabel);
+        if (!isCastable(ctx, targetType, resultType)) {
+          throw new Error(`Type mismatch for ${targetLabel}: cannot convert ${typeToDescriptor(resultType)} to ${typeToDescriptor(targetType)}`);
+        }
         // Compound assignment narrows the result back to the target (JLS 15.26.2).
         compileExpr(ctx, emitter, binaryExpr);
         if (isPrimitiveType(resultType) && isPrimitiveType(targetType)) {
-          emitWideningConversion(emitter, resultType, targetType);
-          emitNarrowingConversion(emitter, resultType, targetType);
+          emitPrimitiveConversion(emitter, resultType, targetType);
         } else {
           emitAssignmentConversion(ctx, emitter, resultType, targetType);
         }
@@ -3735,7 +3841,7 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
       };
 
       if (stmt.target.kind === "ident") {
-        const loc = findLocal(ctx, stmt.target.name);
+        const loc = assignedLocal(ctx, stmt.target.name);
         if (loc) {
           emitBinaryIntoTarget({ kind: "ident", name: stmt.target.name }, loc.type, `local '${stmt.target.name}'`);
           emitStoreLocalByType(emitter, loc.slot, loc.type);
@@ -3749,7 +3855,6 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
               emitter.emitU16(fRef);
             } else {
               const resultSlot = addLocal(ctx, tempName("$ca_res_"), field.type, true);
-              if (emitter.maxLocals <= resultSlot) emitter.maxLocals = resultSlot + 1;
               emitStoreLocalByType(emitter, resultSlot, field.type);
               emitter.emitAload(0);
               emitLoadLocalByType(emitter, resultSlot, field.type);
@@ -3773,7 +3878,6 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         emitter.emitU16(fieldRef);
         const leftName = tempName("$ca_left_");
         const leftSlot = addLocal(ctx, leftName, targetType, true);
-        if (emitter.maxLocals <= leftSlot) emitter.maxLocals = leftSlot + 1;
         emitStoreLocalByType(emitter, leftSlot, targetType);
         emitBinaryIntoTarget({ kind: "ident", name: leftName }, targetType, `field '${stmt.target.field}'`);
         emitter.emit(0xb3); // putstatic
@@ -3786,7 +3890,6 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         // Evaluate receiver once
         compileExpr(ctx, emitter, stmt.target.object);
         const objSlot = addLocal(ctx, tempName("$ca_obj_"), objType, true);
-        if (emitter.maxLocals <= objSlot) emitter.maxLocals = objSlot + 1;
         emitter.emitAstore(objSlot);
         // Load current field value once
         emitter.emitAload(objSlot);
@@ -3794,11 +3897,9 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         emitter.emitU16(fieldRef);
         const leftName = tempName("$ca_left_");
         const leftSlot = addLocal(ctx, leftName, targetType, true);
-        if (emitter.maxLocals <= leftSlot) emitter.maxLocals = leftSlot + 1;
         emitStoreLocalByType(emitter, leftSlot, targetType);
         emitBinaryIntoTarget({ kind: "ident", name: leftName }, targetType, `field '${stmt.target.field}'`);
         const resSlot = addLocal(ctx, tempName("$ca_res_"), targetType, true);
-        if (emitter.maxLocals <= resSlot) emitter.maxLocals = resSlot + 1;
         emitStoreLocalByType(emitter, resSlot, targetType);
         emitter.emitAload(objSlot);
         emitLoadLocalByType(emitter, resSlot, targetType);
@@ -3807,32 +3908,21 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
       } else if (stmt.target.kind === "arrayAccess") {
         const elemType = inferType(ctx, stmt.target);
         const arrType = inferType(ctx, stmt.target.array);
-        const indexType = inferType(ctx, stmt.target.index);
         // Evaluate array and index once
         compileExpr(ctx, emitter, stmt.target.array);
         const arrSlot = addLocal(ctx, tempName("$ca_arr_"), arrType, true);
-        if (emitter.maxLocals <= arrSlot) emitter.maxLocals = arrSlot + 1;
         emitter.emitAstore(arrSlot);
-        compileExpr(ctx, emitter, stmt.target.index, "int");
-        if (indexType === "long") {
-          emitter.emit(0x88); // l2i
-        } else if (!(indexType === "int" || indexType === "byte" || indexType === "short" || indexType === "char")) {
-          throw new Error(`Invalid array index type in compound assignment: ${String(indexType)}`);
-        }
+        compileIndex(ctx, emitter, stmt.target);
         const idxSlot = addLocal(ctx, tempName("$ca_idx_"), "int", true);
-        if (emitter.maxLocals <= idxSlot) emitter.maxLocals = idxSlot + 1;
         emitter.emitIstore(idxSlot);
         emitter.emitAload(arrSlot);
         emitter.emitIload(idxSlot);
         emitter.emit(arrayLoadOpcode(elemType));
-        emitter.adjustStackForArrayLoad();
         const leftName = tempName("$ca_left_");
         const leftSlot = addLocal(ctx, leftName, elemType, true);
-        if (emitter.maxLocals <= leftSlot) emitter.maxLocals = leftSlot + 1;
         emitStoreLocalByType(emitter, leftSlot, elemType);
         emitBinaryIntoTarget({ kind: "ident", name: leftName }, elemType, "array element");
         const resSlot = addLocal(ctx, tempName("$ca_res_"), elemType, true);
-        if (emitter.maxLocals <= resSlot) emitter.maxLocals = resSlot + 1;
         emitStoreLocalByType(emitter, resSlot, elemType);
         emitter.emitAload(arrSlot);
         emitter.emitIload(idxSlot);
@@ -3848,17 +3938,18 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         compileIncDec(ctx, emitter, stmt.expr.operand, stmt.expr.op === "++" ? 1 : -1, false, false);
         break;
       }
-      compileExpr(ctx, emitter, stmt.expr);
-      // Pop result if non-void
-      const exprType = inferType(ctx, stmt.expr);
-      if (exprType !== "void") {
-        emitter.emit(0x57); // pop
+      let exprType: Type;
+      if (stmt.expr.kind === "call") exprType = compileCall(ctx, emitter, stmt.expr, "void");
+      else {
+        compileExpr(ctx, emitter, stmt.expr);
+        exprType = inferType(ctx, stmt.expr);
       }
+      if (exprType !== "void") emitter.emit(slotSize(exprType) === 2 ? 0x58 : 0x57); // pop2 / pop
       break;
     }
     case "return": {
       if (stmt.value) {
-        ensureAssignable(ctx, ctx.method.returnType, inferType(ctx, stmt.value), `return in ${ctx.method.name}`);
+        checkAssignable(ctx, ctx.method.returnType, stmt.value, `return in ${ctx.method.name}`);
         compileExpr(ctx, emitter, stmt.value, ctx.method.returnType);
       }
       emitPendingExitActions(ctx, emitter);
@@ -3866,7 +3957,17 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
       break;
     }
     case "yield": {
-      throw new Error("yield statement is only allowed in switch expressions");
+      const target = findJumpTarget(ctx, undefined, t => t.result !== undefined);
+      if (!target) throw new Error("yield outside of switch expression");
+      compileExpr(ctx, emitter, stmt.value, target.result);
+      if (getExitActions(ctx).length > target.exitDepth) {
+        const slot = addLocal(ctx, "$yield", target.result!, true);
+        emitStoreLocalByType(emitter, slot, target.result!);
+        emitPendingExitActions(ctx, emitter, target.exitDepth);
+        emitLoadLocalByType(emitter, slot, target.result!);
+      }
+      target.breaks.push(emitter.emitBranch(0xa7));
+      break;
     }
     case "if": {
       if (inferType(ctx, stmt.cond) !== "boolean") throw new Error("if condition must be boolean");
@@ -3882,7 +3983,6 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
           emitter.emit(0xc0); emitter.emitU16(classIdx); // checkcast
           if (stmt.cond.bindVar) {
             const slot = addLocal(ctx, stmt.cond.bindVar, { className: checkClass });
-            if (emitter.maxLocals <= slot) emitter.maxLocals = slot + 1;
             emitter.emitAstore(slot);
           } else {
             const recordDecl = resolveClassDecl(ctx, stmt.cond.checkType);
@@ -3894,15 +3994,13 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
               throw new Error(`record pattern arity mismatch for ${stmt.cond.checkType}`);
             }
             const recSlot = addLocal(ctx, "$if_rec_pat", { className: checkClass }, true);
-            if (emitter.maxLocals <= recSlot) emitter.maxLocals = recSlot + 1;
             emitter.emitAstore(recSlot);
             for (let i = 0; i < bindVars.length; i++) {
               const c = recordDecl.recordComponents[i];
               emitter.emitAload(recSlot);
               const mRef = ctx.cp.addMethodref(checkClass, c.name, "()" + typeToDescriptor(c.type));
-              emitter.emitInvokevirtual(mRef, 0, true);
+              emitter.emitInvoke(0xb6, mRef);
               const slot = addLocal(ctx, bindVars[i], c.type);
-              if (emitter.maxLocals <= slot) emitter.maxLocals = slot + 1;
               emitStoreLocalByType(emitter, slot, c.type);
             }
           }
@@ -3922,80 +4020,33 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
       break;
     }
     case "while": {
-      if (inferType(ctx, stmt.cond) !== "boolean") throw new Error("while condition must be boolean");
-      const breakInfo = { label: undefined as string | undefined, patches: [] as number[], exitDepth: getExitActions(ctx).length };
-      const continueInfo = { label: undefined as string | undefined, targets: [] as number[], exitDepth: getExitActions(ctx).length };
-      ctx.breakPatches.push(breakInfo);
-      ctx.continuePatches.push(continueInfo);
-      const loopStart = emitter.pc;
-      compileExpr(ctx, emitter, stmt.cond);
-      const patchExit = emitter.emitBranch(0x99); // ifeq
-      withScopedLocals(ctx, () => {
-        for (const s of stmt.body) compileStmt(ctx, emitter, s);
-      });
-      const continueTarget = emitter.pc;
-      // goto loopStart
-      const gotoOp = emitter.emitBranch(0xa7);
-      emitter.patchBranch(gotoOp, loopStart);
-      emitter.patchBranch(patchExit, emitter.pc);
-      ctx.breakPatches.pop();
-      ctx.continuePatches.pop();
-      for (const p of breakInfo.patches) emitter.patchBranch(p, emitter.pc);
-      for (const p of continueInfo.targets) emitter.patchBranch(p, continueTarget);
+      checkCondition(ctx, stmt.cond, "while");
+      compileLoop(ctx, emitter, label, () => emitCondJump(ctx, emitter, stmt.cond, false), () => compileBlock(ctx, emitter, stmt.body));
       break;
     }
     case "for": {
       withScopedLocals(ctx, () => {
         if (stmt.init) compileStmt(ctx, emitter, stmt.init);
-        const breakInfo = { label: undefined as string | undefined, patches: [] as number[], exitDepth: getExitActions(ctx).length };
-        const continueInfo = { label: undefined as string | undefined, targets: [] as number[], exitDepth: getExitActions(ctx).length };
-        ctx.breakPatches.push(breakInfo);
-        ctx.continuePatches.push(continueInfo);
-        const loopStart = emitter.pc;
-        let patchExit = -1;
-        if (stmt.cond) {
-          if (inferType(ctx, stmt.cond) !== "boolean") throw new Error("for condition must be boolean");
-          compileExpr(ctx, emitter, stmt.cond);
-          patchExit = emitter.emitBranch(0x99); // ifeq
-        }
-        withScopedLocals(ctx, () => {
-          for (const s of stmt.body) compileStmt(ctx, emitter, s);
-        });
-        const continueTarget = emitter.pc;
-        if (stmt.update) compileStmt(ctx, emitter, stmt.update);
-        const gotoOp = emitter.emitBranch(0xa7);
-        emitter.patchBranch(gotoOp, loopStart);
-        if (patchExit >= 0) emitter.patchBranch(patchExit, emitter.pc);
-        ctx.breakPatches.pop();
-        ctx.continuePatches.pop();
-        for (const p of breakInfo.patches) emitter.patchBranch(p, emitter.pc);
-        for (const p of continueInfo.targets) emitter.patchBranch(p, continueTarget);
+        if (stmt.cond) checkCondition(ctx, stmt.cond, "for");
+        compileLoop(ctx, emitter, label,
+          () => stmt.cond ? emitCondJump(ctx, emitter, stmt.cond, false) : -1,
+          () => compileBlock(ctx, emitter, stmt.body),
+          () => { if (stmt.update) compileStmt(ctx, emitter, stmt.update); });
       });
       break;
     }
     case "switch": {
-      compileSwitchStmt(ctx, emitter, stmt);
+      compileSwitch(ctx, emitter, stmt.selector, stmt.cases, label);
       break;
     }
     case "doWhile": {
-      if (inferType(ctx, stmt.cond) !== "boolean") throw new Error("do-while condition must be boolean");
-      const breakInfo = { label: undefined as string | undefined, patches: [] as number[], exitDepth: getExitActions(ctx).length };
-      const continueInfo = { label: undefined as string | undefined, targets: [] as number[], exitDepth: getExitActions(ctx).length };
-      ctx.breakPatches.push(breakInfo);
-      ctx.continuePatches.push(continueInfo);
-      const loopStart = emitter.pc;
-      withScopedLocals(ctx, () => {
-        for (const s of stmt.body) compileStmt(ctx, emitter, s);
+      checkCondition(ctx, stmt.cond, "do-while");
+      withJumpTarget(ctx, emitter, label, true, target => {
+        const loopStart = emitter.pc;
+        compileBlock(ctx, emitter, stmt.body);
+        for (const p of target.continues!) emitter.patchBranch(p, emitter.pc);
+        emitter.patchBranch(emitCondJump(ctx, emitter, stmt.cond, true), loopStart);
       });
-      const continueTarget = emitter.pc;
-      compileExpr(ctx, emitter, stmt.cond);
-      // ifne → loopStart (jump if true)
-      const gotoOp = emitter.emitBranch(0x9a); // ifne
-      emitter.patchBranch(gotoOp, loopStart);
-      ctx.breakPatches.pop();
-      ctx.continuePatches.pop();
-      for (const p of breakInfo.patches) emitter.patchBranch(p, emitter.pc);
-      for (const p of continueInfo.targets) emitter.patchBranch(p, continueTarget);
       break;
     }
     case "forEach": {
@@ -4003,91 +4054,62 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         const iterableType = inferType(ctx, stmt.iterable);
         const elementType = iterationElementType(ctx, iterableType);
         const varType = stmt.isVar ? elementType : stmt.varType;
-        const breakInfo = { label: undefined as string | undefined, patches: [] as number[], exitDepth: getExitActions(ctx).length };
-        const continueInfo = { label: undefined as string | undefined, targets: [] as number[], exitDepth: getExitActions(ctx).length };
-        ctx.breakPatches.push(breakInfo);
-        ctx.continuePatches.push(continueInfo);
-        if (typeof iterableType === "object" && "array" in iterableType) {
-          // Array iteration: for (T x : arr) → int $i=0; while($i < arr.length) { T x = arr[$i]; ... $i++; }
-          compileExpr(ctx, emitter, stmt.iterable);
+        compileExpr(ctx, emitter, stmt.iterable);
+        if (isArrayType(iterableType)) {
+          // for (T x : arr) is int $i = 0; while ($i < arr.length) { T x = arr[$i]; ...; $i++; } (JLS 14.14.2)
           const arrSlot = addLocal(ctx, "$forEach_arr", iterableType, true);
-          if (emitter.maxLocals <= arrSlot) emitter.maxLocals = arrSlot + 1;
           emitter.emitAstore(arrSlot);
           const idxSlot = addLocal(ctx, "$forEach_idx", "int", true);
-          if (emitter.maxLocals <= idxSlot) emitter.maxLocals = idxSlot + 1;
           emitter.emitIconst(0);
           emitter.emitIstore(idxSlot);
-          const loopStart = emitter.pc;
-          // $i < arr.length
-          emitter.emitIload(idxSlot);
-          emitter.emitAload(arrSlot);
-          emitter.emit(0xbe); // arraylength
-          emitter.adjustStackForCompare();
-          const patchExit = emitter.emitBranch(0xa2); // if_icmpge → exit
-          // T x = arr[$i]
-          const elemSlot = addLocal(ctx, stmt.varName, varType);
-          if (emitter.maxLocals <= elemSlot) emitter.maxLocals = elemSlot + 1;
-          emitter.emitAload(arrSlot);
-          emitter.emitIload(idxSlot);
-          emitter.emit(arrayLoadOpcode(elementType));
-          emitter.adjustStackForArrayLoad();
-          emitAssignmentConversion(ctx, emitter, elementType, varType);
-          emitStoreLocalByType(emitter, elemSlot, varType);
-          withScopedLocals(ctx, () => {
-            for (const s of stmt.body) compileStmt(ctx, emitter, s);
-          });
-          const continueTarget = emitter.pc;
-          // $i++
-          emitter.emit(0x84); emitter.emit(idxSlot); emitter.emit(1); // iinc
-          const gotoOp = emitter.emitBranch(0xa7);
-          emitter.patchBranch(gotoOp, loopStart);
-          emitter.patchBranch(patchExit, emitter.pc);
-          for (const p of breakInfo.patches) emitter.patchBranch(p, emitter.pc);
-          for (const p of continueInfo.targets) emitter.patchBranch(p, continueTarget);
-        } else {
-          // Iterable iteration: for (T x : iterable) → Iterator $it = iterable.iterator(); while($it.hasNext()) { T x = (T) $it.next(); ... }
-          compileExpr(ctx, emitter, stmt.iterable);
-          const iteratorRef = ctx.cp.addInterfaceMethodref("java/lang/Iterable", "iterator", "()Ljava/util/Iterator;");
-          emitter.emitInvokeinterface(iteratorRef, 0, true);
-          const itSlot = addLocal(ctx, "$forEach_it", { className: "java/util/Iterator" }, true);
-          if (emitter.maxLocals <= itSlot) emitter.maxLocals = itSlot + 1;
-          emitter.emitAstore(itSlot);
-          const loopStart = emitter.pc;
-          emitter.emitAload(itSlot);
-          const hasNextRef = ctx.cp.addInterfaceMethodref("java/util/Iterator", "hasNext", "()Z");
-          emitter.emitInvokeinterface(hasNextRef, 0, true);
-          const patchExit = emitter.emitBranch(0x99); // ifeq → exit
-          const elemSlot = addLocal(ctx, stmt.varName, varType);
-          if (emitter.maxLocals <= elemSlot) emitter.maxLocals = elemSlot + 1;
-          emitter.emitAload(itSlot);
-          const nextRef = ctx.cp.addInterfaceMethodref("java/util/Iterator", "next", "()Ljava/lang/Object;");
-          emitter.emitInvokeinterface(nextRef, 0, true);
-          // The element is an Object to the iterator; convert it as `T x = (T) it.next()`.
-          if (isPrimitiveType(varType)) {
-            emitGenericCast(ctx, emitter, OBJECT_TYPE, elementType);
+          compileLoop(ctx, emitter, label, () => {
+            emitter.emitIload(idxSlot);
+            emitter.emitAload(arrSlot);
+            emitter.emit(0xbe); // arraylength
+            return emitter.emitBranch(0xa2); // if_icmpge
+          }, () => withScopedLocals(ctx, () => {
+            const elemSlot = addLocal(ctx, stmt.varName, varType);
+            emitter.emitAload(arrSlot);
+            emitter.emitIload(idxSlot);
+            emitter.emit(arrayLoadOpcode(elementType));
             emitAssignmentConversion(ctx, emitter, elementType, varType);
-          } else if (classRefOf(ctx, varType) !== "java/lang/Object") {
-            emitCheckcast(ctx, emitter, varType);
-          }
-          emitStoreLocalByType(emitter, elemSlot, varType);
-          withScopedLocals(ctx, () => {
-            for (const s of stmt.body) compileStmt(ctx, emitter, s);
+            emitStoreLocalByType(emitter, elemSlot, varType);
+            compileBlock(ctx, emitter, stmt.body);
+          }), () => {
+            emitter.emit(0x84); emitter.emit(idxSlot); emitter.emit(1); // iinc
           });
-          const continueTarget = emitter.pc;
-          const gotoOp = emitter.emitBranch(0xa7);
-          emitter.patchBranch(gotoOp, loopStart);
-          emitter.patchBranch(patchExit, emitter.pc);
-          for (const p of breakInfo.patches) emitter.patchBranch(p, emitter.pc);
-          for (const p of continueInfo.targets) emitter.patchBranch(p, continueTarget);
+        } else {
+          // for (T x : it) is Iterator $it = it.iterator(); while ($it.hasNext()) { T x = (T) $it.next(); ... }
+          emitter.emitInvoke(0xb9, ctx.cp.addInterfaceMethodref("java/lang/Iterable", "iterator", "()Ljava/util/Iterator;"));
+          const itSlot = addLocal(ctx, "$forEach_it", { className: "java/util/Iterator" }, true);
+          emitter.emitAstore(itSlot);
+          compileLoop(ctx, emitter, label, () => {
+            emitter.emitAload(itSlot);
+            emitter.emitInvoke(0xb9, ctx.cp.addInterfaceMethodref("java/util/Iterator", "hasNext", "()Z"));
+            return emitter.emitBranch(0x99); // ifeq
+          }, () => withScopedLocals(ctx, () => {
+            const elemSlot = addLocal(ctx, stmt.varName, varType);
+            emitter.emitAload(itSlot);
+            emitter.emitInvoke(0xb9, ctx.cp.addInterfaceMethodref("java/util/Iterator", "next", "()Ljava/lang/Object;"));
+            if (isPrimitiveType(varType)) {
+              emitGenericCast(ctx, emitter, OBJECT_TYPE, elementType);
+              emitAssignmentConversion(ctx, emitter, elementType, varType);
+            } else if (classRefOf(ctx, varType) !== "java/lang/Object") {
+              emitCheckcast(ctx, emitter, varType);
+            }
+            emitStoreLocalByType(emitter, elemSlot, varType);
+            compileBlock(ctx, emitter, stmt.body);
+          }));
         }
-        ctx.breakPatches.pop();
-        ctx.continuePatches.pop();
       });
       break;
     }
     case "throw": {
+      const thrownType = inferType(ctx, stmt.expr);
+      const synthetic = stmt.expr.kind === "ident" && stmt.expr.name.startsWith("\u0001twr_");
+      if (!synthetic && typeof thrownType === "object" && "className" in thrownType) addThrown(ctx, toInternalClassName(ctx, thrownType)!);
       compileExpr(ctx, emitter, stmt.expr);
-      emitter.emit(0xbf); // athrow
+      emitter.emitAthrow();
       break;
     }
     case "assert": {
@@ -4109,12 +4131,12 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
           emitter.emitU16(boxRef);
         }
         const initRef = ctx.cp.addMethodref("java/lang/AssertionError", "<init>", "(Ljava/lang/Object;)V");
-        emitter.emitInvokespecial(initRef, 1, false);
+        emitter.emitInvoke(0xb7, initRef);
       } else {
         const initRef = ctx.cp.addMethodref("java/lang/AssertionError", "<init>", "()V");
-        emitter.emitInvokespecial(initRef, 0, false);
+        emitter.emitInvoke(0xb7, initRef);
       }
-      emitter.emit(0xbf); // athrow
+      emitter.emitAthrow();
       emitter.patchBranch(patchOk, emitter.pc);
       break;
     }
@@ -4126,11 +4148,10 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         const syncExName = `$sync_ex_${ctx.nextSlot}`;
         compileExpr(ctx, emitter, stmt.monitor);
         const monSlot = addLocal(ctx, syncMonName, monitorType, true);
-        if (emitter.maxLocals <= monSlot) emitter.maxLocals = monSlot + 1;
         emitter.emitAstore(monSlot);
 
         emitter.emitAload(monSlot);
-        emitter.emitPop(0xc2); // monitorenter
+        emitter.emit(0xc2); // monitorenter
 
         const syncStart = emitter.pc;
         const exitActions = getExitActions(ctx);
@@ -4140,19 +4161,18 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
         });
         exitActions.pop();
         emitter.emitAload(monSlot);
-        emitter.emitPop(0xc3); // monitorexit
+        emitter.emit(0xc3); // monitorexit
+        const syncEnd = emitter.pc;
         const patchEnd = emitter.emitBranch(0xa7); // goto end
 
-        const handlerPc = emitter.pc;
-        emitter.adjustStackForCatch();
+        const handlerPc = emitter.startTarget(syncEnd > syncStart);
         const exSlot = addLocal(ctx, syncExName, { className: "java/lang/Throwable" }, true);
-        if (emitter.maxLocals <= exSlot) emitter.maxLocals = exSlot + 1;
         emitter.emitAstore(exSlot);
         emitter.emitAload(monSlot);
-        emitter.emitPop(0xc3); // monitorexit
+        emitter.emit(0xc3); // monitorexit
         emitter.emitAload(exSlot);
-        emitter.emit(0xbf); // athrow
-        emitter.exceptionTable.push({ startPc: syncStart, endPc: handlerPc, handlerPc, catchType: 0 });
+        emitter.emitAthrow();
+        emitter.exceptionTable.push({ startPc: syncStart, endPc: syncEnd, handlerPc, catchType: 0 });
         emitter.patchBranch(patchEnd, emitter.pc);
       });
       break;
@@ -4162,25 +4182,30 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
       const tryStart = emitter.pc;
       const exitActions = getExitActions(ctx);
       if (stmt.finallyBody) exitActions.push({ kind: "finally", body: stmt.finallyBody });
+      const outerThrown = ctx.thrown;
+      ctx.thrown = new Set();
       withScopedLocals(ctx, () => {
         for (const s of stmt.tryBody) compileStmt(ctx, emitter, s);
       });
+      const caught = stmt.catches.map(c => resolveClassName(ctx, c.exType));
+      for (const ex of ctx.thrown) {
+        if (!caught.some(c => isClassSupertypeInMaps(ctx.classSupers, c, ex))) outerThrown?.add(ex);
+      }
+      ctx.thrown = outerThrown;
       const tryEnd = emitter.pc;
       const patchEnd = emitter.emitBranch(0xa7); // goto after all catches
       const catchEndPatches: number[] = [patchEnd];
       const exceptionTable: { startPc: number; endPc: number; handlerPc: number; catchType: number }[] = [];
       const catchRanges: { startPc: number; endPc: number }[] = [];
       for (const c of stmt.catches) {
-        const handlerPc = emitter.pc;
+        const handlerPc = emitter.startTarget(tryEnd > tryStart);
         const catchClass = resolveClassName(ctx, c.exType);
         const classIdx = ctx.cp.addClass(catchClass);
         exceptionTable.push({ startPc: tryStart, endPc: tryEnd, handlerPc, catchType: classIdx });
         const catchStart = emitter.pc;
         withScopedLocals(ctx, () => {
           // The exception object is on the stack
-          emitter.adjustStackForCatch();
           const slot = addLocal(ctx, c.varName, { className: catchClass });
-          if (emitter.maxLocals <= slot) emitter.maxLocals = slot + 1;
           emitter.emitAstore(slot);
           for (const s of c.body) compileStmt(ctx, emitter, s);
         });
@@ -4197,70 +4222,39 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
           for (const s of stmt.finallyBody!) compileStmt(ctx, emitter, s);
         });
         const patchAfterFinally = emitter.emitBranch(0xa7); // skip exceptional finally handler on normal flow
-        const finallyHandlerPc = emitter.pc;
-        emitter.adjustStackForCatch();
+        const finallyHandlerPc = emitter.startTarget(tryEnd > tryStart || catchRanges.some(r => r.endPc > r.startPc));
         const exSlot = addLocal(ctx, `\u0001finally_ex_${ctx.nextSlot}`, { className: "java/lang/Throwable" }, true);
-        if (emitter.maxLocals <= exSlot) emitter.maxLocals = exSlot + 1;
         emitter.emitAstore(exSlot);
         withScopedLocals(ctx, () => {
           for (const s of stmt.finallyBody!) compileStmt(ctx, emitter, s);
         });
         emitter.emitAload(exSlot);
-        emitter.emit(0xbf); // athrow
+        emitter.emitAthrow();
         exceptionTable.push({ startPc: tryStart, endPc: tryEnd, handlerPc: finallyHandlerPc, catchType: 0 });
-        for (const r of catchRanges) {
-          if (r.endPc > r.startPc) {
-            exceptionTable.push({ startPc: r.startPc, endPc: r.endPc, handlerPc: finallyHandlerPc, catchType: 0 });
-          }
-        }
+        for (const r of catchRanges) exceptionTable.push({ ...r, handlerPc: finallyHandlerPc, catchType: 0 });
         emitter.patchBranch(patchAfterFinally, emitter.pc);
       } else {
         for (const p of catchEndPatches) emitter.patchBranch(p, emitter.pc);
       }
-      for (const entry of exceptionTable) {
-        emitter.exceptionTable.push(entry);
-      }
+      emitter.exceptionTable.push(...exceptionTable.filter(e => e.startPc < e.endPc));
       break;
     }
     case "break": {
-      if (stmt.label) {
-        // Find the labeled break target
-        const info = [...ctx.breakPatches].reverse().find(b => b.label === stmt.label);
-        if (!info) throw new Error(`break label '${stmt.label}' not found`);
-        emitPendingExitActions(ctx, emitter, info.exitDepth ?? 0);
-        info.patches.push(emitter.emitBranch(0xa7));
-      } else {
-        const info = ctx.breakPatches[ctx.breakPatches.length - 1];
-        if (!info) throw new Error("break outside of loop/switch");
-        emitPendingExitActions(ctx, emitter, info.exitDepth ?? 0);
-        info.patches.push(emitter.emitBranch(0xa7));
-      }
+      const target = findJumpTarget(ctx, stmt.label, t => t.breakable);
+      if (!target) throw new Error(stmt.label ? `break label '${stmt.label}' not found` : "break outside of loop/switch");
+      emitPendingExitActions(ctx, emitter, target.exitDepth);
+      target.breaks.push(emitter.emitBranch(0xa7));
       break;
     }
     case "continue": {
-      if (stmt.label) {
-        const info = [...ctx.continuePatches].reverse().find(c => c.label === stmt.label);
-        if (!info) throw new Error(`continue label '${stmt.label}' not found`);
-        emitPendingExitActions(ctx, emitter, info.exitDepth ?? 0);
-        info.targets.push(emitter.emitBranch(0xa7));
-      } else {
-        const info = ctx.continuePatches[ctx.continuePatches.length - 1];
-        if (!info) throw new Error("continue outside of loop");
-        emitPendingExitActions(ctx, emitter, info.exitDepth ?? 0);
-        info.targets.push(emitter.emitBranch(0xa7));
-      }
+      const target = findJumpTarget(ctx, stmt.label, t => !!t.continues);
+      if (!target?.continues) throw new Error(stmt.label ? `continue label '${stmt.label}' does not name a loop` : "continue outside of loop");
+      emitPendingExitActions(ctx, emitter, target.exitDepth);
+      target.continues.push(emitter.emitBranch(0xa7));
       break;
     }
     case "labeled": {
-      const breakInfo = { label: stmt.label, patches: [] as number[], exitDepth: getExitActions(ctx).length };
-      const continueInfo = { label: stmt.label, targets: [] as number[], exitDepth: getExitActions(ctx).length };
-      ctx.breakPatches.push(breakInfo);
-      ctx.continuePatches.push(continueInfo);
-      compileStmt(ctx, emitter, stmt.stmt);
-      ctx.breakPatches.pop();
-      ctx.continuePatches.pop();
-      for (const p of breakInfo.patches) emitter.patchBranch(p, emitter.pc);
-      // continue targets for labeled loops are patched by the loop itself
+      compileStmt(ctx, emitter, stmt.stmt, stmt.label);
       break;
     }
     case "block": {
@@ -4285,8 +4279,8 @@ function compileMethod(
   lambdaCounter: { value: number },
   generatedMethods: MethodDecl[],
   lambdaBootstraps: LambdaBootstrap[],
-): { code: number[]; maxStack: number; maxLocals: number; exceptionTable: { startPc: number; endPc: number; handlerPc: number; catchType: number }[] } {
-  const emitter = new BytecodeEmitter();
+): { code: number[]; exceptionTable: { startPc: number; endPc: number; handlerPc: number; catchType: number }[] } {
+  const emitter = new BytecodeEmitter(cp);
   const locals: LocalVar[] = [];
   let nextSlot = 0;
 
@@ -4322,21 +4316,28 @@ function compileMethod(
     generatedMethods,
     lambdaBootstraps,
     ownerIsStatic: method.isStatic,
-    breakPatches: [],
-    continuePatches: [],
+    jumpTargets: [],
+    thrown: new Set<string>(),
   };
-
-  emitter.maxLocals = nextSlot;
 
   for (const stmt of method.body) {
     compileStmt(ctx, emitter, stmt);
   }
+  if (!method.name.startsWith("lambda$")) {
+    const declared = (method.throwsTypes ?? []).map(t => resolveClassName(ctx, t));
+    for (const ex of ctx.thrown!) {
+      if (!declared.some(d => isClassSupertypeInMaps(classSupers, d, ex))) {
+        throw new Error(`Unhandled checked exception in ${classDecl.name}.${method.name}: ${ex}`);
+      }
+    }
+  }
 
-  // Always emit a trailing return so the method never falls off the end.
-  // If the body already ends with an explicit return this becomes dead code, which is harmless.
-  emitter.emitReturn(method.returnType);
+  if (emitter.alive) {
+    if (method.returnType !== "void") throw new Error(`Missing return statement in ${classDecl.name}.${method.name}`);
+    emitter.emitReturn("void");
+  }
 
-  return { code: emitter.code, maxStack: Math.max(emitter.maxStack, 4), maxLocals: emitter.maxLocals, exceptionTable: emitter.exceptionTable };
+  return { code: emitter.code, exceptionTable: emitter.exceptionTable };
 }
 
 function exprHasSuperCall(expr: Expr): boolean {
@@ -4447,343 +4448,6 @@ function isClassSupertypeInMaps(
   return false;
 }
 
-function isCheckedExceptionType(classSupers: Map<string, string>, exClass: string): boolean {
-  const isThrowable = isClassSupertypeInMaps(classSupers, "java/lang/Throwable", exClass);
-  const isRuntime = isClassSupertypeInMaps(classSupers, "java/lang/RuntimeException", exClass);
-  const isError = isClassSupertypeInMaps(classSupers, "java/lang/Error", exClass);
-  // Fail closed for unknown refs: unless proven RuntimeException/Error, treat as checked.
-  if (!isThrowable) return true;
-  if (isRuntime || isError) return false;
-  return true;
-}
-
-function collectExprCheckedExceptions(
-  classDecl: ClassDecl,
-  classDecls: Map<string, ClassDecl>,
-  classSupers: Map<string, string>,
-  expr: Expr,
-  localTypes: Map<string, Type>,
-  ownerIsStatic: boolean,
-): Set<string> {
-  const fieldMap = new Map(classDecl.fields.map(f => [f.name, f]));
-  const emptyInheritedFieldMap = new Map<string, FieldDecl>();
-  const inferCtx = {
-      className: classDecl.name,
-      superClass: classDecl.superClass,
-      fields: classDecl.fields,
-      fieldMap,
-      inheritedFields: [] as FieldDecl[],
-      inheritedFieldMap: emptyInheritedFieldMap,
-      locals: Array.from(localTypes, ([name, type], idx) => ({ name, type, slot: idx })),
-      importMap: classDecl.importMap,
-      packageImports: classDecl.packageImports,
-      staticWildcardImports: classDecl.staticWildcardImports,
-      classSupers,
-      classDecls,
-      allMethods: classDecl.methods,
-      ownerIsStatic,
-    } as unknown as CompileContext;
-  const inferArgTypesForChecks = (args: Expr[]): Type[] => args.map(a => inferType(inferCtx, a));
-
-  const out = new Set<string>();
-  const merge = (s: Set<string>) => { for (const e of s) out.add(e); };
-  const addThrown = (name: string | undefined) => {
-    if (!name) return;
-    if (!isCheckedExceptionType(classSupers, name)) return;
-    out.add(name);
-  };
-  const fromMethod = (owner: string, name: string, args: Expr[], wantStatic: boolean | undefined) => {
-    const argTypes = inferArgTypesForChecks(args);
-    const resolve = (ws: boolean) => resolveMethodCandidateByTypes(inferCtx, owner, name, argTypes, ws, args);
-    const m = (wantStatic === undefined ? resolve(true) ?? resolve(false) : resolve(wantStatic))?.decl;
-    for (const t of m?.throwsTypes ?? []) {
-      const resolved = resolveClassNameInDecl(classDecl, classDecls, t);
-      addThrown(resolved);
-    }
-  };
-
-  switch (expr.kind) {
-    case "binary":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.left, localTypes, ownerIsStatic));
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.right, localTypes, ownerIsStatic));
-      break;
-    case "unary":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.operand, localTypes, ownerIsStatic));
-      break;
-    case "call":
-      if (expr.object) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.object, localTypes, ownerIsStatic));
-      for (const a of expr.args) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, a, localTypes, ownerIsStatic));
-      if (!expr.object) {
-        fromMethod(classDecl.name, expr.method, expr.args, undefined);
-      } else if (expr.object.kind === "this") {
-        fromMethod(classDecl.name, expr.method, expr.args, false);
-      } else if (expr.object.kind === "newExpr") {
-        const owner = resolveClassNameInDecl(classDecl, classDecls, expr.object.className);
-        fromMethod(owner, expr.method, expr.args, false);
-      } else if (expr.object.kind === "ident") {
-        const t = localTypes.get(expr.object.name);
-        if (t && typeof t === "object" && "className" in t) {
-          fromMethod(resolveClassNameInDecl(classDecl, classDecls, t.className), expr.method, expr.args, false);
-        } else {
-          const owner = resolveClassNameInDecl(classDecl, classDecls, expr.object.name);
-          const looksLikeClassRef = !localTypes.has(expr.object.name)
-            && (/^[A-Z]/.test(expr.object.name) || classDecl.importMap.has(expr.object.name) || owner !== expr.object.name);
-          if (looksLikeClassRef) fromMethod(owner, expr.method, expr.args, true);
-        }
-      } else if (expr.object.kind === "fieldAccess") {
-        const name = qualifiedNameOf(expr.object);
-        const root = name?.split(".")[0] ?? "";
-        const scope = { importMap: classDecl.importMap, packageImports: classDecl.packageImports, classDecls };
-        const owner = name === undefined || localTypes.has(root) || classDecl.fields.some(f => f.name === root)
-          ? undefined
-          : binaryTypeName(name, simple => resolveSimpleTypeName(scope, simple), c => isTypeName(scope, c));
-        if (owner !== undefined && isTypeName(scope, owner)) fromMethod(owner, expr.method, expr.args, true);
-      }
-      break;
-    case "staticCall":
-      for (const a of expr.args) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, a, localTypes, ownerIsStatic));
-      fromMethod(
-        resolveClassNameInDecl(classDecl, classDecls, expr.className),
-        expr.method,
-        expr.args,
-        true,
-      );
-      break;
-    case "fieldAccess":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.object, localTypes, ownerIsStatic));
-      break;
-    case "newExpr": {
-      for (const a of expr.args) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, a, localTypes, ownerIsStatic));
-      const owner = resolveClassNameInDecl(classDecl, classDecls, expr.className);
-      fromMethod(owner, "<init>", expr.args, false);
-      break;
-    }
-    case "cast":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.expr, localTypes, ownerIsStatic));
-      break;
-    case "postIncrement":
-    case "preIncrement":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.operand, localTypes, ownerIsStatic));
-      break;
-    case "instanceof":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.expr, localTypes, ownerIsStatic));
-      break;
-    case "arrayAccess":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.array, localTypes, ownerIsStatic));
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.index, localTypes, ownerIsStatic));
-      break;
-    case "arrayInit":
-      for (const e of expr.elements) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, e, localTypes, ownerIsStatic));
-      break;
-    case "newArray":
-      for (const d of expr.dims) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, d, localTypes, ownerIsStatic));
-      break;
-    case "ternary":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.cond, localTypes, ownerIsStatic));
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.thenExpr, localTypes, ownerIsStatic));
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.elseExpr, localTypes, ownerIsStatic));
-      break;
-    case "switchExpr":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.selector, localTypes, ownerIsStatic));
-      for (const c of expr.cases) {
-        if (c.guard) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, c.guard, localTypes, ownerIsStatic));
-        if (c.expr) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, c.expr, localTypes, ownerIsStatic));
-        if (c.stmts) merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, c.stmts, new Map(localTypes), ownerIsStatic));
-      }
-      break;
-    case "methodRef":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.target, localTypes, ownerIsStatic));
-      break;
-    default:
-      break;
-  }
-  return out;
-}
-
-function collectStmtListCheckedExceptions(
-  classDecl: ClassDecl,
-  classDecls: Map<string, ClassDecl>,
-  classSupers: Map<string, string>,
-  stmts: Stmt[],
-  localTypes: Map<string, Type>,
-  ownerIsStatic: boolean,
-): Set<string> {
-  const out = new Set<string>();
-  const merge = (s: Set<string>) => { for (const e of s) out.add(e); };
-  for (const s of stmts) {
-    merge(collectStmtCheckedExceptions(classDecl, classDecls, classSupers, s, localTypes, ownerIsStatic));
-  }
-  return out;
-}
-
-function collectStmtCheckedExceptions(
-  classDecl: ClassDecl,
-  classDecls: Map<string, ClassDecl>,
-  classSupers: Map<string, string>,
-  stmt: Stmt,
-  localTypes: Map<string, Type>,
-  ownerIsStatic: boolean,
-): Set<string> {
-  const out = new Set<string>();
-  const merge = (s: Set<string>) => { for (const e of s) out.add(e); };
-  const addThrown = (name: string | undefined) => {
-    if (!name) return;
-    if (!isCheckedExceptionType(classSupers, name)) return;
-    out.add(name);
-  };
-  const fieldMap = new Map(classDecl.fields.map(f => [f.name, f]));
-  const emptyInheritedFieldMap = new Map<string, FieldDecl>();
-  const inferExprTypeForChecks = (expr: Expr): Type => {
-    const inferCtx = {
-      className: classDecl.name,
-      superClass: classDecl.superClass,
-      fields: classDecl.fields,
-      fieldMap,
-      inheritedFields: [] as FieldDecl[],
-      inheritedFieldMap: emptyInheritedFieldMap,
-      locals: Array.from(localTypes, ([name, type], idx) => ({ name, type, slot: idx })),
-      importMap: classDecl.importMap,
-      packageImports: classDecl.packageImports,
-      staticWildcardImports: classDecl.staticWildcardImports,
-      classSupers,
-      classDecls,
-      allMethods: classDecl.methods,
-      ownerIsStatic,
-    } as unknown as CompileContext;
-    return inferType(inferCtx, expr);
-  };
-  switch (stmt.kind) {
-    case "varDecl":
-      if (stmt.init) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.init, localTypes, ownerIsStatic));
-      localTypes.set(stmt.name, stmt.type);
-      break;
-    case "assign":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.target, localTypes, ownerIsStatic));
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.value, localTypes, ownerIsStatic));
-      break;
-    case "compoundAssign":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.target, localTypes, ownerIsStatic));
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.value, localTypes, ownerIsStatic));
-      break;
-    case "exprStmt":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.expr, localTypes, ownerIsStatic));
-      break;
-    case "return":
-      if (stmt.value) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.value, localTypes, ownerIsStatic));
-      break;
-    case "yield":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.value, localTypes, ownerIsStatic));
-      break;
-    case "if":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.cond, localTypes, ownerIsStatic));
-      merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, stmt.then, new Map(localTypes), ownerIsStatic));
-      if (stmt.else_) merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, stmt.else_, new Map(localTypes), ownerIsStatic));
-      break;
-    case "while":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.cond, localTypes, ownerIsStatic));
-      merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, stmt.body, new Map(localTypes), ownerIsStatic));
-      break;
-    case "for": {
-      const scoped = new Map(localTypes);
-      if (stmt.init) merge(collectStmtCheckedExceptions(classDecl, classDecls, classSupers, stmt.init, scoped, ownerIsStatic));
-      if (stmt.cond) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.cond, scoped, ownerIsStatic));
-      if (stmt.update) merge(collectStmtCheckedExceptions(classDecl, classDecls, classSupers, stmt.update, scoped, ownerIsStatic));
-      merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, stmt.body, scoped, ownerIsStatic));
-      break;
-    }
-    case "switch":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.selector, localTypes, ownerIsStatic));
-      for (const c of stmt.cases) {
-        if (c.guard) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, c.guard, localTypes, ownerIsStatic));
-        if (c.expr) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, c.expr, localTypes, ownerIsStatic));
-        if (c.stmts) merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, c.stmts, new Map(localTypes), ownerIsStatic));
-      }
-      break;
-    case "doWhile":
-      merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, stmt.body, new Map(localTypes), ownerIsStatic));
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.cond, localTypes, ownerIsStatic));
-      break;
-    case "forEach":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.iterable, localTypes, ownerIsStatic));
-      merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, stmt.body, new Map(localTypes), ownerIsStatic));
-      break;
-    case "assert":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.cond, localTypes, ownerIsStatic));
-      if (stmt.message) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.message, localTypes, ownerIsStatic));
-      break;
-    case "synchronized":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.monitor, localTypes, ownerIsStatic));
-      merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, stmt.body, new Map(localTypes), ownerIsStatic));
-      break;
-    case "throw": {
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, stmt.expr, localTypes, ownerIsStatic));
-      if (stmt.expr.kind === "newExpr") {
-        addThrown(resolveClassNameInDecl(classDecl, classDecls, stmt.expr.className));
-      } else if (stmt.expr.kind === "ident") {
-        if (stmt.expr.name.startsWith("\u0001twr_")) break;
-        const t = localTypes.get(stmt.expr.name);
-        if (t && typeof t === "object" && "className" in t) {
-          addThrown(resolveClassNameInDecl(classDecl, classDecls, t.className));
-        }
-      } else {
-        const exprType = (stmt.expr as any).staticType ?? (stmt.expr as any).type ?? inferExprTypeForChecks(stmt.expr);
-        if (exprType && typeof exprType === "object" && "className" in exprType) {
-          addThrown(resolveClassNameInDecl(classDecl, classDecls, exprType.className));
-        }
-      }
-      break;
-    }
-    case "tryCatch": {
-      const thrownTry = collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, stmt.tryBody, new Map(localTypes), ownerIsStatic);
-      for (const c of stmt.catches) {
-        const catchType = resolveClassNameInDecl(classDecl, classDecls, c.exType);
-        for (const e of Array.from(thrownTry)) {
-          if (isClassSupertypeInMaps(classSupers, catchType, e)) thrownTry.delete(e);
-        }
-      }
-      merge(thrownTry);
-      for (const c of stmt.catches) {
-        const catchScope = new Map(localTypes);
-        catchScope.set(c.varName, { className: resolveClassNameInDecl(classDecl, classDecls, c.exType) });
-        merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, c.body, catchScope, ownerIsStatic));
-      }
-      if (stmt.finallyBody) {
-        merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, stmt.finallyBody, new Map(localTypes), ownerIsStatic));
-      }
-      break;
-    }
-    case "labeled":
-      merge(collectStmtCheckedExceptions(classDecl, classDecls, classSupers, stmt.stmt, new Map(localTypes), ownerIsStatic));
-      break;
-    case "block":
-      merge(collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, stmt.stmts, new Map(localTypes), ownerIsStatic));
-      break;
-    default:
-      break;
-  }
-  return out;
-}
-
-function validateCheckedExceptions(
-  classDecl: ClassDecl,
-  method: MethodDecl,
-  classDecls: Map<string, ClassDecl>,
-  classSupers: Map<string, string>,
-): void {
-  if (method.name.startsWith("lambda$")) return;
-  const localTypes = new Map<string, Type>();
-  if (!method.isStatic) localTypes.set("this", { className: classDecl.name });
-  for (const p of method.params) localTypes.set(p.name, p.type);
-  const uncaught = collectStmtListCheckedExceptions(classDecl, classDecls, classSupers, method.body, localTypes, method.isStatic);
-  const declared = (method.throwsTypes ?? []).map(t => resolveClassNameInDecl(classDecl, classDecls, t));
-  for (const ex of uncaught) {
-    const covered = declared.some(d => isClassSupertypeInMaps(classSupers, d, ex));
-    if (!covered) {
-      throw new Error(`Unhandled checked exception in ${classDecl.name}.${method.name}: ${ex}`);
-    }
-  }
-}
-
 // Produce bundle bytes for all classes in source.
 // Bundle format: for each class, 4-byte big-endian length followed by .class bytes.
 // For a single class, returns just the raw .class bytes (backward compat with index.html).
@@ -4804,10 +4468,18 @@ export function compile(source: string, implicitClassName?: string): Uint8Array 
   const classDecls = flattenClasses(parseAll(tokens, implicitClassName));
   // The class file names each direct supertype by its internal name (JVMS 4.1),
   // which the VM resolves when it loads the class.
+  // Declared types are resolved once, so that descriptors and signatures name binary names (JLS 13.1).
   const declsByName = new Map(classDecls.map(cd => [cd.name, cd]));
   for (const cd of classDecls) {
-    cd.superClass = resolveClassNameInDecl(cd, declsByName, cd.superClass);
-    if (cd.interfaces) cd.interfaces = cd.interfaces.map(name => resolveClassNameInDecl(cd, declsByName, name));
+    const scope = { importMap: cd.importMap, packageImports: cd.packageImports, classDecls: declsByName };
+    cd.superClass = resolveTypeName(scope, cd.superClass);
+    if (cd.interfaces) cd.interfaces = cd.interfaces.map(name => resolveTypeName(scope, name));
+    for (const f of cd.fields) f.type = resolveTypeNames(scope, f.type);
+    for (const c of cd.recordComponents ?? []) c.type = resolveTypeNames(scope, c.type);
+    for (const m of cd.methods) {
+      m.returnType = resolveTypeNames(scope, m.returnType);
+      for (const p of m.params) p.type = resolveTypeNames(scope, p.type);
+    }
   }
   if (classDecls.length === 1) {
     return generateClassFile(classDecls[0], classDecls);
@@ -4879,7 +4551,7 @@ function bridgeMethods(ctx: CompileContext, classDecl: ClassDecl): Bridge[] {
 }
 
 function emitBridge(ctx: CompileContext, cp: ConstantPoolBuilder, bridge: Bridge) {
-  const emitter = new BytecodeEmitter();
+  const emitter = new BytecodeEmitter(cp);
   emitter.emitAload(0);
   const targetParams = bridge.target.params.map(p => p.type);
   let slot = 1;
@@ -4889,16 +4561,16 @@ function emitBridge(ctx: CompileContext, cp: ConstantPoolBuilder, bridge: Bridge
     slot += slotSize(type);
   });
   const targetRef = cp.addMethodref(ctx.className, bridge.target.name, methodDescriptor(bridge.target.params, bridge.target.returnType));
-  emitter.emitInvokevirtual(targetRef, targetParams.length, bridge.target.returnType !== "void");
+  emitter.emitInvoke(0xb6, targetRef);
   emitter.emitReturn(bridge.returnType);
   const access = bridge.target.isProtected ? 0x0004 : 0x0001;
+  const descriptor = "(" + bridge.params.map(typeToDescriptor).join("") + ")" + typeToDescriptor(bridge.returnType);
   return {
     nameIdx: cp.addUtf8(bridge.name),
-    descIdx: cp.addUtf8("(" + bridge.params.map(typeToDescriptor).join("") + ")" + typeToDescriptor(bridge.returnType)),
+    descIdx: cp.addUtf8(descriptor),
+    descriptor,
     accessFlags: access | 0x0040 | 0x1000, // ACC_BRIDGE | ACC_SYNTHETIC
     code: emitter.code,
-    maxStack: bridge.params.length * 2 + 2,
-    maxLocals: emitter.maxLocals,
   };
 }
 
@@ -4947,10 +4619,9 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
   const compiledMethods: {
     nameIdx: number;
     descIdx: number;
+    descriptor: string;
     accessFlags: number;
     code?: number[];
-    maxStack?: number;
-    maxLocals?: number;
     hasCode: boolean;
     exceptionTable?: { startPc: number; endPc: number; handlerPc: number; catchType: number }[];
   }[] = [];
@@ -4960,7 +4631,6 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
   for (let mi = 0; mi < methodQueue.length; mi++) {
     const method = methodQueue[mi];
     validateConstructorBody(method);
-    validateCheckedExceptions(classDecl, method, classDecls, classSupers);
     const nameIdx = cp.addUtf8(method.name);
     const desc = isEnumClass && method.name === "<init>"
       ? enumConstructorDescriptor(method.params.map(p => p.type))
@@ -4976,9 +4646,9 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
     if (methodIsAbstract) accessFlags |= 0x0400; // ACC_ABSTRACT
 
     if (methodIsAbstract) {
-      compiledMethods.push({ nameIdx, descIdx, accessFlags, hasCode: false });
+      compiledMethods.push({ nameIdx, descIdx, descriptor: desc, accessFlags, hasCode: false });
     } else if (method.name === "<init>") {
-      const emitter = new BytecodeEmitter();
+      const emitter = new BytecodeEmitter(cp);
       const hasSuperCall = method.body.length > 0
         && method.body[0].kind === "exprStmt"
         && method.body[0].expr.kind === "superCall";
@@ -4990,11 +4660,11 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
         emitter.emitAload(0); // this
         emitter.emitAload(1); // enum name (synthetic)
         emitter.emitIload(2); // ordinal (synthetic)
-        emitter.emitInvokespecial(superInitRef, 2, false);
+        emitter.emitInvoke(0xb7, superInitRef);
       } else if (!hasSuperCall) {
         const superInitRef = cp.addMethodref(classDecl.superClass, "<init>", "()V");
         emitter.emitAload(0); // this
-        emitter.emitInvokespecial(superInitRef, 0, false);
+        emitter.emitInvoke(0xb7, superInitRef);
       }
 
       const initParamSlotBase = isEnumClass ? 3 : 1;
@@ -5016,15 +4686,13 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
         generatedMethods,
         lambdaBootstraps,
         ownerIsStatic: false,
-        breakPatches: [],
-        continuePatches: [],
+        jumpTargets: [],
       };
-      const minLocals = initLocals.nextSlot;
-      if (emitter.maxLocals < minLocals) emitter.maxLocals = minLocals;
 
       // Initialize instance fields with initializers
       for (const field of classDecl.fields) {
         if (!field.isStatic && field.initializer) {
+          checkAssignable(initCtx, field.type, field.initializer, `field '${field.name}'`);
           emitter.emitAload(0); // this
           compileExpr(initCtx, emitter, field.initializer, field.type);
           const fRef = cp.addFieldref(classDecl.name, field.name, typeToDescriptor(field.type));
@@ -5057,13 +4725,11 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
         }
       }
 
-      emitter.emit(0xb1); // return
+      emitter.emitReturn("void");
       compiledMethods.push({
-        nameIdx, descIdx, accessFlags,
+        nameIdx, descIdx, descriptor: desc, accessFlags,
         hasCode: true,
         code: emitter.code,
-        maxStack: Math.max(emitter.maxStack, 4),
-        maxLocals: Math.max(emitter.maxLocals, minLocals),
         exceptionTable: emitter.exceptionTable.length > 0 ? emitter.exceptionTable : undefined,
       });
     } else {
@@ -5073,11 +4739,9 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
         lambdaCounter, generatedMethods, lambdaBootstraps,
       );
       compiledMethods.push({
-        nameIdx, descIdx, accessFlags,
+        nameIdx, descIdx, descriptor: desc, accessFlags,
         hasCode: true,
         code: result.code,
-        maxStack: result.maxStack,
-        maxLocals: result.maxLocals,
         exceptionTable: result.exceptionTable.length > 0 ? result.exceptionTable : undefined,
       });
     }
@@ -5132,10 +4796,9 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
       generatedMethods,
       lambdaBootstraps,
       ownerIsStatic: true,
-      breakPatches: [],
-      continuePatches: [],
+      jumpTargets: [],
     };
-    const emitter = new BytecodeEmitter();
+    const emitter = new BytecodeEmitter(cp);
     const classIdx = cp.addClass(classDecl.name);
     let enumOrdinal = 0;
     for (const field of classDecl.fields) {
@@ -5159,13 +4822,14 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
         }
         const ctorDesc = enumConstructorDescriptor(ctor.params.map(p => p.type));
         const ctorRef = cp.addMethodref(classDecl.name, "<init>", ctorDesc);
-        emitter.emitInvokespecial(ctorRef, 2 + init.args.length, false);
+        emitter.emitInvoke(0xb7, ctorRef);
         const fieldRef = cp.addFieldref(classDecl.name, field.name, typeToDescriptor(field.type));
         emitter.emit(0xb3); // putstatic
         emitter.emitU16(fieldRef);
         continue;
       }
       if (!field.initializer) continue;
+      checkAssignable(clinitCtx, field.type, field.initializer, `field '${field.name}'`);
       compileExpr(clinitCtx, emitter, field.initializer, field.type);
       const fieldRef = cp.addFieldref(classDecl.name, field.name, typeToDescriptor(field.type));
       emitter.emit(0xb3); // putstatic
@@ -5189,15 +4853,14 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
       emitter.emit(0xb3); // putstatic
       emitter.emitU16(valuesFieldRef);
     }
-    emitter.emit(0xb1); // return
+    emitter.emitReturn("void");
     compiledMethods.push({
       nameIdx: cp.addUtf8("<clinit>"),
       descIdx: cp.addUtf8("()V"),
+      descriptor: "()V",
       accessFlags: 0x0008, // ACC_STATIC
       hasCode: true,
       code: emitter.code,
-      maxStack: Math.max(emitter.maxStack, 6),
-      maxLocals: 0,
     });
   }
 
@@ -5247,7 +4910,8 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
   }
   const serializedBootstrapMethods: { methodRef: number; args: number[] }[] = [];
   for (const lb of lambdaBootstraps) {
-    const metafactoryRef = cp.addMethodref("java/lang/invoke/LambdaMetafactory", "metafactory", "()V");
+    const metafactoryRef = cp.addMethodref("java/lang/invoke/LambdaMetafactory", "metafactory",
+      "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;");
     const bootstrapMethodRef = cp.addMethodHandle(6, metafactoryRef);
     const implMethodRef = lb.implIsInterface
       ? cp.addInterfaceMethodref(lb.implOwner, lb.implMethodName, lb.implDescriptor)
@@ -5322,8 +4986,11 @@ export function generateClassFile(classDecl: ClassDecl, allClassDecls: ClassDecl
       const exTblLen = m.exceptionTable ? m.exceptionTable.length : 0;
       const attrLen = 2 + 2 + 4 + codeLen + 2 + exTblLen * 8 + 2; // max_stack + max_locals + code_length + code + exception_table + attributes_count
       out.push((attrLen >> 24) & 0xff, (attrLen >> 16) & 0xff, (attrLen >> 8) & 0xff, attrLen & 0xff);
-      out.push(((m.maxStack ?? 0) >> 8) & 0xff, (m.maxStack ?? 0) & 0xff);
-      out.push(((m.maxLocals ?? 0) >> 8) & 0xff, (m.maxLocals ?? 0) & 0xff);
+      const isStatic = (m.accessFlags & 0x0008) !== 0;
+      const { maxStack, maxLocals } = computeCodeLimits(m.code!, m.exceptionTable ?? [], i => cp.descriptorOf(i),
+        methodDescriptorSlots(m.descriptor).args + (isStatic ? 0 : 1));
+      out.push((maxStack >> 8) & 0xff, maxStack & 0xff);
+      out.push((maxLocals >> 8) & 0xff, maxLocals & 0xff);
       out.push((codeLen >> 24) & 0xff, (codeLen >> 16) & 0xff, (codeLen >> 8) & 0xff, codeLen & 0xff);
       out.push(...m.code!);
       out.push((exTblLen >> 8) & 0xff, exTblLen & 0xff);

@@ -1,5 +1,5 @@
 import { TokenKind, type Token } from "./lexer.js";
-import type { ClassDecl, ClassType, Expr, FieldDecl, MethodDecl, Stmt, Type, TypeArg, TypeParam } from "./ast.js";
+import type { ArrayType, ClassDecl, ClassType, Expr, FieldDecl, MethodDecl, NonEmptyArray, Stmt, Type, TypeArg, TypeParam } from "./ast.js";
 import { hasKnownMethodOwnerPrefix } from "./method-registry.js";
 import { binaryTypeName, importedTypeName } from "./type-names.js";
 
@@ -18,14 +18,34 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     return false;
   }
   function at(kind: TokenKind): boolean { return peek().kind === kind; }
-  function parseIntLiteral(raw: string): number {
-    let s = raw.replace(/_/g, "");
-    if (s.endsWith("L") || s.endsWith("l")) s = s.slice(0, -1);
-    if (/^0[xX][0-9a-fA-F]+$/.test(s)) return Number.parseInt(s.slice(2), 16);
-    if (/^0[bB][01]+$/.test(s)) return Number.parseInt(s.slice(2), 2);
-    if (/^0[0-7]+$/.test(s) && s.length > 1) return Number.parseInt(s.slice(1), 8);
-    if (/^[0-9]+$/.test(s)) return Number.parseInt(s, 10);
-    throw new Error(`Invalid integer literal: ${raw}`);
+  /**
+   * An int or long literal (JLS 3.10.1). A decimal literal may be 2^31 (2^63
+   * for long) only as the operand of unary minus, `negated`; a hexadecimal,
+   * octal or binary literal is the two's complement of its bits.
+   */
+  function integerLiteral(token: Token, negated = false): Expr {
+    const digits = token.value.replace(/_/g, "").replace(/[lL]$/, "");
+    const isLong = token.kind === TokenKind.LongLiteral;
+    const bits = isLong ? 64 : 32;
+    const decimal = !/^0./.test(digits);
+    const magnitude = BigInt(/^0[0-7]+$/.test(digits) ? "0o" + digits.slice(1) : digits);
+    const limit = decimal ? 1n << BigInt(bits - 1) : 1n << BigInt(bits);
+    if (magnitude > limit || (magnitude === limit && (!decimal || !negated))) {
+      throw new Error(`Integer number too large: ${token.value} at line ${token.line}:${token.col}`);
+    }
+    const value = BigInt.asIntN(bits, negated ? -BigInt.asIntN(bits, magnitude) : magnitude);
+    return isLong ? { kind: "longLit", value } : { kind: "intLit", value: Number(value) };
+  }
+  /** A float or double literal (JLS 3.10.2), decimal or hexadecimal, rounded to its type. */
+  function floatingLiteral(token: Token): Expr {
+    const raw = token.value.replace(/_/g, "").replace(/[fFdD]$/, "");
+    const hex = raw.match(/^0[xX]([0-9a-fA-F]*)\.?([0-9a-fA-F]*)[pP]([+-]?\d+)$/);
+    const digits = hex ? hex[1] + hex[2] : raw.split(/[eE]/)[0];
+    let value = hex ? Number(BigInt("0x" + (digits || "0"))) * 2 ** (Number(hex[3]) - 4 * hex[2].length) : Number(raw);
+    if (token.kind === TokenKind.FloatLiteral) value = Math.fround(value);
+    if (!Number.isFinite(value)) throw new Error(`Floating-point number too large: ${token.value} at line ${token.line}:${token.col}`);
+    if (value === 0 && /[1-9a-fA-F]/.test(digits)) throw new Error(`Floating-point number too small: ${token.value} at line ${token.line}:${token.col}`);
+    return { kind: token.kind === TokenKind.FloatLiteral ? "floatLit" : "doubleLit", value };
   }
   function isNameSegmentToken(kind: TokenKind): boolean {
     return kind === TokenKind.Ident || kind === TokenKind.KwString;
@@ -135,6 +155,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     return params;
   }
   /** Consume one `>`, splitting a `>>` or `>>>` token that closes nested type arguments. */
+  /** The `>>` and `>>>` tokens split to close type arguments, so that `attempt` can join them again. */
+  const splitTokens: { pos: number; token: Token }[] = [];
   function expectCloseAngle(): void {
     const t = peek();
     const rest = t.kind === TokenKind.ShiftRight ? TokenKind.Gt
@@ -144,11 +166,40 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       expect(TokenKind.Gt);
       return;
     }
+    splitTokens.push({ pos, token: t });
     tokens.splice(pos, 1,
       { ...t, kind: TokenKind.Gt, value: ">" },
       { ...t, kind: rest, value: t.value.slice(1), col: t.col + 1 });
     advance();
   }
+  /**
+   * Run `parse` speculatively: when it fails, the tokens it consumed and split
+   * are restored and the result is undefined.
+   */
+  function attempt<T>(parse: () => T): T | undefined {
+    const saved = { pos, splits: splitTokens.length, typeArgDepth };
+    try {
+      return parse();
+    } catch {
+      while (splitTokens.length > saved.splits) {
+        const split = splitTokens.pop()!;
+        tokens.splice(split.pos, 2, split.token);
+      }
+      pos = saved.pos;
+      typeArgDepth = saved.typeArgDepth;
+      return undefined;
+    }
+  }
+
+  /** A type followed by a name, as a declaration starts with; none when the tokens are not one. */
+  function typeBeforeName(): Type | undefined {
+    return attempt(() => {
+      const type = parseType();
+      if (!at(TokenKind.Ident)) throw new Error("not a declaration");
+      return type;
+    });
+  }
+
   function skipAnnotation(): void {
     expect(TokenKind.At);
     parseQualifiedName();
@@ -1044,13 +1095,36 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   }
 
   function parseType(): Type {
-    let base = parseNonArrayType();
-    // Array suffixes: Type[] or Type[][]
+    return parseDims(parseNonArrayType());
+  }
+
+  function parseDims(type: Type): Type {
     while (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) {
-      advance(); advance();
-      base = { array: base };
+      type = arrayOf(type, advance());
+      advance();
     }
-    return base;
+    return type;
+  }
+
+  /** The array type with `component`: not void, and at most 255 dimensions (JVMS 4.3.2). */
+  function arrayOf(component: Type, tok: Token): ArrayType {
+    if (component === "void") throw new Error(`An array of void at line ${tok.line}:${tok.col}`);
+    let dims = 1;
+    for (let t = component; typeof t === "object" && "array" in t; t = t.array) dims++;
+    if (dims > 255) throw new Error(`An array type has more than 255 dimensions at line ${tok.line}:${tok.col}`);
+    return { array: component };
+  }
+
+  /** A type that is fully available at run time (JLS 4.7), as an array creation needs for its component (JLS 15.10.1). */
+  function isReifiable(t: Type): boolean {
+    if (typeof t !== "object") return true;
+    if ("array" in t) return isReifiable(t.array);
+    if (t.typeVar) return false;
+    return !t.typeArgs || (t.typeArgs.length > 0 && t.typeArgs.every(a => typeof a === "object" && "wildcard" in a && a.wildcard === "any"));
+  }
+
+  function checkArrayCreation(type: ArrayType, tok: Token): void {
+    if (!isReifiable(type.array)) throw new Error(`Generic array creation at line ${tok.line}:${tok.col}`);
   }
 
   function parseNonArrayType(): Type {
@@ -1085,13 +1159,15 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     return parseArrayInitializer(type);
   }
 
+  /** `{ a, b, }` (JLS 10.6); `{,}` is an empty one. */
   function parseArrayInitializer(arrayType: Type): Expr {
     const open = expect(TokenKind.LBrace);
     if (typeof arrayType !== "object" || !("array" in arrayType)) {
       throw new Error(`Array initializer for non-array type at line ${open.line}:${open.col}`);
     }
+    checkArrayCreation(arrayType, open);
     const elements: Expr[] = [];
-    while (!at(TokenKind.RBrace)) {
+    while (!at(TokenKind.RBrace) && !(elements.length === 0 && match(TokenKind.Comma))) {
       elements.push(at(TokenKind.LBrace) ? parseArrayInitializer(arrayType.array) : parseExpr());
       if (!match(TokenKind.Comma)) break;
     }
@@ -1099,21 +1175,45 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     return { kind: "arrayInit", type: arrayType, elements };
   }
 
-  function parseArrayCreation(elemType: Type): Expr {
+  /** After `new T`: `[e]...[]...` or `[]...{ ... }` (JLS 15.10.1). */
+  function parseArrayCreation(elemType: Type, newTok: Token): Expr {
+    let type: Type = elemType;
     const dims: Expr[] = [];
     while (at(TokenKind.LBracket) && tokens[pos + 1]?.kind !== TokenKind.RBracket) {
-      advance();
+      type = arrayOf(type, advance());
       dims.push(parseExpr());
       expect(TokenKind.RBracket);
     }
-    let type: Type = elemType;
-    for (let i = 0; i < dims.length; i++) type = { array: type };
-    while (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) {
-      advance(); advance();
-      type = { array: type };
+    type = parseDims(type);
+    if (at(TokenKind.LBracket)) {
+      const t = peek();
+      throw new Error(`A dimension expression after [] at line ${t.line}:${t.col}`);
     }
-    if (dims.length > 0) return { kind: "newArray", type, dims };
-    return parseArrayInitializer(type);
+    if (typeof type !== "object" || !("array" in type)) throw new Error(`Expected [ at line ${newTok.line}:${newTok.col}`);
+    if (dims.length === 0) return parseArrayInitializer(type);
+    if (at(TokenKind.LBrace)) {
+      const t = peek();
+      throw new Error(`An array creation with dimension expressions has no initializer at line ${t.line}:${t.col}`);
+    }
+    checkArrayCreation(type, newTok);
+    return { kind: "newArray", type, dims: dims as NonEmptyArray<Expr> };
+  }
+
+  function isPrimitive(t: Type): boolean {
+    return typeof t === "string" && t !== "String" && t !== "void" && t !== "null";
+  }
+
+  function startsPlusMinus(): boolean {
+    return at(TokenKind.Plus) || at(TokenKind.Minus) || at(TokenKind.PlusPlus) || at(TokenKind.MinusMinus);
+  }
+
+  /** Whether the next token can start a UnaryExpressionNotPlusMinus (JLS 15.15). */
+  function startsUnaryNotPlusMinus(): boolean {
+    return at(TokenKind.Ident) || at(TokenKind.KwString) || at(TokenKind.KwThis) || at(TokenKind.KwSuper)
+      || at(TokenKind.KwNew) || at(TokenKind.KwSwitch) || at(TokenKind.LParen) || at(TokenKind.Not) || at(TokenKind.BitNot)
+      || at(TokenKind.IntLiteral) || at(TokenKind.LongLiteral) || at(TokenKind.FloatLiteral) || at(TokenKind.DoubleLiteral)
+      || at(TokenKind.CharLiteral) || at(TokenKind.StringLiteral) || at(TokenKind.BoolLiteral)
+      || at(TokenKind.NullLiteral);
   }
 
   function parseBlock(): Stmt[] {
@@ -1132,11 +1232,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
 
   function parseSwitchLabel(): SwitchLabel {
     function parsePatternBindVar(): string {
-      if (match(TokenKind.KwVar)) return expect(TokenKind.Ident).value;
-      if ((at(TokenKind.KwInt) || at(TokenKind.KwLong) || at(TokenKind.KwBoolean) || at(TokenKind.KwString) || at(TokenKind.Ident))
-          && tokens[pos + 1]?.kind === TokenKind.Ident) {
-        advance(); // explicit component type
-      }
+      if (!match(TokenKind.KwVar)) typeBeforeName();
       return expect(TokenKind.Ident).value;
     }
     function parseRecordPatternBindVars(): string[] {
@@ -1148,43 +1244,15 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       expect(TokenKind.RParen);
       return bindVars;
     }
-    if (match(TokenKind.LParen)) {
-      const nested = parseSwitchLabel();
-      if (nested.kind !== "typePattern") {
-        if (nested.kind !== "recordPattern") {
-          throw new Error("parenthesized switch label currently supports only type/record patterns");
-        }
-      }
-      expect(TokenKind.RParen);
-      return nested;
-    }
-    if (at(TokenKind.NullLiteral)) {
-      advance();
-      return { kind: "null" };
-    }
-    if (at(TokenKind.BoolLiteral)) {
-      return { kind: "bool", value: advance().value === "true" };
-    }
-    if (at(TokenKind.IntLiteral)) {
-      return { kind: "int", value: parseIntLiteral(advance().value) };
-    }
-    if (at(TokenKind.StringLiteral)) {
-      return { kind: "string", value: advance().value };
-    }
-    if (at(TokenKind.Ident)) {
+    function parsePattern(): SwitchLabel {
+      if (match(TokenKind.KwString)) return { kind: "typePattern", typeName: "java/lang/String", bindVar: expect(TokenKind.Ident).value };
       const typeName = parseQualifiedName();
-      if (at(TokenKind.LParen)) {
-        return { kind: "recordPattern", typeName, bindVars: parseRecordPatternBindVars() };
-      }
-      const bindVar = expect(TokenKind.Ident).value;
-      return { kind: "typePattern", typeName, bindVar };
+      if (at(TokenKind.LParen)) return { kind: "recordPattern", typeName, bindVars: parseRecordPatternBindVars() };
+      return { kind: "typePattern", typeName, bindVar: expect(TokenKind.Ident).value };
     }
-    if (at(TokenKind.KwString)) {
-      advance();
-      const bindVar = expect(TokenKind.Ident).value;
-      return { kind: "typePattern", typeName: "java/lang/String", bindVar };
-    }
-    throw new Error(`Unsupported switch label at line ${peek().line}:${peek().col}`);
+    if (match(TokenKind.NullLiteral)) return { kind: "null" };
+    if (match(TokenKind.KwDefault)) return { kind: "default" };
+    return attempt(parsePattern) ?? { kind: "constant", expr: parseConditional() };
   }
 
   function parseSwitchCases(isExpr: boolean): SwitchCase[] {
@@ -1210,7 +1278,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         while (!at(TokenKind.RBrace) && !at(TokenKind.KwCase) && !at(TokenKind.KwDefault) && !at(TokenKind.EOF)) {
           stmts.push(parseStmt());
         }
-        cases.push({ labels, guard, stmts });
+        cases.push({ labels, guard, stmts, isGroup: true });
         continue;
       }
       // Arrow syntax: "case X ->"
@@ -1222,6 +1290,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
           while (!at(TokenKind.RBrace) && !at(TokenKind.EOF)) stmts.push(parseStmt());
           expect(TokenKind.RBrace);
           cases.push({ labels, guard, stmts });
+        } else if (at(TokenKind.KwThrow)) {
+          cases.push({ labels, guard, stmts: [parseStmt()] });
         } else {
           const expr = parseExpr();
           expect(TokenKind.Semi);
@@ -1241,69 +1311,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       }
     }
     expect(TokenKind.RBrace);
-    validateSwitchCases(cases, isExpr);
     return cases;
-  }
-
-  function validateSwitchCases(cases: SwitchCase[], isExpr: boolean): void {
-    let defaultCount = 0;
-    let nullCount = 0;
-    let seenDefaultNoGuard = false;
-    const seenConstLabels = new Set<string>();
-    const seenUnguardedTypePatterns = new Set<string>();
-    for (const c of cases) {
-      let caseHasDefaultNoGuard = false;
-      for (const l of c.labels) {
-        if (l.kind === "default") {
-          defaultCount++;
-          if (defaultCount > 1) throw new Error("switch cannot have more than one default label");
-        }
-        if (l.kind === "null") {
-          nullCount++;
-          if (nullCount > 1) throw new Error("switch cannot have more than one null label");
-        }
-        if (l.kind === "default" && !c.guard) caseHasDefaultNoGuard = true;
-        if (l.kind === "int") {
-          const key = `int:${l.value}`;
-          if (seenConstLabels.has(key)) throw new Error(`duplicate switch label: ${l.value}`);
-          seenConstLabels.add(key);
-        }
-        if (l.kind === "bool") {
-          const key = `bool:${l.value ? 1 : 0}`;
-          if (seenConstLabels.has(key)) throw new Error(`duplicate switch label: ${l.value}`);
-          seenConstLabels.add(key);
-        }
-        if (l.kind === "string") {
-          const key = `str:${l.value}`;
-          if (seenConstLabels.has(key)) throw new Error(`duplicate switch label: "${l.value}"`);
-          seenConstLabels.add(key);
-        }
-        if (l.kind === "null") {
-          const key = "null";
-          if (seenConstLabels.has(key)) throw new Error("duplicate switch label: null");
-          seenConstLabels.add(key);
-        }
-        if ((l.kind === "typePattern" || l.kind === "recordPattern") && seenUnguardedTypePatterns.has(l.typeName) && !c.guard) {
-          throw new Error(`dominated switch label pattern: ${l.typeName}`);
-        }
-      }
-      if (c.guard) {
-        if (c.labels.length !== 1 || (c.labels[0].kind !== "typePattern" && c.labels[0].kind !== "recordPattern")) {
-          throw new Error("switch guard 'when' is only supported with a single type pattern label");
-        }
-      }
-      const unguardedPattern = c.labels.find(l => l.kind === "typePattern" || l.kind === "recordPattern");
-      if (unguardedPattern && !c.guard) {
-        seenUnguardedTypePatterns.add(unguardedPattern.typeName);
-      }
-      if (isExpr && !c.expr && !(c.stmts && c.stmts.some(s => s.kind === "yield"))) {
-        throw new Error("switch expression case must provide value expression or yield");
-      }
-      if (seenDefaultNoGuard && !caseHasDefaultNoGuard) {
-        throw new Error("switch has unreachable case after unguarded default");
-      }
-      if (caseHasDefaultNoGuard) seenDefaultNoGuard = true;
-    }
   }
 
   function parseAssignOrCompoundTail(target: Expr): Stmt | null {
@@ -1436,6 +1444,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       expect(TokenKind.LParen);
       // Try to detect enhanced for: "Type name : expr"
       if (isEnhancedFor()) {
+        while (match(TokenKind.KwFinal)) { /* a modifier */ }
         const isVar = match(TokenKind.KwVar);
         const varType: Type = isVar ? { className: "java/lang/Object" } : parseType();
         const varName = expect(TokenKind.Ident).value;
@@ -1659,47 +1668,10 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       return { kind: "switch", selector, cases };
     }
 
-    // Variable declaration or expression statement
-    // Check if it looks like a type followed by an identifier (var decl)
-    if (at(TokenKind.KwVar)) {
-      advance();
-      const name = expect(TokenKind.Ident).value;
-      expect(TokenKind.Assign);
-      const init = parseVariableInitializer(undefined);
-      // Multi-decl: var a = 1, b = 2;
-      if (at(TokenKind.Comma)) {
-        const stmts: Stmt[] = [{ kind: "varDecl", name, type: inferLocalVarType(init), init, isVar: true }];
-        while (match(TokenKind.Comma)) {
-          const n2 = expect(TokenKind.Ident).value;
-          expect(TokenKind.Assign);
-          const i2 = parseVariableInitializer(undefined);
-          stmts.push({ kind: "varDecl", name: n2, type: inferLocalVarType(i2), init: i2, isVar: true });
-        }
-        expect(TokenKind.Semi);
-        return { kind: "block", stmts };
-      }
+    const decl = parseLocalVarDecl();
+    if (decl) {
       expect(TokenKind.Semi);
-      return { kind: "varDecl", name, type: inferLocalVarType(init), init, isVar: true };
-    }
-    if (isTypeStart() && isVarDecl()) {
-      const type = parseType();
-      const name = expect(TokenKind.Ident).value;
-      let init: Expr | undefined;
-      if (match(TokenKind.Assign)) init = parseVariableInitializer(type);
-      // Multi-decl: int a = 1, b = 2;
-      if (at(TokenKind.Comma)) {
-        const stmts: Stmt[] = [{ kind: "varDecl", name, type, init }];
-        while (match(TokenKind.Comma)) {
-          const n2 = expect(TokenKind.Ident).value;
-          let i2: Expr | undefined;
-          if (match(TokenKind.Assign)) i2 = parseVariableInitializer(type);
-          stmts.push({ kind: "varDecl", name: n2, type, init: i2 });
-        }
-        expect(TokenKind.Semi);
-        return { kind: "block", stmts };
-      }
-      expect(TokenKind.Semi);
-      return { kind: "varDecl", name, type, init };
+      return decl;
     }
 
     // Label statement: "ident : stmt" (but not ident :: which is method ref)
@@ -1723,21 +1695,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   }
 
   function parseStmtNoSemi(): Stmt {
-    // For init/update — similar to parseStmt but no semicolon
-    if (at(TokenKind.KwVar)) {
-      advance();
-      const name = expect(TokenKind.Ident).value;
-      expect(TokenKind.Assign);
-      const init = parseVariableInitializer(undefined);
-      return { kind: "varDecl", name, type: inferLocalVarType(init), init, isVar: true };
-    }
-    if (isTypeStart() && isVarDecl()) {
-      const type = parseType();
-      const name = expect(TokenKind.Ident).value;
-      let init: Expr | undefined;
-      if (match(TokenKind.Assign)) init = parseVariableInitializer(type);
-      return { kind: "varDecl", name, type, init };
-    }
+    const decl = parseLocalVarDecl();
+    if (decl) return decl;
     const expr = parseExpr();
     const assignStmt = parseAssignOrCompoundTail(expr);
     if (assignStmt) return assignStmt;
@@ -1750,136 +1709,64 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     return { kind: "exprStmt", expr };
   }
 
-  function isArrayCreation(): boolean {
-    const saved = pos;
-    try {
-      if (at(TokenKind.KwInt) || at(TokenKind.KwLong) || at(TokenKind.KwShort) || at(TokenKind.KwByte)
-          || at(TokenKind.KwChar) || at(TokenKind.KwFloat) || at(TokenKind.KwDouble)
-          || at(TokenKind.KwBoolean) || at(TokenKind.KwVoid) || at(TokenKind.KwString)) {
-        return true;
-      }
-      if (!at(TokenKind.Ident)) return false;
-      advance();
-      while (at(TokenKind.Dot) && tokens[pos + 1]?.kind === TokenKind.Ident) { advance(); advance(); }
-      if (at(TokenKind.Lt)) {
-        let depth = 1; advance();
-        while (depth > 0 && !at(TokenKind.EOF)) {
-          const nextDepth = consumeGenericAngleToken(depth);
-          if (nextDepth !== undefined) depth = nextDepth;
-          else advance();
-        }
-      }
-      return at(TokenKind.LBracket);
-    } finally {
-      pos = saved;
+  /**
+   * A local variable declaration (JLS 14.4): modifiers, `var` or a type, and
+   * declarators; several declarators make a block of declarations. Undefined,
+   * with nothing consumed, when the statement is not a declaration.
+   */
+  function parseLocalVarDecl(): Stmt | undefined {
+    const start = pos;
+    let isFinal = false;
+    while (at(TokenKind.KwFinal) || at(TokenKind.At)) {
+      if (match(TokenKind.KwFinal)) isFinal = true;
+      else skipAnnotation();
     }
-  }
-
-  function isTypeStart(): boolean {
-    const k = peek().kind;
-    return k === TokenKind.KwInt || k === TokenKind.KwLong || k === TokenKind.KwShort || k === TokenKind.KwByte
-      || k === TokenKind.KwChar || k === TokenKind.KwFloat || k === TokenKind.KwDouble
-      || k === TokenKind.KwBoolean || k === TokenKind.KwVoid
-      || k === TokenKind.KwString || k === TokenKind.Ident;
-  }
-
-  function isVarDecl(): boolean {
-    // Lookahead: type name (= | ;)
-    const saved = pos;
-    try {
-      // Skip type (including generic params)
-      if (at(TokenKind.KwInt) || at(TokenKind.KwLong) || at(TokenKind.KwShort) || at(TokenKind.KwByte)
-          || at(TokenKind.KwChar) || at(TokenKind.KwFloat) || at(TokenKind.KwDouble)
-          || at(TokenKind.KwBoolean) || at(TokenKind.KwVoid) || at(TokenKind.KwString)) {
-        advance();
-
-      } else if (at(TokenKind.Ident) || at(TokenKind.KwString)) {
-        // Qualified type name: a.b.C
-        advance();
-        while (at(TokenKind.Dot)) {
-          advance();
-          if (!(at(TokenKind.Ident) || at(TokenKind.KwString))) return false;
-          advance();
-        }
-        // Skip generics
-        if (at(TokenKind.Lt)) {
-          let depth = 1; advance();
-          while (depth > 0 && !at(TokenKind.EOF)) {
-            const nextDepth = consumeGenericAngleToken(depth);
-            if (nextDepth !== undefined) depth = nextDepth;
-            else advance();
-          }
-        }
+    const isVar = at(TokenKind.KwVar);
+    const type = isVar ? (advance(), undefined) : typeBeforeName();
+    if (!isVar && (!type || tokens[pos + 1]?.kind === TokenKind.LParen)) {
+      pos = start;
+      return undefined;
+    }
+    const decls: Stmt[] = [];
+    do {
+      const nameTok = expect(TokenKind.Ident);
+      const init = match(TokenKind.Assign) ? parseVariableInitializer(type) : undefined;
+      if (type) {
+        decls.push({ kind: "varDecl", name: nameTok.value, type, init, isFinal });
       } else {
-        return false;
+        if (!init) throw new Error(`'var' needs an initializer at line ${nameTok.line}:${nameTok.col}`);
+        decls.push({ kind: "varDecl", name: nameTok.value, type: inferLocalVarType(init), init, isVar: true, isFinal });
       }
-      // If the "type" name was followed by '(' it's a method call, not a type
-      if (at(TokenKind.LParen)) return false;
-      // Skip array brackets
-      while (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) {
-        advance(); advance();
-      }
-      // Must be followed by an identifier (the variable name)
-      if (!at(TokenKind.Ident)) return false;
-      advance(); // skip variable name
-      // After variable name must be '=', ';', or end of statement — not '('
-      if (at(TokenKind.LParen)) return false;
-      return true;
-    } finally {
-      pos = saved;
-    }
+    } while (match(TokenKind.Comma));
+    if (isVar && decls.length > 1) throw new Error("'var' is not allowed in a compound declaration");
+    return decls.length === 1 ? decls[0] : { kind: "block", stmts: decls };
   }
 
-  // Lookahead: "Type name :" inside for-loop parens → enhanced for
+  /** Whether the for header is `Type name :` or `var name :` (JLS 14.14.2). */
   function isEnhancedFor(): boolean {
-    const saved = pos;
-    try {
-      // Skip type (including generic params, array brackets, qualified names)
-      if (at(TokenKind.KwVar)) {
-        advance();
-      } else if (at(TokenKind.KwInt) || at(TokenKind.KwLong) || at(TokenKind.KwShort) || at(TokenKind.KwByte)
-          || at(TokenKind.KwChar) || at(TokenKind.KwFloat) || at(TokenKind.KwDouble)
-          || at(TokenKind.KwBoolean) || at(TokenKind.KwString)) {
-        advance();
-        if (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) { advance(); advance(); }
-      } else if (at(TokenKind.Ident)) {
-        advance();
-        while (at(TokenKind.Dot)) { advance(); if (!at(TokenKind.Ident)) return false; advance(); }
-        if (at(TokenKind.Lt)) {
-          let depth = 1; advance();
-          while (depth > 0 && !at(TokenKind.EOF)) {
-            const nextDepth = consumeGenericAngleToken(depth);
-            if (nextDepth !== undefined) depth = nextDepth;
-            else advance();
-          }
-        }
-        if (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) { advance(); advance(); }
-      } else {
-        return false;
-      }
-      // Must be: Ident ':'
-      if (!at(TokenKind.Ident)) return false;
-      advance();
-      return at(TokenKind.Colon);
-    } finally {
-      pos = saved;
-    }
+    const start = pos;
+    const enhanced = attempt(() => {
+      while (match(TokenKind.KwFinal)) { /* a modifier */ }
+      if (!match(TokenKind.KwVar)) parseType();
+      expect(TokenKind.Ident);
+      expect(TokenKind.Colon);
+      return true;
+    }) ?? false;
+    pos = start;
+    return enhanced;
   }
 
   // Expression parsing with precedence climbing
   function parseExpr(): Expr {
-    if (isLambdaStart()) {
-      return parseLambdaExpr();
-    }
-    const expr = parseOr();
-    if (at(TokenKind.Question)) {
-      advance(); // consume '?'
-      const thenExpr = parseExpr();
-      expect(TokenKind.Colon);
-      const elseExpr = parseExpr();
-      return { kind: "ternary", cond: expr, thenExpr, elseExpr };
-    }
-    return expr;
+    return isLambdaStart() ? parseLambdaExpr() : parseConditional();
+  }
+
+  function parseConditional(): Expr {
+    const cond = parseOr();
+    if (!match(TokenKind.Question)) return cond;
+    const thenExpr = parseExpr();
+    expect(TokenKind.Colon);
+    return { kind: "ternary", cond, thenExpr, elseExpr: parseExpr() };
   }
 
   function isLambdaStart(): boolean {
@@ -1998,11 +1885,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       if (at(TokenKind.KwInstanceof)) {
         advance();
         function parsePatternBindVar(): string {
-          if (match(TokenKind.KwVar)) return expect(TokenKind.Ident).value;
-          if ((at(TokenKind.KwInt) || at(TokenKind.KwLong) || at(TokenKind.KwBoolean) || at(TokenKind.KwString) || at(TokenKind.Ident))
-              && tokens[pos + 1]?.kind === TokenKind.Ident) {
-            advance(); // explicit component type
-          }
+          if (!match(TokenKind.KwVar)) typeBeforeName();
           return expect(TokenKind.Ident).value;
         }
         function parseInstanceofPattern(): { typeName: string; bindVar?: string; recordBindVars?: string[] } {
@@ -2119,10 +2002,14 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   }
 
   function parseUnary(): Expr {
-    if (at(TokenKind.Minus)) {
-      advance();
-      const operand = parseUnary();
-      return { kind: "unary", op: "-", operand };
+    if (at(TokenKind.Minus) || at(TokenKind.Plus)) {
+      const op = advance().value;
+      const literal = tokens[pos];
+      if (op === "-" && (literal.kind === TokenKind.IntLiteral || literal.kind === TokenKind.LongLiteral)) {
+        advance();
+        return integerLiteral(literal, true);
+      }
+      return { kind: "unary", op, operand: parseUnary() };
     }
     if (at(TokenKind.Not)) {
       advance();
@@ -2213,25 +2100,9 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
 
   function parsePrimary(): Expr {
     // Int literal
-    if (at(TokenKind.IntLiteral)) {
-      return { kind: "intLit", value: parseIntLiteral(advance().value) };
-    }
-    // Long literal
-    if (at(TokenKind.LongLiteral)) {
-      return { kind: "longLit", value: parseIntLiteral(advance().value) };
-    }
+    if (at(TokenKind.IntLiteral) || at(TokenKind.LongLiteral)) return integerLiteral(advance());
     // Float literal
-    if (at(TokenKind.FloatLiteral)) {
-      let raw = advance().value.replace(/_/g, "");
-      if (raw.endsWith("f") || raw.endsWith("F")) raw = raw.slice(0, -1);
-      return { kind: "floatLit", value: parseFloat(raw) };
-    }
-    // Double literal
-    if (at(TokenKind.DoubleLiteral)) {
-      let raw = advance().value.replace(/_/g, "");
-      if (raw.endsWith("d") || raw.endsWith("D")) raw = raw.slice(0, -1);
-      return { kind: "doubleLit", value: parseFloat(raw) };
-    }
+    if (at(TokenKind.FloatLiteral) || at(TokenKind.DoubleLiteral)) return floatingLiteral(advance());
     // Char literal
     if (at(TokenKind.CharLiteral)) {
       return { kind: "charLit", value: parseInt(advance().value, 10) };
@@ -2282,16 +2153,13 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     // new
     if (at(TokenKind.KwNew)) {
       advance();
-      if (isArrayCreation()) {
-        const newTok = peek();
-        const elemType = parseNonArrayType();
-        if (elemType === "void" || (typeof elemType === "object" && "className" in elemType && (elemType.typeArgs || elemType.typeVar))) {
-          throw new Error(`Cannot create a generic or void array at line ${newTok.line}:${newTok.col}`);
-        }
-        return parseArrayCreation(elemType);
+      const newTok = peek();
+      const type = parseNonArrayType();
+      if (at(TokenKind.LBracket)) return parseArrayCreation(type, newTok);
+      if (typeof type !== "object" || !("className" in type) || type.typeVar) {
+        throw new Error(`Cannot instantiate ${typeof type === "string" ? type : type.typeVar} at line ${newTok.line}:${newTok.col}`);
       }
-      const cls = expect(TokenKind.Ident).value;
-      const typeArgs = parseTypeArgs();
+      const { className: cls, typeArgs } = type;
       expect(TokenKind.LParen);
       const args: Expr[] = [];
       if (!at(TokenKind.RParen)) {
@@ -2300,51 +2168,19 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       expect(TokenKind.RParen);
       return typeArgs ? { kind: "newExpr", className: cls, args, typeArgs } : { kind: "newExpr", className: cls, args };
     }
-    // Parenthesized expression or cast: (Type) expr
+    // A cast (JLS 15.16): a primitive type casts any unary expression, a
+    // reference type one that does not start with + or -, so that `(a) - b`
+    // stays a subtraction.
     if (at(TokenKind.LParen)) {
-      // Lookahead: is it (TypeName) followed by an expression? -> cast
-      // Heuristic: (Ident) ident | (Ident) this | (Ident) new
-      const savedPos = pos;
-      advance(); // consume '('
-      if (at(TokenKind.Ident) || at(TokenKind.KwString) || at(TokenKind.KwInt) || at(TokenKind.KwLong)
-          || at(TokenKind.KwShort) || at(TokenKind.KwByte) || at(TokenKind.KwChar)
-          || at(TokenKind.KwFloat) || at(TokenKind.KwDouble) || at(TokenKind.KwBoolean)) {
-        // Try to read type name (with optional generics)
-        let typeName = advance().value;
-        // Skip generic params
-        if (at(TokenKind.Lt)) {
-          let depth = 1; advance();
-          while (depth > 0 && !at(TokenKind.EOF)) {
-            const nextDepth = consumeGenericAngleToken(depth);
-            if (nextDepth !== undefined) depth = nextDepth;
-            else advance();
-          }
-        }
-        if (at(TokenKind.RParen)) {
-          advance(); // consume ')'
-          // Check if this looks like a cast (next token starts an expression but not an operator)
-          if (at(TokenKind.Ident) || at(TokenKind.KwThis) || at(TokenKind.KwNew) ||
-              at(TokenKind.LParen) || at(TokenKind.IntLiteral) || at(TokenKind.StringLiteral) ||
-              at(TokenKind.LongLiteral) || at(TokenKind.FloatLiteral) || at(TokenKind.DoubleLiteral) ||
-              at(TokenKind.CharLiteral) || at(TokenKind.BoolLiteral) || at(TokenKind.NullLiteral)) {
-            const castExpr = parseUnary();
-            const castType: Type = typeName === "String" ? "String"
-              : typeName === "int" ? "int"
-              : typeName === "long" ? "long"
-              : typeName === "short" ? "short"
-              : typeName === "byte" ? "byte"
-              : typeName === "char" ? "char"
-              : typeName === "float" ? "float"
-              : typeName === "double" ? "double"
-              : typeName === "boolean" ? "boolean"
-              : { className: typeName };
-            return { kind: "cast", type: castType, expr: castExpr };
-          }
-        }
-        // Not a cast — restore and fall through to parenthesized expr
-        pos = savedPos;
+      const castType = attempt(() => {
         advance();
-      }
+        const type = parseType();
+        expect(TokenKind.RParen);
+        if (!startsUnaryNotPlusMinus() && !(isPrimitive(type) && startsPlusMinus())) throw new Error("not a cast");
+        return type;
+      });
+      if (castType) return { kind: "cast", type: castType, expr: parseUnary() };
+      advance();
       const expr = parseExpr();
       expect(TokenKind.RParen);
       return expr;
