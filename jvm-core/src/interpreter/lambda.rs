@@ -125,7 +125,7 @@ fn captured_field(i: usize) -> String {
 
 /// Read the bootstrap arguments of a `metafactory` or `altMetafactory` call site.
 fn lambda_spec(call: &BootstrapCall) -> Result<LambdaSpec, String> {
-    let cp: &[ConstantPoolEntry] = &call.caller.cp;
+    let cp = &call.caller.cp;
     let args = call.arguments;
     let arg = |i: usize| args.get(i).copied().ok_or_else(|| format!("LambdaMetafactory needs argument {i}"));
     let method_type = |index: u16| match cp.entry(index) {

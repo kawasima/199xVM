@@ -7,11 +7,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::class_file::{Attribute, BootstrapMethod, ConstantPoolEntry, ExceptionTableEntry};
+use crate::class_file::{Attribute, BootstrapMethod, ConstantPool, ExceptionTableEntry};
 use crate::heap::{JObject, JRef, JValue};
 
 use super::class_identity::ClassId;
-use super::cp_cache::CpCache;
 use super::frame::Frame;
 use super::trampoline::FrameInfo;
 use super::{MethodLookup, MethodLookupMode, Vm, ACC_ABSTRACT, ACC_PRIVATE, ACC_STATIC};
@@ -42,8 +41,8 @@ pub(crate) struct Method {
     pub returns_value: bool,
     /// The `Code` attribute; `None` for native and abstract methods.
     pub code: Option<MethodCode>,
-    pub cp: Rc<Vec<ConstantPoolEntry>>,
-    pub cache: CpCache,
+    /// The declaring class's constant pool, with what its entries resolved to.
+    pub cp: ConstantPool,
     pub bootstrap_methods: Rc<[BootstrapMethod]>,
     /// Set once the declaring class is initialized, so a cached invokestatic
     /// skips the check (see [`Vm::ensure_initialized`]).
@@ -146,8 +145,7 @@ impl Vm {
                         bytes: code.code.clone(),
                         exception_table: code.exception_table.clone(),
                     }),
-                    cp: Rc::clone(&cp.entries),
-                    cache: Rc::clone(&cp.cache),
+                    cp: cp.clone(),
                     bootstrap_methods: Rc::clone(&bootstrap_methods),
                     class_initialized: Cell::new(false),
                     call_sites: Default::default(),
@@ -214,8 +212,7 @@ impl Vm {
             arg_slots,
             returns_value,
             code: None,
-            cp: Rc::clone(&declared.cp),
-            cache: Rc::clone(&declared.cache),
+            cp: declared.cp.clone(),
             bootstrap_methods: Rc::clone(&declared.bootstrap_methods),
             class_initialized: Cell::new(false),
             call_sites: Default::default(),

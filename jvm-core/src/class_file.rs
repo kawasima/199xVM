@@ -103,6 +103,14 @@ impl Clone for ConstantPool {
     }
 }
 
+impl std::ops::Deref for ConstantPool {
+    type Target = [ConstantPoolEntry];
+
+    fn deref(&self) -> &[ConstantPoolEntry] {
+        &self.entries
+    }
+}
+
 impl ConstantPool {
     fn new(entries: Vec<ConstantPoolEntry>) -> Self {
         let len = entries.len();
@@ -110,11 +118,6 @@ impl ConstantPool {
             entries: Rc::new(entries),
             cache: cp_cache::new_cp_cache(len),
         }
-    }
-
-    /// Get entry at 1-based index.
-    pub fn get(&self, index: u16) -> &ConstantPoolEntry {
-        &self.entries[index as usize]
     }
 
     /// The name or descriptor at `index`.

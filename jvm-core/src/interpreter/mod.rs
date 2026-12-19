@@ -15,8 +15,9 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
 use crate::class_file::{
-    self, ClassFile, ConstantPoolEntry, ConstantPoolRefs,
+    self, ClassFile, ConstantPool, ConstantPoolEntry, ConstantPoolRefs,
 };
+use cp_cache::{Resolved, ResolvedFieldEntry};
 use crate::heap::{JavaStringValue, JObject, JRef, JValue};
 use class_identity::{ClassId, ClassIdentityRegistry, ClassKind, ClassRecord, DefineClassError, LoaderId};
 pub(crate) use method::Method;
@@ -1146,7 +1147,7 @@ impl Vm {
         self.method_lookup_cache.clear();
         for class in self.classes_by_id.values() {
             if let LazyClass::Ready(cf) = class {
-                cf.constant_pool.cache.borrow_mut().iter_mut().for_each(|entry| *entry = None);
+                cf.constant_pool.cache.borrow_mut().iter_mut().filter(|entry| cp_cache::is_method(entry)).for_each(|entry| *entry = None);
             }
         }
     }
@@ -1613,10 +1614,14 @@ impl Vm {
     pub(crate) fn resolve_symbolic_class(
         &mut self,
         caller_class_id: ClassId,
-        cp: &[ConstantPoolEntry],
+        cp: &ConstantPool,
         idx: u16,
     ) -> Result<ClassId, String> {
-        self.resolve_symbolic_class_name(caller_class_id, cp.class_name(idx))
+        let resolved = self.resolve_cached(&cp.cache, idx, |vm| {
+            vm.resolve_symbolic_class_name(caller_class_id, cp.class_name(idx)).map(Resolved::Class)
+        })?;
+        let Resolved::Class(class_id) = resolved else { unreachable!("a Class entry resolves to a class") };
+        Ok(class_id)
     }
 
     pub(crate) fn resolve_symbolic_class_name(
@@ -2041,12 +2046,21 @@ impl Vm {
             .unwrap_or(false)
     }
 
+    /// The field the Fieldref at `idx` of `cp` resolves to (JVMS 5.4.3.2).
     pub(super) fn resolve_field_reference(
         &mut self,
         caller_class_id: ClassId,
-        cp: &[ConstantPoolEntry],
+        cp: &ConstantPool,
         idx: u16,
-    ) -> Result<ResolvedFieldTarget, String> {
+    ) -> Result<ResolvedFieldEntry, String> {
+        let resolved = self.resolve_cached(&cp.cache, idx, |vm| {
+            vm.resolve_field(caller_class_id, cp, idx).map(|field| Resolved::Field(Rc::new(field)))
+        })?;
+        let Resolved::Field(field) = resolved else { unreachable!("a Fieldref resolves to a field") };
+        Ok(field)
+    }
+
+    fn resolve_field(&mut self, caller_class_id: ClassId, cp: &ConstantPool, idx: u16) -> Result<ResolvedFieldTarget, String> {
         let (class_index, name_and_type_index) = match cp.get(idx as usize) {
             Some(ConstantPoolEntry::Fieldref { class_index, name_and_type_index }) => {
                 (*class_index, *name_and_type_index)
@@ -2067,12 +2081,22 @@ impl Vm {
             })
     }
 
+    /// The method the Methodref or InterfaceMethodref at `idx` of `cp`
+    /// resolves to (JVMS 5.4.3.3, 5.4.3.4).
     pub(super) fn resolve_method_reference(
         &mut self,
         caller_class_id: ClassId,
-        cp: &[ConstantPoolEntry],
+        cp: &ConstantPool,
         idx: u16,
     ) -> Result<Rc<Method>, String> {
+        let resolved = self.resolve_cached(&cp.cache, idx, |vm| {
+            vm.resolve_method(caller_class_id, cp, idx).map(Resolved::Method)
+        })?;
+        let Resolved::Method(method) = resolved else { unreachable!("a Methodref resolves to a method") };
+        Ok(method)
+    }
+
+    fn resolve_method(&mut self, caller_class_id: ClassId, cp: &ConstantPool, idx: u16) -> Result<Rc<Method>, String> {
         let (class_index, name_and_type_index, is_interface_ref) = match cp.get(idx as usize) {
             Some(ConstantPoolEntry::Methodref { class_index, name_and_type_index }) => {
                 (*class_index, *name_and_type_index, false)

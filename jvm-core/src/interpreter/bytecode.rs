@@ -1,12 +1,10 @@
 
-use crate::class_file::{ConstantPoolEntry, ConstantPoolRefs};
+use crate::class_file::{ConstantPool, ConstantPoolEntry, ConstantPoolRefs};
 use crate::heap::{JObject, JValue, NativePayload};
 
 use super::class_identity::ClassId;
-use std::rc::Rc;
 
 use super::{Method, ResolvedFieldTarget, Vm, ACC_STATIC};
-use super::cp_cache::{CpCache, CpCacheEntry, ResolvedFieldEntry};
 use super::descriptors::*;
 use super::frame::*;
 
@@ -110,8 +108,7 @@ impl Vm {
         opcode: u8,
     ) -> Result<Option<JValue>, String> {
             let code = &method.code.as_ref().expect("frame runs bytecode").bytes[..];
-            let cp: &[ConstantPoolEntry] = &method.cp;
-            let cache = &method.cache;
+            let cp = &method.cp;
             let caller_class_id = method.class_id;
             match opcode {
                 // ---- Constants ----
@@ -691,12 +688,7 @@ impl Vm {
                 // ---- Field access ----
                 0xb2 => { // getstatic
                     let idx = read_u16(code, &mut frame.pc);
-                    let target = self.resolve_cached_field_target(
-                        caller_class_id,
-                        cp,
-                        cache,
-                        idx,
-                    )?;
+                    let target = self.resolve_field_reference(caller_class_id, cp, idx)?;
                     self.require_field_staticness(&target, true, "getstatic")?;
                     self.ensure_initialized(&target.owner_initialized, target.owner_class_id)?;
                     let v = self.read_static_field_target(&target);
@@ -705,24 +697,14 @@ impl Vm {
                 0xb3 => { // putstatic
                     let idx = read_u16(code, &mut frame.pc);
                     let val = frame.stack.pop().unwrap_or(JValue::Void);
-                    let target = self.resolve_cached_field_target(
-                        caller_class_id,
-                        cp,
-                        cache,
-                        idx,
-                    )?;
+                    let target = self.resolve_field_reference(caller_class_id, cp, idx)?;
                     self.require_field_staticness(&target, true, "putstatic")?;
                     self.ensure_initialized(&target.owner_initialized, target.owner_class_id)?;
                     self.write_static_field_target(&target, val);
                 }
                 0xb4 => { // getfield
                     let idx = read_u16(code, &mut frame.pc);
-                    let target = self.resolve_cached_field_target(
-                        caller_class_id,
-                        cp,
-                        cache,
-                        idx,
-                    )?;
+                    let target = self.resolve_field_reference(caller_class_id, cp, idx)?;
                     self.require_field_staticness(&target, false, "getfield")?;
                     let obj_ref = frame.stack.pop()
                         .ok_or_else(|| format!("getfield {}: empty stack in {}", target.name, method.signature()))?;
@@ -738,12 +720,7 @@ impl Vm {
                 }
                 0xb5 => { // putfield
                     let idx = read_u16(code, &mut frame.pc);
-                    let target = self.resolve_cached_field_target(
-                        caller_class_id,
-                        cp,
-                        cache,
-                        idx,
-                    )?;
+                    let target = self.resolve_field_reference(caller_class_id, cp, idx)?;
                     self.require_field_staticness(&target, false, "putfield")?;
                     let val = frame.stack.pop().unwrap_or(JValue::Void);
                     let obj_ref = frame.stack.pop().unwrap_or(JValue::Void);
@@ -993,7 +970,7 @@ impl Vm {
     fn push_ldc(
         &mut self,
         frame: &mut Frame,
-        cp: &[ConstantPoolEntry],
+        cp: &ConstantPool,
         caller_class_id: ClassId,
         idx: u16,
     ) -> Result<(), String> {
@@ -1009,7 +986,7 @@ impl Vm {
     pub(super) fn loadable_constant(
         &mut self,
         caller_class_id: ClassId,
-        cp: &[ConstantPoolEntry],
+        cp: &ConstantPool,
         idx: u16,
     ) -> Result<JValue, String> {
         Ok(match cp.entry(idx) {
@@ -1039,22 +1016,6 @@ impl Vm {
 
     fn write_static_field_target(&mut self, target: &ResolvedFieldTarget, value: JValue) {
         self.set_static_field(target.owner_class_id, &target.name, value);
-    }
-
-    fn resolve_cached_field_target(
-        &mut self,
-        caller_class_id: ClassId,
-        cp: &[ConstantPoolEntry],
-        cache: &CpCache,
-        idx: u16,
-    ) -> Result<ResolvedFieldEntry, String> {
-        if let Some(Some(CpCacheEntry::Field(entry))) = cache.borrow().get(idx as usize) {
-            return Ok(Rc::clone(entry));
-        }
-
-        let target: ResolvedFieldEntry = Rc::new(self.resolve_field_reference(caller_class_id, cp, idx)?);
-        cache.borrow_mut()[idx as usize] = Some(CpCacheEntry::Field(Rc::clone(&target)));
-        Ok(target)
     }
 
     fn require_field_staticness(

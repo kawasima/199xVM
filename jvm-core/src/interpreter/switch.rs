@@ -40,7 +40,7 @@ impl Vm {
     /// failure is an `IllegalArgumentException`.
     pub(super) fn link_switch(&mut self, call: &BootstrapCall, is_enum: bool) -> Result<CallSite, String> {
         let caller = call.caller;
-        let cp: &[ConstantPoolEntry] = &caller.cp;
+        let cp = &caller.cp;
         let int = self.primitive_class("int");
         let enum_class = self.core_class_id("java/lang/Enum")?;
         let valid_type = match call.invocation_type {
@@ -138,7 +138,7 @@ impl Vm {
     /// An `EnumDesc` label, which javac writes as the dynamic constant
     /// `ConstantBootstraps.invoke(EnumDesc.of, ConstantBootstraps.invoke(ClassDesc.of, "binary.Name"), "NAME")`.
     fn enum_desc_label(&mut self, caller: &Method, index: u16) -> Result<SwitchLabel, String> {
-        let cp: &[ConstantPoolEntry] = &caller.cp;
+        let cp = &caller.cp;
         let invoke_args = |index: u16, factory: &str| -> Option<Vec<u16>> {
             let ConstantPoolEntry::Dynamic { bootstrap_method_attr_index, .. } = cp.entry(index) else {
                 return None;

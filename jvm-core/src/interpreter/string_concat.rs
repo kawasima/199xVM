@@ -43,7 +43,7 @@ impl Vm {
     /// checks, in their order, and their messages are those of JDK 25
     /// `makeConcatWithConstants`; each failure is a `StringConcatException`.
     pub(super) fn link_string_concat(&mut self, call: &BootstrapCall, plain: bool) -> Result<CallSite, String> {
-        let cp: &[ConstantPoolEntry] = &call.caller.cp;
+        let cp = &call.caller.cp;
         let (params, _) = Self::parse_method_descriptor_tokens(call.method_type);
         let (recipe, constant_indices): (Vec<u16>, &[u16]) = if plain {
             (vec![TAG_ARG; params.len()], &[])

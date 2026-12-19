@@ -977,6 +977,14 @@ fn a_class_that_is_its_own_supertype_fails_with_class_circularity_error() {
 
 // Expected values from JDK 25.
 #[test]
+fn a_failed_resolution_keeps_failing() {
+    let result = run_jar_test("ResolutionErrorTest", "run", "()Ljava/lang/String;");
+    let ncdfe = "java.lang.NoClassDefFoundError: phase0/MissingDependency <- java.lang.ClassNotFoundException: phase0.MissingDependency";
+    assert_eq!(result.lines().collect::<Vec<_>>(), [ncdfe, ncdfe, "phase0.MissingDependency", ncdfe, "found"]);
+}
+
+// Expected values from JDK 25.
+#[test]
 fn builtin_loaders_run_class_loader_delegation() {
     let result = run_jar_test("LoaderContractTest", "run", "()Ljava/lang/String;");
     assert_eq!(

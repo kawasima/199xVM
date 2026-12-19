@@ -59,7 +59,7 @@ impl Vm {
     /// getter for each component. The checks and their exceptions are those
     /// of JDK 25 `ObjectMethods.bootstrap`.
     pub(super) fn link_object_method(&mut self, call: &BootstrapCall) -> Result<CallSite, String> {
-        let cp: &[ConstantPoolEntry] = &call.caller.cp;
+        let cp = &call.caller.cp;
         let (record_index, names_index, getters) = match call.arguments {
             [record, names, getters @ ..] => (*record, *names, getters),
             _ => return Err(self.bootstrap_arguments_error("ObjectMethods.bootstrap needs the record class and its names".to_owned())),

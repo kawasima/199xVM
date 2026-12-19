@@ -1,6 +1,5 @@
-use std::rc::Rc;
 
-use crate::class_file::{Attribute, ConstantPoolEntry, ConstantPoolRefs, InnerClassEntry};
+use crate::class_file::{Attribute, ConstantPool, InnerClassEntry};
 use crate::heap::{JObject, JRef, JValue, NativePayload};
 
 use super::class_identity::ClassId;
@@ -247,7 +246,7 @@ impl Vm {
     /// The InnerClasses entry (JVMS 4.7.6) of a class's own class file that
     /// describes the class itself, with that class file's constant pool;
     /// `None` for a top-level class, an array class or a primitive type.
-    fn own_inner_class_entry(&mut self, class_id: ClassId) -> Option<(Rc<Vec<ConstantPoolEntry>>, InnerClassEntry)> {
+    fn own_inner_class_entry(&mut self, class_id: ClassId) -> Option<(ConstantPool, InnerClassEntry)> {
         let cf = self.resolve_class_by_id(class_id)?;
         let own_name = cf.constant_pool.class_name(cf.this_class);
         let entry = cf.attributes.iter().find_map(|attr| match attr {
@@ -257,7 +256,7 @@ impl Vm {
                 .cloned(),
             _ => None,
         })?;
-        Some((Rc::clone(&cf.constant_pool.entries), entry))
+        Some((cf.constant_pool.clone(), entry))
     }
 
     /// `Class.getDeclaringClass0` (HotSpot `JVM_GetDeclaringClass`): the
@@ -302,7 +301,7 @@ impl Vm {
                 .flatten()
                 .filter(|e| cf.constant_pool.class_name(e.inner_class_info_index) == inner_name)
                 .collect();
-            (Rc::clone(&cf.constant_pool.entries), entries)
+            (cf.constant_pool.clone(), entries)
         };
         let entry = entries.into_iter().next()?;
         if entry.outer_class_info_index == 0 {
@@ -326,7 +325,7 @@ impl Vm {
         let Some((cp, class_index, method_index)) = self.resolve_class_by_id(class_id).and_then(|cf| {
             cf.attributes.iter().find_map(|attr| match attr {
                 Attribute::EnclosingMethod { class_index, method_index } => {
-                    Some((Rc::clone(&cf.constant_pool.entries), *class_index, *method_index))
+                    Some((cf.constant_pool.clone(), *class_index, *method_index))
                 }
                 _ => None,
             })

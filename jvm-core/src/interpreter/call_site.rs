@@ -22,6 +22,7 @@ use crate::class_file::{ConstantPoolEntry, ConstantPoolRefs};
 use crate::heap::{JRef, JValue};
 
 use super::Vm;
+use super::cp_cache::LinkError;
 use super::class_identity::ClassId;
 use super::frame::{pop_args, Frame};
 use super::method::Method;
@@ -46,15 +47,6 @@ pub(crate) enum CallSite {
 /// execution throws again (JVMS 5.4.3).
 pub(crate) type CallSites = RefCell<HashMap<usize, Result<CallSite, LinkError>>>;
 
-/// The error a call site failed to link with, as HotSpot's resolution error
-/// table keeps it: its class and message. Each later execution throws a new
-/// error of that class with that message, and without the first one's cause.
-#[derive(Clone)]
-pub(crate) struct LinkError {
-    class: ClassId,
-    message: Option<JRef>,
-}
-
 /// What a bootstrap method is called with.
 pub(super) struct BootstrapCall<'a> {
     pub caller: &'a Method,
@@ -76,11 +68,7 @@ impl Vm {
         let linked = caller.call_sites.borrow().get(&pc).cloned();
         let site = match linked {
             Some(Ok(site)) => site,
-            Some(Err(LinkError { class, message })) => {
-                let error = self.instantiate(class)?;
-                self.init_vm_throwable(&error, message);
-                return Err(self.rethrow(error));
-            }
+            Some(Err(error)) => return Err(self.throw_link_error(&error)),
             None => match self.link_call_site(caller, index) {
                 Ok(site) => {
                     caller.call_sites.borrow_mut().insert(pc, Ok(site.clone()));
@@ -88,9 +76,8 @@ impl Vm {
                 }
                 Err(err) => {
                     let error = self.bootstrap_method_error(&err)?;
-                    let class = self.object_class_id(&error).expect("an error object has a class");
-                    let message = error.borrow().fields.get("detailMessage").and_then(|v| v.as_ref().cloned());
-                    caller.call_sites.borrow_mut().insert(pc, Err(LinkError { class, message }));
+                    let kept = self.link_error(&error, false);
+                    caller.call_sites.borrow_mut().insert(pc, Err(kept));
                     return Err(self.rethrow(error));
                 }
             },
@@ -122,15 +109,9 @@ impl Vm {
         }
     }
 
-    fn rethrow(&mut self, error: JRef) -> String {
-        let message = self.format_exception_ref(&error);
-        *self.pending_exception_mut() = Some(error);
-        message
-    }
-
     /// Run the bootstrap method of the call site at `index` (JVMS 5.4.3.6).
     fn link_call_site(&mut self, caller: &Method, index: u16) -> Result<CallSite, String> {
-        let cp: &[ConstantPoolEntry] = &caller.cp;
+        let cp = &caller.cp;
         let ConstantPoolEntry::InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } = cp.entry(index) else {
             let detail = format!("invokedynamic names constant pool index {index}, which is not a CONSTANT_InvokeDynamic");
             return Err(self.vm_error("java/lang/IncompatibleClassChangeError", detail));

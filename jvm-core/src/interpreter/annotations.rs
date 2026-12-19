@@ -19,12 +19,12 @@ impl Vm {
     }
 
     pub(super) fn cp_const_to_jvalue(&mut self, cp: &crate::class_file::ConstantPool, idx: u16) -> Option<JValue> {
-        match cp.get(idx) {
+        match &cp[idx as usize] {
             ConstantPoolEntry::Integer(v) => Some(JValue::Int(*v)),
             ConstantPoolEntry::Long(v) => Some(JValue::Long(*v)),
             ConstantPoolEntry::Float(v) => Some(JValue::Float(*v)),
             ConstantPoolEntry::Double(v) => Some(JValue::Double(*v)),
-            ConstantPoolEntry::String { string_index } => Some(JValue::Ref(Some(self.string_constant(&cp.entries, *string_index)))),
+            ConstantPoolEntry::String { string_index } => Some(JValue::Ref(Some(self.string_constant(cp, *string_index)))),
             ConstantPoolEntry::Utf8(_) | ConstantPoolEntry::Utf16(_) => Some(JValue::Ref(Some(self.string_constant(&cp.entries, idx)))),
             _ => None,
         }
