@@ -37,6 +37,7 @@ import {
   upperBound,
 } from "./generics.js";
 import type { Bindings, GenericClass, GenericEnv, GenericMethod } from "./generics.js";
+import { binaryTypeName } from "./type-names.js";
 
 /** The single abstract method of a functional interface, erased (JLS 9.8). */
 interface FunctionalSig {
@@ -603,7 +604,8 @@ function resolveWildcardImport(name: string, packageImports: string[]): string |
   if (!/^[A-Z]/.test(name) || packageImports.length === 0) return undefined;
   const matches = new Set<string>();
   for (const pkg of packageImports) {
-    const candidate = `${pkg}/${name}`;
+    // `import p.*` imports p's classes, `import T.*` T's member types.
+    const candidate = hasKnownMethodOwnerPrefix(pkg) ? `${pkg}$${name}` : `${pkg}/${name}`;
     if (hasKnownMethodOwnerPrefix(candidate)) {
       matches.add(candidate);
       if (matches.size > 1) {
@@ -614,18 +616,43 @@ function resolveWildcardImport(name: string, packageImports: string[]): string |
   return matches.size === 1 ? matches.values().next().value! : undefined;
 }
 
-function resolveClassName(ctx: CompileContext, name: string): string {
-  // Already internal (contains '/') or fully qualified (contains '.')
-  if (name.includes("/")) return name;
-  if (name.includes(".")) return name.replace(/\./g, "/");
-  const explicit = ctx.importMap.get(name);
+/** What resolves type names in a class: its imports and the classes of its compilation unit. */
+interface TypeNameScope {
+  importMap: Map<string, string>;
+  packageImports: string[];
+  classDecls: { has(name: string): boolean };
+}
+
+/** The class a simple type name names in `scope` (JLS 6.5.5.1), if any. */
+function resolveSimpleTypeName(scope: TypeNameScope, name: string): string | undefined {
+  const explicit = scope.importMap.get(name);
   if (explicit) return explicit;
-  if (ctx.classDecls.has(name)) return name;
+  if (scope.classDecls.has(name)) return name;
   const javaLangCandidate = `java/lang/${name}`;
-  if (ctx.packageImports.includes("java/lang") && hasKnownMethodOwnerPrefix(javaLangCandidate)) {
+  if (scope.packageImports.includes("java/lang") && hasKnownMethodOwnerPrefix(javaLangCandidate)) {
     return javaLangCandidate;
   }
-  return resolveWildcardImport(name, ctx.packageImports) ?? name;
+  return resolveWildcardImport(name, scope.packageImports);
+}
+
+function isTypeName(scope: TypeNameScope, internalName: string): boolean {
+  return scope.classDecls.has(internalName) || hasKnownMethodOwnerPrefix(internalName) || !!getKnownClassInfo(internalName);
+}
+
+/**
+ * The internal name of the type `name` names in `scope`: simple, qualified
+ * (`Map.Entry`, `java.util.Map.Entry`) or already internal. A name that
+ * does not resolve is kept, with a qualified one read as a package path.
+ */
+function resolveTypeName(scope: TypeNameScope, name: string): string {
+  if (name.includes("/")) return name;
+  if (!name.includes(".")) return resolveSimpleTypeName(scope, name) ?? name;
+  return binaryTypeName(name, simple => resolveSimpleTypeName(scope, simple), c => isTypeName(scope, c))
+    ?? name.replace(/\./g, "/");
+}
+
+function resolveClassName(ctx: CompileContext, name: string): string {
+  return resolveTypeName(ctx, name);
 }
 
 // ---------------------------------------------------------------------------
@@ -851,7 +878,7 @@ interface FunctionType {
 }
 
 function functionTypeOf(ctx: CompileContext, t: Type): FunctionType | undefined {
-  const ct = classTypeOf(t);
+  const ct = classTypeOf(resolveTypeNames(ctx, t));
   if (!ct) return undefined;
   const iface = resolveClassName(ctx, ct.className);
   if (!isInterfaceType(ctx, iface)) return undefined;
@@ -966,7 +993,7 @@ function nestedStatementLists(stmt: Stmt): Stmt[][] {
 
 /** The result type of method reference `ref` for a function type with `params` (JLS 15.13.2). */
 function methodRefResultType(ctx: CompileContext, ref: Expr & { kind: "methodRef" }, params: Type[]): Type | undefined {
-  const classRef = ref.target.kind === "ident" ? staticClassRefOf(ctx, ref.target) : undefined;
+  const classRef = staticClassRefOf(ctx, ref.target);
   if (ref.isConstructor) {
     if (!classRef) return undefined;
     return resolveMethodCandidateByTypes(ctx, classRef, "<init>", params, false, [], { className: classRef, typeArgs: [] })?.resultType;
@@ -990,6 +1017,19 @@ function classRefOf(ctx: CompileContext, t: Type): string {
   if (typeof t === "object" && "array" in t) return resolvedDescriptor(ctx, t);
   if (typeof t === "object" && "className" in t) return resolveClassName(ctx, t.className);
   return "java/lang/Object";
+}
+
+/** `t` with the class names in it, its type arguments' included, resolved. */
+function resolveTypeNames(ctx: CompileContext, t: Type): Type {
+  if (typeof t !== "object") return t;
+  if ("array" in t) return { array: resolveTypeNames(ctx, t.array) };
+  const className = resolveClassName(ctx, t.className);
+  if (!t.typeArgs) return className === t.className ? t : { ...t, className };
+  const typeArgs = t.typeArgs.map(arg =>
+    typeof arg === "object" && "wildcard" in arg
+      ? (arg.bound ? { ...arg, bound: resolveTypeNames(ctx, arg.bound) } : arg)
+      : resolveTypeNames(ctx, arg));
+  return { ...t, className, typeArgs };
 }
 
 function resolvedDescriptor(ctx: CompileContext, t: Type): string {
@@ -1214,10 +1254,27 @@ function newExprType(ctx: CompileContext, expr: Expr & { kind: "newExpr" }): Cla
 
 /** If `expr` names a class (`Foo` in `Foo.x`), return its internal name. */
 function staticClassRefOf(ctx: CompileContext, expr: Expr): string | undefined {
-  if (expr.kind !== "ident" || findLocal(ctx, expr.name)) return undefined;
-  const resolved = resolveClassName(ctx, expr.name);
-  const isClassRef = /^[A-Z]/.test(expr.name) || ctx.importMap.has(expr.name) || resolved !== expr.name;
-  return isClassRef ? resolved : undefined;
+  const name = qualifiedNameOf(expr);
+  if (name === undefined) return undefined;
+  const root = name.split(".")[0];
+  if (findLocal(ctx, root)) return undefined;
+  if (root === name) {
+    const resolved = resolveClassName(ctx, name);
+    const isClassRef = /^[A-Z]/.test(name) || ctx.importMap.has(name) || resolved !== name;
+    return isClassRef ? resolved : undefined;
+  }
+  // A qualified name is a type only if no variable starts it (JLS 6.5.2).
+  if (ctx.fieldMap.has(root)) return undefined;
+  const resolved = binaryTypeName(name, simple => resolveSimpleTypeName(ctx, simple), c => isTypeName(ctx, c));
+  return resolved !== undefined && isTypeName(ctx, resolved) ? resolved : undefined;
+}
+
+/** `a.b.c` for an expression of identifiers and field accesses only. */
+function qualifiedNameOf(expr: Expr): string | undefined {
+  if (expr.kind === "ident") return expr.name;
+  if (expr.kind !== "fieldAccess") return undefined;
+  const object = qualifiedNameOf(expr.object);
+  return object === undefined ? undefined : `${object}.${expr.field}`;
 }
 
 /** The class a field access `object.field` is resolved against, and the field it finds. */
@@ -1740,13 +1797,10 @@ function inferType(ctx: CompileContext, expr: Expr): Type {
       return resultTypeOf(resolveMethodCandidate(ctx, internalName, expr.method, expr.args, true));
     }
     case "fieldAccess": {
-      if (expr.object.kind === "ident" && !findLocal(ctx, expr.object.name)) {
-        const name = expr.object.name;
-        const cls = resolveClassName(ctx, name);
-        if (/^[A-Z]/.test(name) || ctx.importMap.has(name) || cls !== name) {
-          const field = lookupField(ctx, cls, expr.field);
-          if (field) return field.type;
-        }
+      const classRef = staticClassRefOf(ctx, expr.object);
+      if (classRef) {
+        const field = lookupField(ctx, classRef, expr.field);
+        if (field) return field.type;
       }
       const objType = inferType(ctx, expr.object);
       if (expr.field === "length" && typeof objType === "object" && "array" in objType) return "int";
@@ -2431,15 +2485,13 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
       let implIsInterface = false;
       let captureTypes: Type[] = [];
 
-      const isClassRef = expr.target.kind === "ident"
-        && !findLocal(ctx, expr.target.name)
-        && (/^[A-Z]/.test(expr.target.name) || ctx.importMap.has(expr.target.name) || resolveClassName(ctx, expr.target.name) !== expr.target.name);
+      const classRef = staticClassRefOf(ctx, expr.target);
 
       if (expr.isConstructor) {
-        if (!(expr.target.kind === "ident" && isClassRef)) {
+        if (!classRef) {
           throw new Error("Constructor method reference target must be a class name");
         }
-        const targetClass = resolveClassName(ctx, expr.target.name);
+        const targetClass = classRef;
         const ctorId = ctx.lambdaCounter.value++;
         const ctorImplName = `lambda$ctor$${ctorId}`;
         const ctorParams: ParamDecl[] = fn.params.map((p, i) => ({ name: `p${i}`, type: p }));
@@ -2485,8 +2537,8 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
         break;
       }
 
-      if (isClassRef && expr.target.kind === "ident") {
-        implOwner = resolveClassName(ctx, expr.target.name);
+      if (classRef) {
+        implOwner = classRef;
         // Prefer static method reference
         const staticResolved = resolveMethodCandidateByTypes(ctx, implOwner, expr.method, fn.params, true);
         if (staticResolved) {
@@ -2846,33 +2898,6 @@ function compileFieldAccess(ctx: CompileContext, emitter: BytecodeEmitter, expr:
     emitter.emit(0xb2); // getstatic
     emitter.emitU16(fieldRef);
     return;
-  }
-
-  // Chained field access for fully-qualified static: net.unit8.raoh.Path.ROOT
-  // Represented as nested fieldAccess nodes; collapse to a single getstatic
-  if (expr.object.kind === "fieldAccess") {
-    // Try to collapse the chain into a class name + field
-    function collapseChain(e: Expr): { className: string; field: string } | null {
-      if (e.kind === "fieldAccess") {
-        const inner = collapseChain(e.object);
-        if (inner) return { className: inner.className + "/" + inner.field, field: e.field };
-      }
-      if (e.kind === "ident") return { className: e.name, field: "" };
-      return null;
-    }
-    const chain = collapseChain(expr.object);
-    // Only a chain that starts with a package name is a qualified class name;
-    // `a.next.v` with a local or field `a` is an ordinary field access.
-    const rootName = chain?.className.split(/[./]/)[0];
-    const rootIsValue = !!rootName && (!!findLocal(ctx, rootName) || ctx.fieldMap.has(rootName));
-    if (chain && !rootIsValue) {
-      const ownerClass = (chain.field ? chain.className + "/" + chain.field : chain.className).replace(/\./g, "/");
-      const desc = typeToDescriptor(requireField(ctx, ownerClass, expr.field).type);
-      const fieldRef = ctx.cp.addFieldref(ownerClass, expr.field, desc);
-      emitter.emit(0xb2); // getstatic
-      emitter.emitU16(fieldRef);
-      return;
-    }
   }
 
   // Array .length
@@ -4386,12 +4411,7 @@ function validateConstructorBody(method: MethodDecl): void {
 }
 
 function resolveClassNameInDecl(classDecl: ClassDecl, classDecls: Map<string, ClassDecl>, name: string): string {
-  if (name.includes("/")) return name;
-  if (name.includes(".")) return name.replace(/\./g, "/");
-  const explicit = classDecl.importMap.get(name);
-  if (explicit) return explicit;
-  if (classDecls.has(name)) return name;
-  return resolveWildcardImport(name, classDecl.packageImports) ?? name;
+  return resolveTypeName({ importMap: classDecl.importMap, packageImports: classDecl.packageImports, classDecls }, name);
 }
 
 function isClassSupertypeInMaps(
@@ -4495,6 +4515,14 @@ function collectExprCheckedExceptions(
             && (/^[A-Z]/.test(expr.object.name) || classDecl.importMap.has(expr.object.name) || owner !== expr.object.name);
           if (looksLikeClassRef) fromMethod(owner, expr.method, expr.args, true);
         }
+      } else if (expr.object.kind === "fieldAccess") {
+        const name = qualifiedNameOf(expr.object);
+        const root = name?.split(".")[0] ?? "";
+        const scope = { importMap: classDecl.importMap, packageImports: classDecl.packageImports, classDecls };
+        const owner = name === undefined || localTypes.has(root) || classDecl.fields.some(f => f.name === root)
+          ? undefined
+          : binaryTypeName(name, simple => resolveSimpleTypeName(scope, simple), c => isTypeName(scope, c));
+        if (owner !== undefined && isTypeName(scope, owner)) fromMethod(owner, expr.method, expr.args, true);
       }
       break;
     case "staticCall":

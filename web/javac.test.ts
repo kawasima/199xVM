@@ -4408,3 +4408,38 @@ public class DecoderInvokeTest {
     } finally { resetMethodRegistry(); reloadShimRegistry(); }
   });
 });
+
+// Qualified type names (JLS 6.5.5.2): the leftmost name that is a type, then
+// member types, which the class file names by binary name (`Map$Entry`).
+// Expected values are what javac-compiled code returns.
+describe("Qualified type names", () => {
+  const cases: [string, string, string][] = [
+    ["a local of a member type of an imported class", `import java.util.*;
+public class T { public static String run() { Map<String,Integer> m = new HashMap<>(); m.put("a",1); for (Map.Entry<String,Integer> e : m.entrySet()) { String k = e.getKey(); return k; } return "none"; } }`, "a"],
+    ["a superinterface named through its enclosing class", `import java.util.*;
+public class T implements Map.Entry<String,Integer> {
+  public String getKey() { return "k"; } public Integer getValue() { return 1; } public Integer setValue(Integer v) { return v; }
+  public static String run() { Map.Entry<String,Integer> e = new T(); String k = e.getKey(); return k; } }`, "k"],
+    ["a fully qualified member type", `public class T implements java.util.Map.Entry<String,Integer> {
+  public String getKey() { return "q"; } public Integer getValue() { return 2; } public Integer setValue(Integer v) { return v; }
+  public static String run() { return new T().getKey(); } }`, "q"],
+    ["a superclass named through its own enclosing class", `public class T { static class A { String s() { return "A"; } } static class B extends T.A { }
+  public static String run() { A a = new B(); return a.s(); } }`, "A"],
+    ["a single-type import of a member type", `import java.util.Map.Entry; import java.util.*;
+public class T { public static String run() { Map<String,Integer> m = new HashMap<>(); m.put("x",1); for (Entry<String,Integer> e : m.entrySet()) { String k = e.getKey(); return k; } return "none"; } }`, "x"],
+    ["an on-demand import of a type's member types", `import java.util.*; import java.util.Map.*;
+public class T { public static String run() { Entry<String,Integer> e = Map.entry("y", 2); String k = e.getKey(); return k; } }`, "y"],
+    ["a static call through a qualified type", `import java.util.*;
+public class T { public static String run() { Map.Entry<String,Integer> e = Map.entry("z", 3); java.util.Comparator<Map.Entry<String,Integer>> c = Map.Entry.comparingByKey(); return e.getKey() + (c != null); } }`, "ztrue"],
+    ["a static field of a member type", `public class T { static class A { static String X = "AX"; } public static String run() { return T.A.X; } }`, "AX"],
+    ["an enum constant of a member type", `public class T { public static String run() { Thread.State s = Thread.State.NEW; return s.name(); } }`, "NEW"],
+    ["a method reference to a member type, in a type argument", `import java.util.*; import java.util.function.*;
+public class T { public static String run() { Function<Map.Entry<String,Integer>, String> f = Map.Entry::getKey; return f.apply(Map.entry("m", 1)); } }`, "m"],
+    ["a field of a static field", `public class T { static class P { String v = "pv"; } static P p = new P(); public static String run() { return T.p.v; } }`, "pv"],
+  ];
+  for (const [name, source, expected] of cases) {
+    test(name, async () => {
+      assert.equal(await runSnippet(source, "T"), expected);
+    });
+  }
+});
