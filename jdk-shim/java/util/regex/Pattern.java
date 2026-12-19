@@ -43,6 +43,7 @@ import java.util.function.Predicate;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
+import jdk.internal.util.ArraysSupport;
 import jdk.internal.util.regex.Grapheme;
 
 /**
@@ -1501,8 +1502,8 @@ public final class Pattern
             return "\\Q" + s + "\\E";
 
         int lenHint = s.length();
-        lenHint = (lenHint < SOFT_MAX_ARRAY_LENGTH - lenHint) ?
-                (lenHint << 1) : SOFT_MAX_ARRAY_LENGTH;
+        lenHint = (lenHint < ArraysSupport.SOFT_MAX_ARRAY_LENGTH - lenHint) ?
+                (lenHint << 1) : ArraysSupport.SOFT_MAX_ARRAY_LENGTH;
 
         StringBuilder sb = new StringBuilder(lenHint);
         sb.append("\\Q");
@@ -2498,26 +2499,10 @@ loop:   for(int x=0, offset=0; x<nCodePoints; x++, offset+=len) {
         }
     }
 
-    // 199xVM: jdk.internal.util.ArraysSupport.SOFT_MAX_ARRAY_LENGTH and newLength.
-    private static final int SOFT_MAX_ARRAY_LENGTH = Integer.MAX_VALUE - 8;
-
-    private static int newLength(int oldLength, int minGrowth, int prefGrowth) {
-        int prefLength = oldLength + Math.max(minGrowth, prefGrowth); // might overflow
-        if (0 < prefLength && prefLength <= SOFT_MAX_ARRAY_LENGTH) {
-            return prefLength;
-        }
-        int minLength = oldLength + minGrowth;
-        if (minLength < 0) { // overflow
-            throw new OutOfMemoryError(
-                "Required array length " + oldLength + " + " + minGrowth + " is too large");
-        }
-        return Math.max(minLength, SOFT_MAX_ARRAY_LENGTH);
-    }
-
     private void append(int ch, int index) {
         int len = buffer.length;
         if (index - len >= 0) {
-            len = newLength(len,
+            len = ArraysSupport.newLength(len,
                     1 + index - len, /* minimum growth */
                     len              /* preferred growth */);
             buffer = Arrays.copyOf(buffer, len);

@@ -11,15 +11,12 @@ java/lang/runtime/ObjectMethods
 java/lang/runtime/SwitchBootstraps
 
 # Not yet in the shim.
-java/io/DataInputStream
-java/io/DataOutputStream
 java/io/DeleteOnExitHook
 java/io/ObjectInputStream
 java/io/ObjectInputStream$GetField
 java/io/ObjectOutputStream
 java/io/ObjectOutputStream$PutField
 java/io/PipedOutputStream
-java/io/StreamCorruptedException
 java/lang/CharacterName
 java/lang/ProcessEnvironment
 java/lang/invoke/SerializedLambda
@@ -40,10 +37,6 @@ java/util/ArraysParallelSortHelpers
 java/util/ArraysParallelSortHelpers$FJObject
 java/util/ArraysParallelSortHelpers$FJObject$Sorter
 java/util/DualPivotQuicksort
-java/util/ReverseOrderDequeView
-java/util/ReverseOrderListView
-java/util/ReverseOrderSortedMapView
-java/util/ReverseOrderSortedSetView
 java/util/ServiceLoader
 java/util/concurrent/ThreadLocalRandom
 jdk/internal/access/JavaObjectInputStreamAccess
@@ -104,10 +97,7 @@ java/text/RuleBasedCollator
 sun/text/DictionaryBasedBreakIterator
 sun/text/RuleBasedBreakIterator
 
-# The time zone database: lib/tzdb.dat, which the VM has no file for, and
-# what reading it takes.
-java/io/DataInputStream
-java/util/concurrent/CopyOnWriteArrayList
+# The time zone database: lib/tzdb.dat, which the VM has no file for.
 sun/util/calendar/ZoneInfoFile
 
 # Currency reads java/util/currency.data, a resource of java.base the VM

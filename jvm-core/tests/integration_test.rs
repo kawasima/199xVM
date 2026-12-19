@@ -1960,3 +1960,38 @@ fn date_time_formatter_formats_and_parses_with_locale_data() {
         )
     );
 }
+
+// Expected values from JDK 25.
+#[test]
+fn data_streams_round_trip_every_type_and_modified_utf8() {
+    let result = run_jar_test("DataStreamTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "65 65\n",
+            "01fecfc7304289abcdef0123456789abcdef4050000081a56e1fc2f8f3597fc00000000000054153434949000e61c080c3a9e38182eda0bdedb880414200e9007a\n",
+            "fe1b7015 true\n",
+            "true -2 -12345 12354 89abcdef 123456789abcdef 3.25 -1.0E-300 NaN\n",
+            "[] ASCII 6 true 128512 AB \u{e9}z 0\n",
+            "EOFException\n",
+            "255 65277 1 23 hi\n",
+            "UTFDataFormatException: malformed input around byte 2\n",
+            "EOFException\n",
+            "UTFDataFormatException: encoded string (\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}...\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}) too long: 65538 bytes",
+        )
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn copy_on_write_list_and_reversed_views() {
+    let result = run_jar_test("CopyOnWriteTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "[a, c, d, e] abc [z, c, d, e] [e, d, c, a] [e, d, c, a] [c, d] 2\n",
+            "[0, 1, 2, 3, 4, 8, 9] [9, 8, 4, 3, 2, 1, 0] [9, 8, 4, 3, 2, 1, 0] [3, 2, 1] [3, 2, 1] {2=y, 1=x}\n",
+            "true false true 2",
+        )
+    );
+}
