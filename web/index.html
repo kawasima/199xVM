@@ -1972,8 +1972,6 @@ public class JvmInterfaceDefault implements Describable {
 
       // Run
       const bundle = buildBundle(userBundle);
-      const method = isImplicit ? "main" : "run";
-      const descriptor = isImplicit ? "()V" : "()Ljava/lang/String;";
 
       // Intercept console.log/error to capture System.out/err output from the VM
       const origLog = console.log;
@@ -1982,7 +1980,9 @@ public class JvmInterfaceDefault implements Describable {
       console.log = (...args) => { captured.push(args.join(" ")); };
       console.error = (...args) => { captured.push("[err] " + args.join(" ")); };
       try {
-        const result = jvmModule.run_static(shimBundleBytes, bundle, className, method, descriptor);
+        const result = isImplicit
+          ? jvmModule.run_main(shimBundleBytes, bundle, className)
+          : jvmModule.run_static(shimBundleBytes, bundle, className, "run", "()Ljava/lang/String;");
         // Flush captured console output to UI
         for (const line of captured) {
           if (line.startsWith("[err] ")) {

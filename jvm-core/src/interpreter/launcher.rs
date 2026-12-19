@@ -21,10 +21,10 @@ pub enum ProcessState {
 pub struct JvmProcess {
     vm: Vm,
     exit: Option<ProcessExit>,
-    /// `main` and its arguments until the first `pump` starts it. Starting it
-    /// initializes the main class, whose `<clinit>` may read input the host
-    /// writes after launching.
-    main: Option<(Rc<Method>, Vec<JValue>)>,
+    /// The main class, its `main` and the program's arguments until the first
+    /// `pump` starts it. Starting it initializes the main class, whose
+    /// `<clinit>` may read input the host writes after launching.
+    main: Option<(String, Rc<Method>, JValue)>,
 }
 
 fn parse_system_exit(message: &str) -> Option<i32> {
@@ -57,27 +57,22 @@ impl JvmProcess {
             .iter()
             .map(|arg| JValue::Ref(Some(vm.intern_string(arg.clone()))))
             .collect();
-        let args_array = JObject::new_array("[Ljava/lang/String;", arg_values);
-        let main_args = vec![JValue::Ref(Some(args_array))];
+        let args_array = JValue::Ref(Some(JObject::new_array("[Ljava/lang/String;", arg_values)));
 
         // A main class that fails to load reports its error; one without
         // `main` says so, as the java launcher does.
-        let main = match vm.find_method_by_name(main_class, "main", "([Ljava/lang/String;)V") {
+        let main = match vm.main_method(main_class) {
             Ok(Some(main)) => main,
             Ok(None) => return Err(format!("Method not found: {main_class}.main([Ljava/lang/String;)V")),
             Err(e) => return Err(format!("Error: Could not find or load main class {}\nCaused by: {e}", main_class.replace('/', "."))),
         };
-        Ok(Self { vm, exit: None, main: Some((main, main_args)) })
+        Ok(Self { vm, exit: None, main: Some((main_class.to_owned(), main, args_array)) })
     }
 
     /// Initialize the main class and call `main` on the main thread. A `main`
     /// implemented natively finishes the process here.
-    fn start_main(&mut self, main: Rc<Method>, args: Vec<JValue>) {
-        let started = self
-            .vm
-            .initialize_system()
-            .and_then(|()| self.vm.ensure_initialized(&main.class_initialized, main.class_id))
-            .and_then(|()| self.vm.invoke_method(&main, None, args, true));
+    fn start_main(&mut self, main_class: &str, main: Rc<Method>, args: JValue) {
+        let started = self.vm.invoke_main(main_class, &main, args);
         match started {
             Ok(Invoked::Frame(frame)) => self.vm.scheduler.current_thread_mut().call_stack.push(frame),
             Ok(Invoked::Returned(_)) => self.finish(ProcessExit { exit_code: 0, uncaught_exception: None }),
@@ -104,8 +99,8 @@ impl JvmProcess {
         if max_rounds == 0 {
             return ProcessState::Running;
         }
-        if let Some((main, args)) = self.main.take() {
-            self.start_main(main, args);
+        if let Some((main_class, main, args)) = self.main.take() {
+            self.start_main(&main_class, main, args);
             if self.exit.is_some() {
                 return ProcessState::Exited;
             }

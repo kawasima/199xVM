@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
-use crate::heap::{JRef, JValue};
+use crate::heap::{JObject, JRef, JValue};
 
-use super::method::Invoked;
+use super::method::{Invoked, Method};
 use super::descriptors::*;
 use super::{MethodLookup, MethodLookupMode, Vm};
 
@@ -154,6 +154,53 @@ impl Vm {
     // ------------------------------------------------------------------
     // Top-level entry point with green thread scheduling
     // ------------------------------------------------------------------
+
+    /// The `main` the java launcher runs for `class_name` (JLS 12.1.4): one
+    /// taking `String[]`, else one taking nothing, declared or inherited.
+    pub(crate) fn main_method(&mut self, class_name: &str) -> Result<Option<Rc<Method>>, String> {
+        for descriptor in ["([Ljava/lang/String;)V", "()V"] {
+            if let Some(main) = self.find_method_by_name(class_name, "main", descriptor)? {
+                return Ok(Some(main));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Initialize the main class and invoke `main`, an instance one on an
+    /// object the class's constructor without parameters makes (JLS 12.1.3–4).
+    /// `args` holds the program's arguments, passed when `main` takes them.
+    pub(crate) fn invoke_main(&mut self, class_name: &str, main: &Rc<Method>, args: JValue) -> Result<Invoked, String> {
+        self.initialize_system()?;
+        let class_id = self.entry_class_id(class_name)?;
+        self.ensure_class_init(class_id)?;
+        let receiver = if main.is_static() {
+            None
+        } else {
+            let object = self.instantiate(class_id)?;
+            self.invoke_special(object.clone(), class_name, "<init>", "()V", vec![])?;
+            Some(object)
+        };
+        let args = if main.descriptor.starts_with("()") { vec![] } else { vec![args] };
+        self.invoke_method(main, receiver, args, true)
+    }
+
+    /// Run the program whose main class is `class_name` with no arguments,
+    /// on the main thread of a fresh scheduler.
+    pub fn invoke_main_threaded(&mut self, class_name: &str) -> Result<JValue, String> {
+        self.scheduler = super::Scheduler::new();
+        self.monitors.clear();
+        let main = self
+            .main_method(class_name)?
+            .ok_or_else(|| format!("Method not found: {class_name}.main([Ljava/lang/String;)V"))?;
+        let args = JValue::Ref(Some(JObject::new_array("[Ljava/lang/String;", vec![])));
+        match self.invoke_main(class_name, &main, args)? {
+            Invoked::Frame(frame) => {
+                self.scheduler.current_thread_mut().call_stack.push(frame);
+                self.run_all_threads()
+            }
+            Invoked::Returned(value) => Ok(value),
+        }
+    }
 
     /// Execute a static method as the top-level entry point with green thread support.
     /// The initial method runs on the main thread. If Thread.start() is called during
