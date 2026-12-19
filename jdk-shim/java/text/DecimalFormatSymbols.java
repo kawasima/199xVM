@@ -38,9 +38,18 @@
 
 package java.text;
 
+import java.io.InvalidObjectException;
+import java.io.IOException;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
+import java.text.spi.DecimalFormatSymbolsProvider;
+import java.util.Currency;
 import java.util.Locale;
 import java.util.Objects;
+import sun.util.locale.provider.CalendarDataUtility;
+import sun.util.locale.provider.LocaleProviderAdapter;
+import sun.util.locale.provider.LocaleServiceProviderPool;
+import sun.util.locale.provider.ResourceBundleBasedAdapter;
 
 /**
  * This class represents the set of symbols (such as the decimal separator,
@@ -122,7 +131,9 @@ public class DecimalFormatSymbols implements Cloneable, Serializable {
      * @since 1.6
      */
     public static Locale[] getAvailableLocales() {
-        return new Locale[] { Locale.ROOT, Locale.US };
+        LocaleServiceProviderPool pool =
+            LocaleServiceProviderPool.getPool(DecimalFormatSymbolsProvider.class);
+        return pool.getAvailableLocales();
     }
 
     /**
@@ -166,8 +177,15 @@ public class DecimalFormatSymbols implements Cloneable, Serializable {
      * @since 1.6
      */
     public static final DecimalFormatSymbols getInstance(Locale locale) {
-        // 199xVM shim: bypass LocaleProviderAdapter, construct directly.
-        return new DecimalFormatSymbols(locale);
+        LocaleProviderAdapter adapter;
+        adapter = LocaleProviderAdapter.getAdapter(DecimalFormatSymbolsProvider.class, locale);
+        DecimalFormatSymbolsProvider provider = adapter.getDecimalFormatSymbolsProvider();
+        DecimalFormatSymbols dfsyms = provider.getInstance(locale);
+        if (dfsyms == null) {
+            provider = LocaleProviderAdapter.forJRE().getDecimalFormatSymbolsProvider();
+            dfsyms = provider.getInstance(locale);
+        }
+        return dfsyms;
     }
 
     /**
@@ -446,19 +464,47 @@ public class DecimalFormatSymbols implements Cloneable, Serializable {
      */
     public void setInternationalCurrencySymbol(String currencyCode) {
         Objects.requireNonNull(currencyCode);
+        // init over setting currencyInit flag as true so that currency has
+        // fallback if code is not valid
         initializeCurrency(locale);
         hashCode = 0;
         intlCurrencySymbol = currencyCode;
+        try {
+            currency = Currency.getInstance(currencyCode);
+            currencySymbol = currency.getSymbol(locale);
+        } catch (IllegalArgumentException _) {} // Simply ignore if not valid
     }
 
     /**
      * {@return the {@code Currency} of this {@code DecimalFormatSymbols}}
      * @since 1.4
      */
-    public Object getCurrency() {
+    public Currency getCurrency() {
         initializeCurrency(locale);
-        return null;
+        return currency;
     }
+
+    /**
+     * Sets the currency of this {@code DecimalFormatSymbols}.
+     * This also sets the currency symbol attribute to the currency's symbol
+     * in the DecimalFormatSymbols' locale, and the international currency
+     * symbol attribute to the currency's ISO 4217 currency code.
+     *
+     * @param currency the new currency to be used
+     * @throws    NullPointerException if {@code currency} is null
+     * @since 1.4
+     * @see #setCurrencySymbol
+     * @see #setInternationalCurrencySymbol
+     */
+    public void setCurrency(Currency currency) {
+        Objects.requireNonNull(currency);
+        initializeCurrency(locale);
+        hashCode = 0;
+        this.currency = currency;
+        intlCurrencySymbol = currency.getCurrencyCode();
+        currencySymbol = currency.getSymbol(locale);
+    }
+
 
     /**
      * Returns the monetary decimal separator.
@@ -717,8 +763,10 @@ public class DecimalFormatSymbols implements Cloneable, Serializable {
             patternSeparator == other.patternSeparator &&
             infinity.equals(other.infinity) &&
             NaN.equals(other.NaN) &&
+            // Currency fields are lazy. Init via get call to ensure non-null
             getCurrencySymbol().equals(other.getCurrencySymbol()) &&
             intlCurrencySymbol.equals(other.intlCurrencySymbol) &&
+            currency == other.currency &&
             monetarySeparator == other.monetarySeparator &&
             monetaryGroupingSeparator == other.monetaryGroupingSeparator &&
             exponentialSeparator.equals(other.exponentialSeparator) &&
@@ -749,8 +797,10 @@ public class DecimalFormatSymbols implements Cloneable, Serializable {
                 patternSeparator,
                 infinity,
                 NaN,
+                // Currency fields are lazy. Init via get call to ensure non-null
                 getCurrencySymbol(),
                 intlCurrencySymbol,
+                currency,
                 monetarySeparator,
                 monetaryGroupingSeparator,
                 exponentialSeparator,
@@ -761,36 +811,49 @@ public class DecimalFormatSymbols implements Cloneable, Serializable {
 
     /**
      * Initializes the symbols from the FormatData resource bundle.
-     *
-     * 199xVM shim: instead of loading from LocaleProviderAdapter / resource
-     * bundles, hardcode the en_US / ROOT locale symbols.
      */
     private void initialize( Locale locale ) {
         this.locale = locale;
 
-        // en_US / ROOT defaults (matches CLDR data for "latn" numbering system)
-        decimalSeparator = '.';
-        groupingSeparator = ',';
-        patternSeparator = ';';
-        percentText = "%";
-        percent = '%';
-        zeroDigit = '0';
-        digit = '#';
-        minusSignText = "-";
-        minusSign = '-';
-        exponential = 'E';
-        exponentialSeparator = "E";
-        perMillText = "\u2030";
-        perMill = '\u2030';
-        infinity  = "\u221E";
-        NaN = "NaN";
+        // check for region override
+        Locale override = locale.getUnicodeLocaleType("nu") == null ?
+            CalendarDataUtility.findRegionOverride(locale) :
+            locale;
 
-        monetarySeparator = decimalSeparator;
-        monetaryGroupingSeparator = groupingSeparator;
+        // get resource bundle data
+        LocaleProviderAdapter adapter = LocaleProviderAdapter.getAdapter(DecimalFormatSymbolsProvider.class, override);
+        // Avoid potential recursions
+        if (!(adapter instanceof ResourceBundleBasedAdapter)) {
+            adapter = LocaleProviderAdapter.getResourceBundleBased();
+        }
+        Object[] data = adapter.getLocaleResources(override).getDecimalFormatSymbolsData();
+        String[] numberElements = (String[]) data[0];
 
-        // Currency defaults
-        intlCurrencySymbol = "USD";
-        currencySymbol = "$";
+        decimalSeparator = numberElements[0].charAt(0);
+        groupingSeparator = numberElements[1].charAt(0);
+        patternSeparator = numberElements[2].charAt(0);
+        percentText = numberElements[3];
+        percent = findNonFormatChar(percentText, '%');
+        zeroDigit = numberElements[4].charAt(0); //different for Arabic,etc.
+        digit = numberElements[5].charAt(0);
+        minusSignText = numberElements[6];
+        minusSign = findNonFormatChar(minusSignText, '-');
+        exponential = numberElements[7].charAt(0);
+        exponentialSeparator = numberElements[7]; //string representation new since 1.6
+        perMillText = numberElements[8];
+        perMill = findNonFormatChar(perMillText, '\u2030');
+        infinity  = numberElements[9];
+        NaN = numberElements[10];
+
+        // monetary decimal/grouping separators may be missing in resource bundles
+        monetarySeparator = numberElements.length < 12 || numberElements[11].isEmpty() ?
+            decimalSeparator : numberElements[11].charAt(0);
+        monetaryGroupingSeparator = numberElements.length < 13 || numberElements[12].isEmpty() ?
+            groupingSeparator : numberElements[12].charAt(0);
+
+        // maybe filled with previously cached values, or null.
+        intlCurrencySymbol = (String) data[1];
+        currencySymbol = (String) data[2];
     }
 
     /**
@@ -807,16 +870,128 @@ public class DecimalFormatSymbols implements Cloneable, Serializable {
     }
 
     /**
-     * Lazy initialization for currency related fields.
-     *
-     * 199xVM shim: Currency class is not available; use hardcoded defaults.
+     * Lazy initialization for currency related fields
      */
     private void initializeCurrency(Locale locale) {
         if (currencyInitialized) {
             return;
         }
-        // defaults already set in initialize()
+
+        // Try to obtain the currency used in the locale's country.
+        // Check for empty country string separately because it's a valid
+        // country ID for Locale (and used for the C locale), but not a valid
+        // ISO 3166 country code, and exceptions are expensive.
+        if (!locale.getCountry().isEmpty()) {
+            try {
+                currency = Currency.getInstance(locale);
+            } catch (IllegalArgumentException e) {
+                // use default values below for compatibility
+            }
+        }
+
+        if (currency != null) {
+            // get resource bundle data
+            LocaleProviderAdapter adapter =
+                LocaleProviderAdapter.getAdapter(DecimalFormatSymbolsProvider.class, locale);
+            // Avoid potential recursions
+            if (!(adapter instanceof ResourceBundleBasedAdapter)) {
+                adapter = LocaleProviderAdapter.getResourceBundleBased();
+            }
+            Object[] data = adapter.getLocaleResources(locale).getDecimalFormatSymbolsData();
+            intlCurrencySymbol = currency.getCurrencyCode();
+            if (data[1] != null && data[1] == intlCurrencySymbol) {
+                currencySymbol = (String) data[2];
+            } else {
+                currencySymbol = currency.getSymbol(locale);
+                data[1] = intlCurrencySymbol;
+                data[2] = currencySymbol;
+            }
+        } else {
+            // default values
+            intlCurrencySymbol = "XXX";
+            try {
+                currency = Currency.getInstance(intlCurrencySymbol);
+            } catch (IllegalArgumentException e) {
+            }
+            currencySymbol = "\u00A4";
+        }
+
         currencyInitialized = true;
+    }
+
+    /**
+     * Reads the default serializable fields, provides default values for objects
+     * in older serial versions, and initializes non-serializable fields.
+     * If {@code serialVersionOnStream}
+     * is less than 1, initializes {@code monetarySeparator} to be
+     * the same as {@code decimalSeparator} and {@code exponential}
+     * to be 'E'.
+     * If {@code serialVersionOnStream} is less than 2,
+     * initializes {@code locale} to the root locale, and initializes
+     * If {@code serialVersionOnStream} is less than 3, it initializes
+     * {@code exponentialSeparator} using {@code exponential}.
+     * If {@code serialVersionOnStream} is less than 4, it initializes
+     * {@code perMillText}, {@code percentText}, and
+     * {@code minusSignText} using {@code perMill}, {@code percent}, and
+     * {@code minusSign} respectively.
+     * If {@code serialVersionOnStream} is less than 5, it initializes
+     * {@code monetaryGroupingSeparator} using {@code groupingSeparator}.
+     * Sets {@code serialVersionOnStream} back to the maximum allowed value so that
+     * default serialization will work properly if this object is streamed out again.
+     * Initializes the currency from the intlCurrencySymbol field.
+     *
+     * @throws InvalidObjectException if {@code char} and {@code String}
+     *      representations of either percent, per mille, and/or minus sign disagree.
+     * @since  1.1.6
+     */
+    @java.io.Serial
+    private void readObject(ObjectInputStream stream)
+            throws IOException, ClassNotFoundException {
+        stream.defaultReadObject();
+        if (serialVersionOnStream < 1) {
+            // Didn't have monetarySeparator or exponential field;
+            // use defaults.
+            monetarySeparator = decimalSeparator;
+            exponential       = 'E';
+        }
+        if (serialVersionOnStream < 2) {
+            // didn't have locale; use root locale
+            locale = Locale.ROOT;
+        }
+        if (serialVersionOnStream < 3) {
+            // didn't have exponentialSeparator. Create one using exponential
+            exponentialSeparator = Character.toString(exponential);
+        }
+        if (serialVersionOnStream < 4) {
+            // didn't have perMillText, percentText, and minusSignText.
+            // Create one using corresponding char variations.
+            perMillText = Character.toString(perMill);
+            percentText = Character.toString(percent);
+            minusSignText = Character.toString(minusSign);
+        } else {
+            // Check whether char and text fields agree
+            if (findNonFormatChar(perMillText, '\uFFFF') != perMill ||
+                findNonFormatChar(percentText, '\uFFFF') != percent ||
+                findNonFormatChar(minusSignText, '\uFFFF') != minusSign) {
+                throw new InvalidObjectException(
+                    "'char' and 'String' representations of either percent, " +
+                    "per mille, and/or minus sign disagree.");
+            }
+        }
+        if (serialVersionOnStream < 5) {
+            // didn't have monetaryGroupingSeparator. Create one using groupingSeparator
+            monetaryGroupingSeparator = groupingSeparator;
+        }
+
+        serialVersionOnStream = currentSerialVersion;
+
+        if (intlCurrencySymbol != null) {
+            try {
+                 currency = Currency.getInstance(intlCurrencySymbol);
+            } catch (IllegalArgumentException e) {
+            }
+            currencyInitialized = true;
+        }
     }
 
     /**
@@ -992,6 +1167,8 @@ public class DecimalFormatSymbols implements Cloneable, Serializable {
      */
     private  char    monetaryGroupingSeparator;
 
+    // currency; only the ISO code is serialized.
+    private transient Currency currency;
     private transient volatile boolean currencyInitialized;
 
     /**
@@ -999,5 +1176,45 @@ public class DecimalFormatSymbols implements Cloneable, Serializable {
      */
     private transient volatile int hashCode;
 
+    // Proclaim JDK 1.1 FCS compatibility
+    @java.io.Serial
     static final long serialVersionUID = 5772796243397350300L;
+
+    // The internal serial version which says which version was written
+    // - 0 (default) for version up to JDK 1.1.5
+    // - 1 for version from JDK 1.1.6, which includes two new fields:
+    //     monetarySeparator and exponential.
+    // - 2 for version from J2SE 1.4, which includes locale field.
+    // - 3 for version from J2SE 1.6, which includes exponentialSeparator field.
+    // - 4 for version from Java SE 13, which includes perMillText, percentText,
+    //      and minusSignText field.
+    // - 5 for version from Java SE 15, which includes monetaryGroupingSeparator.
+    private static final int currentSerialVersion = 5;
+
+    /**
+     * Describes the version of {@code DecimalFormatSymbols} present on the stream.
+     * Possible values are:
+     * <ul>
+     * <li><b>0</b> (or uninitialized): versions prior to JDK 1.1.6.
+     *
+     * <li><b>1</b>: Versions written by JDK 1.1.6 or later, which include
+     *      two new fields: {@code monetarySeparator} and {@code exponential}.
+     * <li><b>2</b>: Versions written by J2SE 1.4 or later, which include a
+     *      new {@code locale} field.
+     * <li><b>3</b>: Versions written by J2SE 1.6 or later, which include a
+     *      new {@code exponentialSeparator} field.
+     * <li><b>4</b>: Versions written by Java SE 13 or later, which include
+     *      new {@code perMillText}, {@code percentText}, and
+     *      {@code minusSignText} field.
+     * <li><b>5</b>: Versions written by Java SE 15 or later, which include
+     *      new {@code monetaryGroupingSeparator} field.
+     * * </ul>
+     * When streaming out a {@code DecimalFormatSymbols}, the most recent format
+     * (corresponding to the highest allowable {@code serialVersionOnStream})
+     * is always written.
+     *
+     * @serial
+     * @since  1.1.6
+     */
+    private int serialVersionOnStream = currentSerialVersion;
 }

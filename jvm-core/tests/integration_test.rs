@@ -1849,3 +1849,21 @@ fn object_clone_copies_only_cloneable_instances() {
         "1,5,2,true {a=b}{a=b, c=d} 19 java.lang.CloneNotSupportedException: ObjectCloneTest$Plain"
     );
 }
+
+// Expected values from JDK 25 (java --limit-modules java.base, en_US, UTC).
+#[test]
+fn text_formats_and_calendar_use_locale_data() {
+    let result = run_jar_test("TextFormatTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "1,234,567.891|-0|2,4,-2|26%|1234.5|-42\n",
+            "1,234.50|0.12|0.13|1.235E5|(03.14)|12,345,678,901,234,567,890.123|#,##0.00|1M,25 thousand\n",
+            "no files,one file,{0,number,integer} files|Cart has 1,234 items, 50% done on September 9, 2001 at 1:46\u{202f}AM|There are 3 files.\n",
+            "Sun, 9 Sep 2001 01:46:40 +0000|1000000000000|2001-09-09T01:46:40.000Z AD Sunday September AM 01 1 1|946598400000|September 9, 2001|Sep 9, 2001, 1:46\u{202f}AM\n",
+            "Mon,June,AM/PM,BC/AD\n",
+            "7,51,353,1,1797717930000 2027-2-19 6 29 2027-12-31 1,1 UTC\n",
+            "2026-12-19 22:05:30|December 19, 2026|Saturday Sat Dec|10:05 PM|UTC|Sun Sep 09 01:46:40 UTC 2001|1,234,567.89 -003.142 1.230000e-04 +42",
+        )
+    );
+}

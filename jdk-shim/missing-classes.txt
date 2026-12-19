@@ -8,6 +8,7 @@
 java/lang/invoke/LambdaMetafactory
 java/lang/invoke/StringConcatFactory
 java/lang/runtime/ObjectMethods
+java/lang/runtime/SwitchBootstraps
 
 # Not yet in the shim.
 java/io/DataInputStream
@@ -35,6 +36,8 @@ java/text/NumberFormat
 java/text/StringBufFactory
 java/text/StringBufFactory$StringBufferImpl
 java/text/StringBufFactory$StringBuilderImpl
+java/text/Normalizer
+java/text/Normalizer$Form
 java/time/chrono/ChronoLocalDateImpl
 java/time/chrono/ChronoLocalDateTimeImpl
 java/time/chrono/ChronoPeriodImpl
@@ -53,6 +56,7 @@ java/time/format/Parsed
 java/time/format/ZoneName
 java/time/temporal/TemporalAdjusters
 java/time/temporal/WeekFields
+java/time/zone/Ser
 java/time/zone/ZoneRulesProvider
 java/util/ArrayPrefixHelpers
 java/util/ArrayPrefixHelpers$CumulateTask
@@ -62,7 +66,6 @@ java/util/ArrayPrefixHelpers$LongCumulateTask
 java/util/ArraysParallelSortHelpers
 java/util/ArraysParallelSortHelpers$FJObject
 java/util/ArraysParallelSortHelpers$FJObject$Sorter
-java/util/Calendar
 java/util/DualPivotQuicksort
 java/util/ReverseOrderDequeView
 java/util/ReverseOrderListView
@@ -71,7 +74,6 @@ java/util/ReverseOrderSortedSetView
 java/util/ServiceLoader
 java/util/concurrent/ThreadLocalRandom
 jdk/internal/access/JavaObjectInputStreamAccess
-jdk/internal/access/SharedSecrets
 jdk/internal/misc/Unsafe
 jdk/internal/util/DateTimeHelper
 jdk/internal/util/DecimalDigits
@@ -80,3 +82,71 @@ sun/util/locale/provider/CalendarDataUtility
 sun/util/locale/provider/LocaleProviderAdapter
 sun/util/locale/provider/LocaleResources
 sun/util/locale/provider/TimeZoneNameUtility
+sun/text/Normalizer
+
+# Reached through the SharedSecrets accessor of an area the shim does not
+# have; each is loaded only when its accessor is called.
+java/io/Console
+java/io/ObjectInputFilter
+java/io/ObjectInputFilter$Config
+java/io/RandomAccessFile
+java/lang/module/ModuleDescriptor
+java/net/HttpCookie
+java/nio/Buffer
+java/security/Security
+java/security/Signature
+java/security/spec/EncodedKeySpec
+java/util/jar/JarFile
+java/util/zip/ZipFile
+javax/crypto/SealedObject
+javax/crypto/spec/SecretKeySpec
+javax/security/auth/x500/X500Principal
+jdk/internal/access/JavaIOAccess
+jdk/internal/access/JavaIOFileDescriptorAccess
+jdk/internal/access/JavaIORandomAccessFileAccess
+jdk/internal/access/JavaLangInvokeAccess
+jdk/internal/access/JavaLangModuleAccess
+jdk/internal/access/JavaNetHttpCookieAccess
+jdk/internal/access/JavaNetInetAddressAccess
+jdk/internal/access/JavaNetURLAccess
+jdk/internal/access/JavaNetUriAccess
+jdk/internal/access/JavaNioAccess
+jdk/internal/access/JavaObjectInputFilterAccess
+jdk/internal/access/JavaObjectInputStreamReadString
+jdk/internal/access/JavaObjectStreamReflectionAccess
+jdk/internal/access/JavaSecurityPropertiesAccess
+jdk/internal/access/JavaSecuritySignatureAccess
+jdk/internal/access/JavaSecuritySpecAccess
+jdk/internal/access/JavaUtilCollectionAccess
+jdk/internal/access/JavaUtilConcurrentFJPAccess
+jdk/internal/access/JavaUtilConcurrentTLRAccess
+jdk/internal/access/JavaUtilJarAccess
+jdk/internal/access/JavaUtilZipFileAccess
+jdk/internal/access/JavaxCryptoSealedObjectAccess
+jdk/internal/access/JavaxCryptoSpecAccess
+jdk/internal/access/JavaxSecurityAccess
+
+# Resource bundles from jar files and from .properties files
+# (ResourceBundle.Control); PropertyResourceBundle reads through a
+# CharsetDecoder.
+java/net/JarURLConnection
+java/util/PropertyResourceBundle
+java/util/jar/JarEntry
+
+# Break iterators and collators of the locale providers, not yet ported.
+java/text/BreakIterator
+java/text/Collator
+java/text/RuleBasedCollator
+sun/text/DictionaryBasedBreakIterator
+sun/text/RuleBasedBreakIterator
+
+# The time zone database: lib/tzdb.dat, which the VM has no file for, and
+# what reading it takes.
+sun/util/calendar/ZoneInfoFile
+
+# Currency reads java/util/currency.data, a resource of java.base the VM
+# has no boot resources for.
+java/util/Currency
+
+# The AOT cache, which the VM does not have.
+jdk/internal/misc/CDS

@@ -61,9 +61,10 @@ import java.time.temporal.TemporalAccessor;
 import java.time.temporal.TemporalQueries;
 import java.time.temporal.UnsupportedTemporalTypeException;
 
-// 199xVM: jdk.internal.math.DoubleConsts replaced with inline constants
-// 199xVM: jdk.internal.math.FormattedFPDecimal replaced with String.format fallback
-// 199xVM: sun.util.locale.provider removed (locale zero digit defaults to '0')
+import jdk.internal.math.DoubleConsts;
+import jdk.internal.math.FormattedFPDecimal;
+import sun.util.locale.provider.LocaleProviderAdapter;
+import sun.util.locale.provider.ResourceBundleBasedAdapter;
 
 /**
  * An interpreter for printf-style format strings.  This class provides support
@@ -2017,84 +2018,6 @@ import java.time.temporal.UnsupportedTemporalTypeException;
  * @since 1.5
  */
 public final class Formatter implements Closeable, Flushable {
-
-    // 199xVM: inline constants replacing jdk.internal.math.DoubleConsts
-    private static final int SIGNIFICAND_WIDTH = 53;
-    private static final long EXP_BIT_MASK = 0x7FF0000000000000L;
-    private static final long SIGNIF_BIT_MASK = 0x000FFFFFFFFFFFFFL;
-    private static final long SIGN_BIT_MASK = 0x8000000000000000L;
-
-    // 199xVM: replacement for jdk.internal.math.FormattedFPDecimal
-    // Uses BigDecimal to decompose a double into mantissa + exponent strings.
-    private static final class FormattedFPDecimal {
-        static final int SCIENTIFIC = 0;
-        static final int PLAIN = 1;
-        static final int GENERAL = 2;
-
-        private final char[] mantissa;
-        private final char[] exponent;
-        private final int exponentRounded;
-
-        private FormattedFPDecimal(char[] mantissa, char[] exponent, int exponentRounded) {
-            this.mantissa = mantissa;
-            this.exponent = exponent;
-            this.exponentRounded = exponentRounded;
-        }
-
-        char[] getMantissa() { return mantissa; }
-        char[] getExponent() { return exponent; }
-        int getExponentRounded() { return exponentRounded; }
-
-        static FormattedFPDecimal valueOf(double v, int precision, int form) {
-            if (v == 0.0) {
-                StringBuilder m = new StringBuilder("0");
-                if (precision > 0) {
-                    m.append('.');
-                    for (int i = 0; i < precision; i++) m.append('0');
-                }
-                return new FormattedFPDecimal(m.toString().toCharArray(),
-                    new char[]{'+', '0', '0'}, 0);
-            }
-            java.math.BigDecimal bd = java.math.BigDecimal.valueOf(v);
-            switch (form) {
-                case SCIENTIFIC: {
-                    // Normalize to a.bbb x 10^e form
-                    bd = bd.stripTrailingZeros();
-                    int exp10 = bd.precision() - bd.scale() - 1;
-                    java.math.BigDecimal norm = bd.movePointLeft(exp10)
-                        .setScale(precision, java.math.RoundingMode.HALF_UP).abs();
-                    String mStr = norm.toPlainString();
-                    String eStr = (exp10 >= 0 ? "+" : "-") + String.format("%02d", Math.abs(exp10));
-                    return new FormattedFPDecimal(mStr.toCharArray(), eStr.toCharArray(), exp10);
-                }
-                case PLAIN: {
-                    bd = bd.setScale(precision, java.math.RoundingMode.HALF_UP).abs();
-                    return new FormattedFPDecimal(bd.toPlainString().toCharArray(), null, 0);
-                }
-                case GENERAL: {
-                    bd = bd.stripTrailingZeros();
-                    int exp10 = bd.precision() - bd.scale() - 1;
-                    if (exp10 < -4 || exp10 >= precision) {
-                        // Scientific form
-                        java.math.BigDecimal norm = bd.movePointLeft(exp10)
-                            .setScale(precision - 1, java.math.RoundingMode.HALF_UP).abs();
-                        String mStr = norm.toPlainString();
-                        String eStr = (exp10 >= 0 ? "+" : "-") + String.format("%02d", Math.abs(exp10));
-                        return new FormattedFPDecimal(mStr.toCharArray(), eStr.toCharArray(), exp10);
-                    } else {
-                        // Decimal form
-                        int scale = precision - exp10 - 1;
-                        if (scale < 0) scale = 0;
-                        bd = java.math.BigDecimal.valueOf(v).setScale(scale, java.math.RoundingMode.HALF_UP).abs();
-                        return new FormattedFPDecimal(bd.toPlainString().toCharArray(), null, exp10);
-                    }
-                }
-                default:
-                    throw new IllegalArgumentException("Unknown form: " + form);
-            }
-        }
-    }
-
     // Caching DecimalFormatSymbols. Non-volatile to avoid thread slamming.
     private static DecimalFormatSymbols DFS = null;
     private static DecimalFormatSymbols getDecimalFormatSymbols(Locale locale) {
@@ -3942,14 +3865,14 @@ public final class Formatter implements Closeable, Flushable {
 
                 int precision = 1 + prec*4;
                 int shiftDistance
-                    =  SIGNIFICAND_WIDTH - precision;
-                assert(shiftDistance >= 1 && shiftDistance < SIGNIFICAND_WIDTH);
+                    =  DoubleConsts.SIGNIFICAND_WIDTH - precision;
+                assert(shiftDistance >= 1 && shiftDistance < DoubleConsts.SIGNIFICAND_WIDTH);
 
                 long doppel = Double.doubleToLongBits(d);
                 // Deterime the number of bits to keep.
                 long newSignif
-                    = (doppel & (EXP_BIT_MASK
-                                 | SIGNIF_BIT_MASK))
+                    = (doppel & (DoubleConsts.EXP_BIT_MASK
+                                 | DoubleConsts.SIGNIF_BIT_MASK))
                                      >> shiftDistance;
                 // Bits to round away.
                 long roundingBits = doppel & ~(~0L << shiftDistance);
@@ -3968,7 +3891,7 @@ public final class Formatter implements Closeable, Flushable {
                     newSignif++;
                 }
 
-                long signBit = doppel & SIGN_BIT_MASK;
+                long signBit = doppel & DoubleConsts.SIGN_BIT_MASK;
                 newSignif = signBit | (newSignif << shiftDistance);
                 double result = Double.longBitsToDouble(newSignif);
 
@@ -4783,8 +4706,18 @@ public final class Formatter implements Closeable, Flushable {
                     if (nf instanceof DecimalFormat) {
                         df = (DecimalFormat) nf;
                     } else {
-                        // 199xVM: simplified — use default DecimalFormat
-                        df = new DecimalFormat();
+
+                        // Use DecimalFormat constructor to obtain the instance,
+                        // in case NumberFormat.getNumberInstance(l)
+                        // returns instance other than DecimalFormat
+                        LocaleProviderAdapter adapter = LocaleProviderAdapter
+                                .getAdapter(NumberFormatProvider.class, l);
+                        if (!(adapter instanceof ResourceBundleBasedAdapter)) {
+                            adapter = LocaleProviderAdapter.getResourceBundleBased();
+                        }
+                        String[] all = adapter.getLocaleResources(l)
+                                .getNumberPatterns();
+                        df = new DecimalFormat(all[0], getDecimalFormatSymbols(l));
                     }
                     grpSize = df.getGroupingSize();
                     // Some locales do not use grouping (the number

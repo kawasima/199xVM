@@ -26,6 +26,18 @@
 package java.lang;
 
 public final class Byte extends Number implements Comparable<Byte> {
+    /**
+     * A constant holding the minimum value a {@code byte} can
+     * have, -2<sup>7</sup>.
+     */
+    public static final byte   MIN_VALUE = -128;
+
+    /**
+     * A constant holding the maximum value a {@code byte} can
+     * have, 2<sup>7</sup>-1.
+     */
+    public static final byte   MAX_VALUE = 127;
+
     public static final int SIZE = 8;
     public static final int BYTES = 1;
     public static final Class<Byte> TYPE = Class.getPrimitiveClass("byte");
