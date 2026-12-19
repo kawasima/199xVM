@@ -1,0 +1,536 @@
+// bind.ts — Names (JLS 6): the declaration each simple name denotes, and the type each type name names.
+//
+// One walk over a compilation unit, with the scopes of JLS 6.3, binds each
+// local variable name to its declaration, records what lambdas and local
+// classes capture, and resolves every type written in the source to its
+// binary name (JLS 13.1). Later passes look these up instead of names.
+
+import type {
+  CatchClause, ClassDecl, ClassType, Expr, LambdaParam, MethodDecl, ParamDecl, Pattern, Stmt, SwitchCase, Type, TypeArg,
+} from "./ast.js";
+import { getKnownClassInfo, hasKnownMethodOwnerPrefix } from "./method-registry.js";
+import { breaksOut, canCompleteNormally } from "./tree.js";
+
+/** A local variable, parameter, exception parameter or pattern variable (JLS 4.12.3). */
+export interface LocalSym {
+  name: string;
+  /** The declared type; absent for `var` and an implicitly typed lambda parameter. */
+  type?: Type;
+  isFinal: boolean;
+  /** The initializer of a local variable declaration, which a `var` takes its type from. */
+  init?: Expr;
+  /** The method, lambda or initializer body that declares it. */
+  frame: Frame;
+}
+
+/** A body that has its own local variables: a method or initializer of a class, or a lambda. */
+export interface Frame {
+  cls: ClassDecl;
+  lambda?: Expr & { kind: "lambda" };
+  /** A case label's guard, which may use only effectively final variables from around it (JLS 14.11.1). */
+  guard?: boolean;
+  parent?: Frame;
+}
+
+/** The variable each simple name denotes, and the declaration of each variable. */
+export const symOf = new WeakMap<object, LocalSym>();
+/** The binary name of the class a name in an expression names, such as `Math` in `Math.abs(x)` (JLS 6.5.2). */
+export const typeNameOf = new WeakMap<Expr, string>();
+/** The local variables a lambda body or a local class uses from around it, in the order of first use. */
+export const capturesOf = new WeakMap<object, LocalSym[]>();
+/** Variables that must be final or effectively final where they are used, with why (JLS 6.5.6.1, 14.11.1). */
+export const mustBeEffectivelyFinal: { sym: LocalSym; reason: string }[] = [];
+
+interface Scope {
+  parent?: Scope;
+  /** Local variables and local classes declared in a block. */
+  vars?: Map<string, LocalSym>;
+  types?: Map<string, string>;
+  /** The body of a class. */
+  cls?: ClassDecl;
+}
+
+const OBJECT = "java/lang/Object";
+
+/** Bind every name in the compilation unit `tops`; returns its classes, each before the classes it contains. */
+export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
+  mustBeEffectivelyFinal.length = 0;
+  const classes = new Map<string, ClassDecl>();
+  const order: ClassDecl[] = [];
+  const unitTypes = new Map(tops.map(c => [c.simpleName, c.name]));
+
+  const isClass = (internal: string) => classes.has(internal) || hasKnownMethodOwnerPrefix(internal) || !!getKnownClassInfo(internal);
+  const isInterface = (cls: string) => {
+    const decl = classes.get(cls);
+    return decl ? decl.kind === "interface" || decl.kind === "annotation" : !!getKnownClassInfo(cls)?.isInterface;
+  };
+  const supertypes = (cls: string): string[] => {
+    const decl = classes.get(cls);
+    if (decl) return [decl.superClass, ...(decl.interfaces ?? [])].filter(s => s !== cls);
+    const info = getKnownClassInfo(cls);
+    return info ? [...(info.superClass ? [info.superClass] : []), ...info.interfaces] : [];
+  };
+  /** Whether `cls` or a supertype satisfies `test`, searching each class once. */
+  const inHierarchy = (cls: string, test: (c: string) => boolean): string | undefined => {
+    const seen = new Set<string>();
+    const queue = [cls];
+    while (queue.length > 0) {
+      const c = queue.shift()!;
+      if (seen.has(c)) continue;
+      seen.add(c);
+      if (test(c)) return c;
+      queue.push(...supertypes(c));
+    }
+    return undefined;
+  };
+  const hasField = (cls: string, name: string) => !!inHierarchy(cls, c => {
+    const decl = classes.get(c);
+    return decl ? decl.fields.some(f => f.name === name) : !!getKnownClassInfo(c)?.fields[name];
+  });
+  /** The member type `name` of `cls`, declared or inherited (JLS 8.5). */
+  const memberType = (cls: string, name: string): string | undefined => {
+    let found: string | undefined;
+    inHierarchy(cls, c => {
+      const decl = classes.get(c);
+      const member = decl
+        ? decl.nestedClasses.find(n => !n.isLocal && n.simpleName === name)?.name
+        : isClass(`${c}$${name}`) ? `${c}$${name}` : undefined;
+      found = member;
+      return member !== undefined;
+    });
+    return found;
+  };
+
+  /** The class a simple type name names in `scope` (JLS 6.5.5.1). */
+  const resolveSimple = (scope: Scope | undefined, name: string): string | undefined => {
+    for (let s = scope; s; s = s.parent) {
+      const local = s.types?.get(name) ?? (s.cls && memberType(s.cls.name, name));
+      if (local) return local;
+    }
+    const unit = unitTypes.get(name) ?? tops[0]?.importMap.get(name);
+    if (unit) return unit;
+    const imports = tops[0]?.packageImports ?? ["java/lang"];
+    const matches = new Set<string>();
+    for (const pkg of imports) {
+      // `import p.*` imports p's classes, `import T.*` T's member types.
+      const candidate = isClass(pkg) ? memberType(pkg, name) : `${pkg}/${name}`;
+      if (candidate && isClass(candidate)) matches.add(candidate);
+    }
+    if (matches.size > 1) throw new Error(`Ambiguous class name '${name}': found in ${[...matches].join(" and ")}`);
+    return matches.values().next().value;
+  };
+
+  /** The class a qualified name `a.b.C` names (JLS 6.5.5.2): a type and its member types, or a package and a class in it. */
+  const resolveQualified = (scope: Scope | undefined, name: string): string | undefined => {
+    const segments = name.split(".");
+    let cls = resolveSimple(scope, segments[0]);
+    let i = 1;
+    if (cls === undefined) {
+      for (; i <= segments.length && cls === undefined; i++) {
+        const candidate = segments.slice(0, i).join("/");
+        if (i > 1 && isClass(candidate)) cls = candidate;
+      }
+      i--;
+      if (cls === undefined) return undefined;
+    }
+    for (; i < segments.length; i++) {
+      const member = memberType(cls, segments[i]);
+      if (!member) return undefined;
+      cls = member;
+    }
+    return cls;
+  };
+
+  const resolveClassName = (scope: Scope | undefined, name: string): string => {
+    if (name.includes("/") || classes.has(name)) return name;
+    const resolved = name.includes(".") ? resolveQualified(scope, name) : resolveSimple(scope, name);
+    if (resolved === undefined) throw new Error(`Cannot find symbol: class ${name}`);
+    return resolved;
+  };
+
+  function resolveType<T extends Type>(scope: Scope | undefined, t: T): T;
+  function resolveType(scope: Scope | undefined, t: Type): Type {
+    if (typeof t !== "object") return t;
+    if ("array" in t) return { array: resolveType(scope, t.array) };
+    const className = resolveClassName(scope, t.className);
+    if (className === "java/lang/String" && !t.typeArgs && !t.typeVar) return "String";
+    if (!t.typeArgs) return { ...t, className };
+    return { ...t, className, typeArgs: t.typeArgs.map(a => resolveTypeArg(scope, a)) };
+  }
+  const resolveTypeArg = (scope: Scope | undefined, a: TypeArg): TypeArg =>
+    typeof a === "object" && "wildcard" in a ? (a.bound ? { ...a, bound: resolveType(scope, a.bound) } : a) : resolveType(scope, a);
+  const resolveClassType = (scope: Scope | undefined, t: ClassType): ClassType => {
+    const r: Type = resolveType(scope, t as Type);
+    return r === "String" ? { className: "java/lang/String" } : r as ClassType;
+  };
+
+  // Declarations (JLS 8.1–8.10, 9.1): a class's supertypes are resolved in the scope around it,
+  // and its members' types in its own body, where its member types and inherited ones are in scope.
+
+  const enter = (decl: ClassDecl, outer: Scope | undefined): void => {
+    classes.set(decl.name, decl);
+    order.push(decl);
+    const own: Scope = { parent: outer, cls: decl };
+    // A class's own type parameters are in scope in its header.
+    for (const p of decl.typeParams ?? []) p.bounds = p.bounds.map(b => resolveType(own, b));
+    if (decl.superType) decl.superType = resolveClassType(outer, decl.superType);
+    decl.superClass = decl.superType?.className ?? resolveClassName(outer, decl.superClass);
+    if (decl.interfaceTypes) decl.interfaceTypes = decl.interfaceTypes.map(t => resolveClassType(outer, t));
+    decl.interfaces = (decl.interfaces ?? []).map(i => resolveClassName(outer, i));
+    // An anonymous class `new I() {...}` of an interface I extends Object and implements I (JLS 15.9.5).
+    if (decl.simpleName === "" && decl.kind === "class" && isInterface(decl.superClass)) {
+      decl.interfaces = [decl.superClass];
+      decl.superClass = OBJECT;
+    }
+    decl.permittedSubclasses = decl.permittedSubclasses?.map(p => resolveClassName(own, p));
+    for (const nested of decl.nestedClasses) if (!nested.isLocal) enter(nested, own);
+  };
+
+  const enterMembers = (decl: ClassDecl, outer: Scope | undefined): void => {
+    const own: Scope = { parent: outer, cls: decl };
+    for (const f of decl.fields) f.type = resolveType(own, f.type);
+    for (const c of decl.recordComponents ?? []) c.type = resolveType(own, c.type);
+    for (const m of decl.methods) {
+      for (const p of m.typeParams ?? []) p.bounds = p.bounds.map(b => resolveType(own, b));
+      m.returnType = resolveType(own, m.returnType);
+      for (const p of m.params) p.type = resolveType(own, p.type);
+      m.throwsTypes = m.throwsTypes?.map(t => resolveClassName(own, t));
+    }
+    for (const nested of decl.nestedClasses) if (!nested.isLocal) enterMembers(nested, own);
+  };
+
+  // Bodies (JLS 6.3): locals are in scope from their declaration to the end of their block.
+
+  const bodies = (decl: ClassDecl, outer: Scope | undefined, outerFrame: Frame | undefined): void => {
+    const own: Scope = { parent: outer, cls: decl };
+    const frame = (): Frame => ({ cls: decl, parent: outerFrame });
+    for (const init of decl.initializers) {
+      if ("body" in init) block(init.body, own, frame());
+      else if (init.initializer) expr(init.initializer, own, frame());
+    }
+    for (const m of decl.methods) method(m, own, frame());
+    for (const nested of decl.nestedClasses) if (!nested.isLocal) bodies(nested, own, undefined);
+  };
+
+  /** A local variable is not redeclared where another one of its name is in scope, up to the class around it (JLS 6.4). */
+  const checkFresh = (scope: Scope, name: string): void => {
+    for (let s: Scope | undefined = scope; s && !s.cls; s = s.parent) {
+      if (s.vars?.has(name)) throw new Error(`Variable '${name}' is already defined in the scope`);
+    }
+  };
+
+  const declare = (scope: Scope, name: string, sym: LocalSym): LocalSym => {
+    checkFresh(scope, name);
+    (scope.vars ??= new Map()).set(name, sym);
+    return sym;
+  };
+
+  /** Declare the variable `node` declares; `type` is resolved already. */
+  const newSym = (scope: Scope, frame: Frame, node: object, name: string, type: Type | undefined, isFinal: boolean, init?: Expr): LocalSym => {
+    const sym: LocalSym = { name, ...(type !== undefined ? { type } : {}), isFinal, ...(init ? { init } : {}), frame };
+    symOf.set(node, sym);
+    return declare(scope, name, sym);
+  };
+
+  const method = (m: MethodDecl, classScope: Scope, frame: Frame): void => {
+    const scope: Scope = { parent: classScope };
+    for (const p of m.params) param(p, scope, frame);
+    block(m.body, scope, frame);
+  };
+
+  const param = (p: ParamDecl, scope: Scope, frame: Frame): void => {
+    newSym(scope, frame, p, p.name, p.type, !!p.isFinal);
+  };
+
+  /** Record that `sym` is used where `frame` is, capturing it into each lambda and class between. */
+  const use = (sym: LocalSym, frame: Frame): void => {
+    for (let f: Frame | undefined = frame; f && f !== sym.frame; f = f.parent) {
+      if (f.guard) {
+        mustBeEffectivelyFinal.push({ sym, reason: "a guard" });
+        continue;
+      }
+      const captor = f.lambda ?? (f.parent?.cls !== f.cls ? f.cls : undefined);
+      if (!captor) continue;
+      const list = capturesOf.get(captor) ?? [];
+      if (!list.includes(sym)) list.push(sym);
+      capturesOf.set(captor, list);
+      mustBeEffectivelyFinal.push({ sym, reason: f.lambda ? "a lambda expression" : "an inner class" });
+    }
+  };
+
+  /** Bind a simple name in an expression (JLS 6.5.6.1): a local in scope, else a field of a class around it, else a type. */
+  const name = (e: Expr & { kind: "ident" }, scope: Scope, frame: Frame): void => {
+    for (let s: Scope | undefined = scope; s; s = s.parent) {
+      const sym = s.vars?.get(e.name);
+      if (sym) {
+        symOf.set(e, sym);
+        use(sym, frame);
+        return;
+      }
+      if (s.cls && hasField(s.cls.name, e.name)) return;
+    }
+    const type = resolveSimple(scope, e.name);
+    if (type) typeNameOf.set(e, type);
+  };
+
+  /** A field access whose qualifier names a type or package may name a type itself (JLS 6.5.2). */
+  const qualifiedName = (e: Expr & { kind: "fieldAccess" }, scope: Scope, frame: Frame): void => {
+    expr(e.object, scope, frame);
+    const owner = typeNameOf.get(e.object);
+    if (owner) {
+      if (hasField(owner, e.field)) return;
+      const member = memberType(owner, e.field);
+      if (member) typeNameOf.set(e, member);
+      return;
+    }
+    // A package name: `java.util` in `java.util.List`.
+    const path = packagePath(e);
+    if (path && isClass(path)) typeNameOf.set(e, path);
+  };
+
+  const packagePath = (e: Expr): string | undefined => {
+    if (e.kind === "ident") return symOf.has(e) ? undefined : e.name;
+    if (e.kind !== "fieldAccess") return undefined;
+    const left = packagePath(e.object);
+    return left === undefined || typeNameOf.has(e.object) ? undefined : `${left}/${e.field}`;
+  };
+
+  type Bindings = { whenTrue: LocalSym[]; whenFalse: LocalSym[] };
+  const NONE: Bindings = { whenTrue: [], whenFalse: [] };
+
+  const withVars = (scope: Scope, vars: LocalSym[]): Scope => {
+    if (vars.length === 0) return scope;
+    const s: Scope = { parent: scope };
+    for (const v of vars) declare(s, v.name, v);
+    return s;
+  };
+
+  /** Declare the variables of `p`, resolving its types; they are in scope where the pattern matches. */
+  const pattern = (p: Pattern, scope: Scope, frame: Frame, out: LocalSym[]): void => {
+    if (p.kind === "record") {
+      p.type = resolveClassType(scope, p.type);
+      for (const c of p.components) pattern(c, scope, frame, out);
+      return;
+    }
+    if (p.type) p.type = resolveType(scope, p.type);
+    if (p.name === undefined) return;
+    const sym: LocalSym = { name: p.name, ...(p.type ? { type: p.type } : {}), isFinal: !!p.isFinal, frame };
+    symOf.set(p, sym);
+    for (const v of out) if (v.name === p.name) throw new Error(`Variable '${p.name}' is already defined in the scope`);
+    out.push(sym);
+  };
+
+  const exprs = (es: (Expr | undefined)[], scope: Scope, frame: Frame) => { for (const e of es) if (e) expr(e, scope, frame); };
+
+  /** Bind `e`, returning the pattern variables it introduces when true and when false (JLS 6.3.1). */
+  const expr = (e: Expr, scope: Scope, frame: Frame): Bindings => {
+    switch (e.kind) {
+      case "ident": name(e, scope, frame); return NONE;
+      case "fieldAccess": qualifiedName(e, scope, frame); return NONE;
+      case "this": case "super":
+        if (e.qualifier) e.qualifier = resolveClassName(scope, e.qualifier);
+        return NONE;
+      case "typeRef": e.type = resolveType(scope, e.type); return NONE;
+      case "classLit": e.type = resolveType(scope, e.type); return NONE;
+      case "instanceof": {
+        expr(e.expr, scope, frame);
+        const vars: LocalSym[] = [];
+        pattern(e.pattern, scope, frame, vars);
+        for (const v of vars) checkFresh(scope, v.name);
+        return { whenTrue: vars, whenFalse: [] };
+      }
+      case "unary": {
+        const r = expr(e.operand, scope, frame);
+        return e.op === "!" ? { whenTrue: r.whenFalse, whenFalse: r.whenTrue } : NONE;
+      }
+      case "binary": {
+        if (e.op !== "&&" && e.op !== "||") break;
+        const and = e.op === "&&";
+        const l = expr(e.left, scope, frame);
+        const r = expr(e.right, withVars(scope, and ? l.whenTrue : l.whenFalse), frame);
+        const both = (a: LocalSym[], b: LocalSym[]) => {
+          for (const v of b) if (a.some(x => x.name === v.name)) throw new Error(`Variable '${v.name}' is already defined in the scope`);
+          return [...a, ...b];
+        };
+        return and ? { whenTrue: both(l.whenTrue, r.whenTrue), whenFalse: [] } : { whenTrue: [], whenFalse: both(l.whenFalse, r.whenFalse) };
+      }
+      case "ternary": {
+        const c = expr(e.cond, scope, frame);
+        expr(e.thenExpr, withVars(scope, c.whenTrue), frame);
+        expr(e.elseExpr, withVars(scope, c.whenFalse), frame);
+        return NONE;
+      }
+      case "assign": exprs([e.target, e.value], scope, frame); return NONE;
+      case "call":
+        if (e.typeArgs) e.typeArgs = e.typeArgs.map(a => resolveTypeArg(scope, a));
+        exprs([e.object, ...e.args], scope, frame);
+        return NONE;
+      case "ctorCall": exprs([e.outer, ...e.args], scope, frame); return NONE;
+      case "newExpr": {
+        exprs([e.outer], scope, frame);
+        // `outer.new C()` names a member class of the outer object's type, which the compiler resolves.
+        if (!e.outer) e.className = resolveClassName(scope, e.className);
+        if (e.typeArgs) e.typeArgs = e.typeArgs.map(a => resolveTypeArg(scope, a));
+        exprs(e.args, scope, frame);
+        if (e.body) {
+          if (!e.outer) e.body.superClass = e.className;
+          localClass(e.body, scope, frame);
+        }
+        return NONE;
+      }
+      case "cast": e.type = resolveType(scope, e.type); expr(e.expr, scope, frame); return NONE;
+      case "arrayAccess": exprs([e.array, e.index], scope, frame); return NONE;
+      case "newArray": e.type = resolveType(scope, e.type); exprs(e.dims, scope, frame); return NONE;
+      case "arrayInit": e.type = resolveType(scope, e.type); exprs(e.elements, scope, frame); return NONE;
+      case "switchExpr": expr(e.selector, scope, frame); cases(e.cases, scope, frame); return NONE;
+      case "lambda": {
+        const inner: Frame = { cls: frame.cls, lambda: e, parent: frame };
+        const s: Scope = { parent: scope };
+        for (const p of e.params) lambdaParam(p, s, inner);
+        if (e.bodyExpr) expr(e.bodyExpr, s, inner);
+        else block(e.bodyStmts ?? [], s, inner);
+        return NONE;
+      }
+      case "methodRef":
+        if (e.typeArgs) e.typeArgs = e.typeArgs.map(a => resolveTypeArg(scope, a));
+        expr(e.target, scope, frame);
+        return NONE;
+      default: return NONE;
+    }
+    exprs([e.left, e.right], scope, frame);
+    return NONE;
+  };
+
+  const lambdaParam = (p: LambdaParam, scope: Scope, frame: Frame): void => {
+    if (p.type) p.type = resolveType(scope, p.type);
+    newSym(scope, frame, p, p.name, p.type, false);
+  };
+
+  const cases = (cs: SwitchCase[], scope: Scope, frame: Frame): void => {
+    // The statement groups of a switch block share its scope (JLS 6.3).
+    const groups: Scope = { parent: scope };
+    for (const c of cs) {
+      const vars: LocalSym[] = [];
+      for (const l of c.labels) {
+        if (l.kind === "pattern") pattern(l.pattern, scope, frame, vars);
+        else if (l.kind === "constant") expr(l.expr, scope, frame);
+      }
+      if (vars.length > 0 && c.labels.length > 1) throw new Error("Pattern variables cannot be declared by a case label with several patterns");
+      let inCase = withVars(c.isGroup ? groups : scope, vars);
+      if (c.guard) inCase = withVars(inCase, expr(c.guard, inCase, { cls: frame.cls, guard: true, parent: frame }).whenTrue);
+      if (c.expr) expr(c.expr, inCase, frame);
+      if (c.stmts) {
+        if (c.isGroup && vars.length === 0) stmts(c.stmts, groups, frame);
+        else block(c.stmts, inCase, frame);
+      }
+    }
+  };
+
+  const localClass = (decl: ClassDecl, scope: Scope, frame: Frame): void => {
+    enter(decl, scope);
+    enterMembers(decl, scope);
+    bodies(decl, scope, frame);
+  };
+
+  const block = (ss: Stmt[], scope: Scope, frame: Frame): void => stmts(ss, { parent: scope }, frame);
+
+  /** Bind statements in `scope`, which the declarations among them add to. */
+  const stmts = (ss: Stmt[], scope: Scope, frame: Frame): void => {
+    for (const s of ss) scope = stmt(s, scope, frame);
+  };
+
+  /** Bind `s`, returning the scope after it, which may hold pattern variables its condition introduces (JLS 6.3.2). */
+  const stmt = (s: Stmt, scope: Scope, frame: Frame): Scope => {
+    switch (s.kind) {
+      case "varDecl":
+        if (s.type) s.type = resolveType(scope, s.type);
+        // A local is in scope in its own initializer, where it is not yet assigned (JLS 6.3, 16).
+        newSym(scope, frame, s, s.name, s.type, !!s.isFinal, s.init);
+        if (s.init) expr(s.init, scope, frame);
+        return scope;
+      case "localClass": {
+        if (scope.types?.has(s.decl.simpleName)) throw new Error(`Duplicate class: ${s.decl.simpleName}`);
+        (scope.types ??= new Map()).set(s.decl.simpleName, s.decl.name);
+        localClass(s.decl, scope, frame);
+        return scope;
+      }
+      case "exprStmt": case "throw": expr(s.expr, scope, frame); return scope;
+      case "return": if (s.value) expr(s.value, scope, frame); return scope;
+      case "yield": expr(s.value, scope, frame); return scope;
+      case "if": {
+        const c = expr(s.cond, scope, frame);
+        block(s.then, withVars(scope, c.whenTrue), frame);
+        block(s.else_ ?? [], withVars(scope, c.whenFalse), frame);
+        const thenCompletes = canCompleteNormally(s.then);
+        const elseCompletes = canCompleteNormally(s.else_ ?? []);
+        if (!thenCompletes && elseCompletes) return withVars(scope, c.whenFalse);
+        if (thenCompletes && !elseCompletes) return withVars(scope, c.whenTrue);
+        return scope;
+      }
+      case "while": {
+        const c = expr(s.cond, scope, frame);
+        block(s.body, withVars(scope, c.whenTrue), frame);
+        return breaksOut(s) ? scope : withVars(scope, c.whenFalse);
+      }
+      case "doWhile": {
+        block(s.body, scope, frame);
+        const c = expr(s.cond, scope, frame);
+        return breaksOut(s) ? scope : withVars(scope, c.whenFalse);
+      }
+      case "for": {
+        const inFor: Scope = { parent: scope };
+        stmts(s.init, inFor, frame);
+        const c = s.cond ? expr(s.cond, inFor, frame) : NONE;
+        const inBody = withVars(inFor, c.whenTrue);
+        block(s.body, inBody, frame);
+        exprs(s.update, inBody, frame);
+        return breaksOut(s) ? scope : withVars(scope, c.whenFalse);
+      }
+      case "forEach": {
+        expr(s.iterable, scope, frame);
+        const inLoop: Scope = { parent: scope };
+        if (s.varType) s.varType = resolveType(scope, s.varType);
+        newSym(inLoop, frame, s, s.varName, s.varType, !!s.isFinal);
+
+        block(s.body, inLoop, frame);
+        return scope;
+      }
+      case "assert": exprs([s.cond, s.message], scope, frame); return scope;
+      case "synchronized": expr(s.monitor, scope, frame); block(s.body, scope, frame); return scope;
+      case "switch": expr(s.selector, scope, frame); cases(s.cases, scope, frame); return scope;
+      case "tryCatch": {
+        const inTry: Scope = { parent: scope };
+        for (const r of s.resources) {
+          if (r.kind === "varDecl") stmt(r, inTry, frame);
+          else expr(r, inTry, frame);
+        }
+        block(s.tryBody, inTry, frame);
+        for (const c of s.catches) catchClause(c, scope, frame);
+        if (s.finallyBody) block(s.finallyBody, scope, frame);
+        return scope;
+      }
+      case "labeled": stmt(s.stmt, scope, frame); return scope;
+      case "block": block(s.stmts, scope, frame); return scope;
+      default: return scope;
+    }
+  };
+
+  const catchClause = (c: CatchClause, scope: Scope, frame: Frame): void => {
+    c.types = c.types.map(t => resolveClassName(scope, t));
+    const inCatch: Scope = { parent: scope };
+    // A multi-catch parameter is final (JLS 14.20).
+    newSym(inCatch, frame, c, c.varName, c.types.length === 1 ? { className: c.types[0] } : { className: "java/lang/Throwable" }, c.types.length > 1);
+    block(c.body, inCatch, frame);
+  };
+
+  for (const top of tops) enter(top, undefined);
+  // A sealed class without `permits` permits its direct subclasses in the compilation unit (JLS 8.1.6, 9.1.4).
+  for (const decl of order) {
+    if (!decl.isSealed || decl.permittedSubclasses) continue;
+    decl.permittedSubclasses = order.filter(d => d.superClass === decl.name || d.interfaces?.includes(decl.name)).map(d => d.name);
+    if (decl.permittedSubclasses.length === 0) throw new Error(`Sealed class ${decl.simpleName} must have subclasses`);
+  }
+  for (const top of tops) enterMembers(top, undefined);
+  for (const top of tops) bodies(top, undefined, undefined);
+  return order;
+}

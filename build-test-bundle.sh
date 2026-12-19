@@ -37,8 +37,7 @@ fi
 
 # Compile compact source files with 199xVM's web compiler
 for f in "${COMPACT_SOURCES[@]}"; do
-  classname=$(basename "$f" .java)
-  node compile-compact.mjs "$f" "$OUT_DIR/$classname.class"
+  node compile-compact.mjs "$f" "$OUT_DIR"
 done
 
 # Bundle

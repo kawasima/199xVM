@@ -1,0 +1,246 @@
+// lower.ts — Members the language gives a class without their being written (JLS 8.8.9, 8.9.2–3, 8.10.3–4, 14.10).
+//
+// Each is added as the declaration a programmer would write, so that the
+// passes after this one see no difference between them and written ones.
+
+import type { ClassDecl, Expr, FieldDecl, MethodDecl, ParamDecl, Stmt, Type, VarDecl } from "./ast.js";
+import { forEachNode, replaceNode, type Node } from "./tree.js";
+
+const ident = (name: string): Expr => ({ kind: "ident", name });
+const field = (name: string): Expr => ({ kind: "fieldAccess", object: { kind: "this" }, field: name });
+const qualified = (name: string): Expr =>
+  name.split(".").reduce<Expr | undefined>((object, part) => object ? { kind: "fieldAccess", object, field: part } : ident(part), undefined)!;
+const call = (object: Expr | undefined, method: string, args: Expr[]): Expr => ({ kind: "call", ...(object ? { object } : {}), method, args });
+const not = (operand: Expr): Expr => ({ kind: "unary", op: "!", operand });
+const and = (left: Expr, right: Expr): Expr => ({ kind: "binary", op: "&&", left, right });
+const assignField = (name: string, value: Expr): Stmt => ({ kind: "exprStmt", expr: { kind: "assign", target: field(name), value } });
+
+/** The creations of enum constants, the only instances an enum class has (JLS 8.9). */
+export const enumConstantCreations = new WeakSet<Expr>();
+
+/** The binary names of the classes `decls` declare, nested ones included, each before the ones it contains. */
+function allClasses(decls: ClassDecl[]): ClassDecl[] {
+  return decls.flatMap(d => [d, ...allClasses(d.nestedClasses)]);
+}
+
+/** Add the implicitly declared members to every class of a compilation unit. */
+export function lowerUnit(tops: ClassDecl[]): void {
+  for (const decl of allClasses(tops)) {
+    if (decl.kind === "record") lowerRecord(decl);
+    if (decl.kind === "enum") lowerEnum(decl);
+    if (decl.kind !== "interface" && decl.kind !== "annotation" && decl.simpleName !== ""
+      && !decl.methods.some(m => m.name === "<init>")) {
+      // The default constructor has the access of its class (JLS 8.8.9); an enum's is private (JLS 8.9.2).
+      decl.methods.unshift({ name: "<init>", returnType: "void", params: [], body: [], isStatic: false, ...accessOf(decl) });
+    }
+    if (decl.kind === "enum") lowerEnumConstructors(decl);
+  }
+  for (const top of tops) lowerStatements(top);
+}
+
+/** The access of a class as modifiers of its members: what a default or canonical constructor has (JLS 8.8.9, 8.10.4). */
+function accessOf(decl: ClassDecl): Pick<MethodDecl, "isPublic" | "isProtected" | "isPrivate"> {
+  return decl.access === "public" ? { isPublic: true } : decl.access === "protected" ? { isProtected: true }
+    : decl.access === "private" ? { isPrivate: true } : {};
+}
+
+/** A record's fields, canonical constructor, accessors, and equals, hashCode and toString (JLS 8.10.3). */
+function lowerRecord(decl: ClassDecl): void {
+  const components = decl.recordComponents ?? [];
+  const copy = (): ParamDecl[] => components.map(c => ({ name: c.name, type: c.type }));
+  const assignAll = (): Stmt[] => components.map(c => assignField(c.name, ident(c.name)));
+  decl.fields.unshift(...components.map((c): FieldDecl => ({ name: c.name, type: c.type, isStatic: false, isPrivate: true, isFinal: true })));
+  const sameParams = (m: MethodDecl) => m.params.length === components.length
+    && m.params.every((p, i) => JSON.stringify(p.type) === JSON.stringify(components[i].type));
+  const compact = decl.methods.find(m => m.isCompactConstructor);
+  if (compact) {
+    compact.params = copy();
+    compact.body.push(...assignAll());
+  } else if (!decl.methods.some(m => m.name === "<init>" && sameParams(m))) {
+    decl.methods.unshift({ name: "<init>", returnType: "void", params: copy(), body: assignAll(), isStatic: false, ...accessOf(decl) });
+  }
+  for (const c of components) {
+    if (decl.methods.some(m => m.name === c.name && m.params.length === 0)) continue;
+    decl.methods.push({ name: c.name, returnType: c.type, params: [], body: [{ kind: "return", value: field(c.name) }], isStatic: false, isPublic: true });
+  }
+  const declares = (name: string, params: number) => decl.methods.some(m => m.name === name && m.params.length === params && !m.isStatic);
+  const OBJECT: Type = { className: "java/lang/Object" };
+  if (!declares("toString", 0)) {
+    // `R[x=1, y=2]`, as java.lang.runtime.ObjectMethods writes it.
+    let value: Expr = { kind: "stringLit", value: `${decl.simpleName}[` };
+    components.forEach((c, i) => {
+      value = { kind: "binary", op: "+", left: value, right: { kind: "stringLit", value: `${i > 0 ? ", " : ""}${c.name}=` } };
+      value = { kind: "binary", op: "+", left: value, right: field(c.name) };
+    });
+    value = { kind: "binary", op: "+", left: value, right: { kind: "stringLit", value: "]" } };
+    decl.methods.push({ name: "toString", returnType: { className: "java.lang.String" }, params: [], body: [{ kind: "return", value }], isStatic: false, isPublic: true });
+  }
+  if (!declares("hashCode", 0)) {
+    // 31 * h + the hash code of each component, in order, as ObjectMethods computes it.
+    let value: Expr = { kind: "intLit", value: 0 };
+    for (const c of components) {
+      const hash = call(qualified(wrapperOf(c.type) ?? "java.util.Objects"), "hashCode", [field(c.name)]);
+      value = { kind: "binary", op: "+", left: { kind: "binary", op: "*", left: { kind: "intLit", value: 31 }, right: value }, right: hash };
+    }
+    decl.methods.push({ name: "hashCode", returnType: "int", params: [], body: [{ kind: "return", value }], isStatic: false, isPublic: true });
+  }
+  if (!declares("equals", 1)) {
+    // Components compare by ==, by Float.compare or Double.compare, or by Objects.equals.
+    const other = (name: string): Expr => ({ kind: "fieldAccess", object: ident("$that"), field: name });
+    let value: Expr = { kind: "instanceof", expr: ident("$o"), pattern: { kind: "type", type: { className: decl.name }, name: "$that" } };
+    for (const c of components) {
+      const wrapper = wrapperOf(c.type);
+      const same: Expr = c.type === "float" || c.type === "double"
+        ? { kind: "binary", op: "==", left: call(qualified(wrapper!), "compare", [field(c.name), other(c.name)]), right: { kind: "intLit", value: 0 } }
+        : wrapper
+          ? { kind: "binary", op: "==", left: field(c.name), right: other(c.name) }
+          : call(qualified("java.util.Objects"), "equals", [field(c.name), other(c.name)]);
+      value = and(value, same);
+    }
+    decl.methods.push({
+      name: "equals", returnType: "boolean", params: [{ name: "$o", type: OBJECT }],
+      body: [{ kind: "return", value: { kind: "binary", op: "||", left: { kind: "binary", op: "==", left: { kind: "this" }, right: ident("$o") }, right: value } }],
+      isStatic: false, isPublic: true,
+    });
+  }
+}
+
+function wrapperOf(t: Type): string | undefined {
+  const wrappers: Record<string, string> = {
+    int: "Integer", long: "Long", short: "Short", byte: "Byte", char: "Character", float: "Float", double: "Double", boolean: "Boolean",
+  };
+  return typeof t === "string" && wrappers[t] ? `java.lang.${wrappers[t]}` : undefined;
+}
+
+/** An enum's `$VALUES`, `values()` and `valueOf(String)` (JLS 8.9.3). */
+function lowerEnum(decl: ClassDecl): void {
+  const self: Type = { className: decl.name };
+  const array: Type = { array: self };
+  const constants = decl.fields.filter(f => f.isEnumConstant);
+  const values: FieldDecl = {
+    name: "$VALUES", type: array, isStatic: true, isPrivate: true, isFinal: true, isSynthetic: true,
+    initializer: { kind: "arrayInit", type: { array: self }, elements: constants.map(c => ident(c.name)) },
+  };
+  decl.fields.push(values);
+  decl.initializers.splice(decl.initializers.indexOf(constants[constants.length - 1]) + 1, 0, values);
+  decl.methods.push(
+    {
+      name: "values", returnType: array, params: [], isStatic: true, isPublic: true,
+      body: [{ kind: "return", value: { kind: "cast", type: array, expr: call(ident("$VALUES"), "clone", []) } }],
+    },
+    {
+      name: "valueOf", returnType: self, params: [{ name: "name", type: { className: "java.lang.String" } }], isStatic: true, isPublic: true,
+      body: [{
+        kind: "return",
+        value: { kind: "cast", type: self, expr: call(qualified("java.lang.Enum"), "valueOf", [{ kind: "classLit", type: self }, ident("name")]) },
+      }],
+    },
+  );
+}
+
+/**
+ * An enum constant passes its name and ordinal to java.lang.Enum's
+ * constructor through every constructor of the enum, ahead of its own arguments.
+ */
+function lowerEnumConstructors(decl: ClassDecl): void {
+  const name = "$enum$name";
+  const ordinal = "$enum$ordinal";
+  for (const m of decl.methods) {
+    if (m.name !== "<init>") continue;
+    m.isPrivate = true;
+    m.params.unshift({ name, type: { className: "java.lang.String" } }, { name: ordinal, type: "int" });
+    const first = m.body.find(s => s.kind === "exprStmt" && s.expr.kind === "ctorCall");
+    const ctorCall = first?.kind === "exprStmt" && first.expr.kind === "ctorCall" ? first.expr : undefined;
+    if (ctorCall?.isSuper) throw new Error("An enum constructor cannot invoke a superclass constructor");
+    if (ctorCall) ctorCall.args.unshift(ident(name), ident(ordinal));
+    else m.body.unshift({ kind: "exprStmt", expr: { kind: "ctorCall", isSuper: true, args: [ident(name), ident(ordinal)] } });
+  }
+  decl.fields.filter(f => f.isEnumConstant).forEach((f, i) => {
+    const init = f.initializer as Expr & { kind: "newExpr" };
+    enumConstantCreations.add(init);
+    init.args.unshift({ kind: "stringLit", value: f.name }, { kind: "intLit", value: i });
+  });
+}
+
+/**
+ * The statements a class's code means by `assert` (JLS 14.10) and by
+ * try-with-resources (JLS 14.20.3), written as the statements they stand for.
+ * An assertion is checked unless the top-level class's assertion status
+ * disables it, which `$assertionsDisabled` records once.
+ */
+function lowerStatements(top: ClassDecl): void {
+  for (const decl of allClasses([top])) {
+    let asserts = false;
+    const rewrite = (n: Node) => forEachNode(n, s => {
+      if (s.kind === "tryCatch" && s.resources.length > 0) {
+        replaceNode(s, tryWithResources(s));
+      } else if (s.kind === "assert") {
+        asserts = true;
+        const error: Expr = { kind: "newExpr", className: "java.lang.AssertionError", args: s.message ? [s.message] : [] };
+        replaceNode(s, { kind: "if", cond: and(not(ident("$assertionsDisabled")), not(s.cond)), then: [{ kind: "throw", expr: error }] });
+      }
+    });
+    for (const m of decl.methods) m.body.forEach(rewrite);
+    for (const init of decl.initializers) {
+      if ("body" in init) init.body.forEach(rewrite);
+      else if (init.initializer) rewrite(init.initializer);
+    }
+    if (!asserts) continue;
+    const disabled: FieldDecl = {
+      name: "$assertionsDisabled", type: "boolean", isStatic: true, isFinal: true, isSynthetic: true,
+      ...(decl.kind === "interface" ? { isPublic: true } : {}),
+      initializer: not(call({ kind: "classLit", type: { className: top.name } }, "desiredAssertionStatus", [])),
+    };
+    decl.fields.push(disabled);
+    decl.initializers.unshift(disabled);
+  }
+}
+
+const THROWABLE: Type = { className: "java.lang.Throwable" };
+const notNull = (e: Expr): Expr => ({ kind: "binary", op: "!=", left: e, right: { kind: "nullLit" } });
+const exprStmt = (expr: Expr): Stmt => ({ kind: "exprStmt", expr });
+let resourceCount = 0;
+
+/**
+ * A try-with-resources statement: its resources, each closed after the
+ * statements that follow it, in a try statement with its catch clauses and
+ * finally block (JLS 14.20.3.2). Names with `#` are ones no source can use.
+ */
+function tryWithResources(s: Stmt & { kind: "tryCatch" }): Stmt {
+  const body = s.resources.reduceRight<Stmt[]>((inner, resource) => [closing(resource, inner)], s.tryBody);
+  return s.catches.length > 0 || s.finallyBody
+    ? { kind: "tryCatch", resources: [], tryBody: body, catches: s.catches, ...(s.finallyBody ? { finallyBody: s.finallyBody } : {}) }
+    : body[0];
+}
+
+/**
+ * A resource, implicitly final, and `body`, after which the resource is
+ * closed unless it is null; an exception closing it is suppressed by the one
+ * `body` threw (JLS 14.20.3.1).
+ */
+function closing(resource: VarDecl | Expr, body: Stmt[]): Stmt {
+  const n = resourceCount++;
+  const decl: VarDecl = resource.kind === "varDecl" ? { ...resource, isFinal: true } : { kind: "varDecl", name: `#resource${n}`, init: resource, isFinal: true };
+  const primary = `#primary${n}`;
+  const thrown = `#t${n}`;
+  const suppressed = `#s${n}`;
+  const close = exprStmt(call(ident(decl.name), "close", []));
+  return { kind: "block", stmts: [
+    decl,
+    { kind: "varDecl", name: primary, type: THROWABLE, init: { kind: "nullLit" } },
+    {
+      kind: "tryCatch", resources: [], tryBody: body,
+      catches: [{ types: ["java.lang.Throwable"], varName: thrown, body: [
+        exprStmt({ kind: "assign", target: ident(primary), value: ident(thrown) }),
+        { kind: "throw", expr: ident(thrown) },
+      ] }],
+      finallyBody: [{ kind: "if", cond: notNull(ident(decl.name)), then: [{
+        kind: "if", cond: notNull(ident(primary)),
+        then: [{ kind: "tryCatch", resources: [], tryBody: [close], catches: [{ types: ["java.lang.Throwable"], varName: suppressed, body: [
+          exprStmt(call(ident(primary), "addSuppressed", [ident(suppressed)])),
+        ] }] }],
+        else_: [close],
+      }] }],
+    },
+  ] };
+}

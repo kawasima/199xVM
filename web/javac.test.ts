@@ -14,7 +14,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import initJvm, { run_static } from "../jvm-core/pkg/jvm_core.js";
-import { lex, parseAll, compile as compileSource, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInfo, resetMethodRegistry } from "./javac.js";
+import { lex, parseAll, bindUnit, compile as compileSource, compileToClassFiles, TokenKind, parseClassMeta, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInfo, resetMethodRegistry } from "./javac.js";
 import type { KnownClassInfo, MethodSig } from "./javac/method-registry.js";
 
 // Pre-load shim method registry so compiler tests work without bundle.bin being
@@ -90,6 +90,13 @@ const RAOH_TEST_REGISTRY: Record<string, MethodSig> = {
 // Helper: parse single class (convenience wrapper)
 function parse(tokens: ReturnType<typeof lex>) {
   return parseAll(tokens)[0];
+}
+
+/** The first class of a compilation unit, with its names resolved (JLS 6.5). */
+function parseBound(tokens: ReturnType<typeof lex>) {
+  const tops = parseAll(tokens);
+  bindUnit(tops);
+  return tops[0];
 }
 
 // ---------------------------------------------------------------------------
@@ -446,20 +453,10 @@ world
     assert.equal(tokens[6].kind, TokenKind.KwThrows);
   });
 
-  test("module and sealed-related keywords are tokenized", () => {
+  test("contextual keywords are identifiers and non-sealed is a keyword", () => {
+    // Contextual keywords are identifiers to the lexer (JLS 3.9); `non-sealed` is a keyword.
     const tokens = lex("module open requires transitive exports opens to uses provides with sealed permits non-sealed");
-    assert.equal(tokens[0].kind, TokenKind.KwModule);
-    assert.equal(tokens[1].kind, TokenKind.KwOpen);
-    assert.equal(tokens[2].kind, TokenKind.KwRequires);
-    assert.equal(tokens[3].kind, TokenKind.KwTransitive);
-    assert.equal(tokens[4].kind, TokenKind.KwExports);
-    assert.equal(tokens[5].kind, TokenKind.KwOpens);
-    assert.equal(tokens[6].kind, TokenKind.KwTo);
-    assert.equal(tokens[7].kind, TokenKind.KwUses);
-    assert.equal(tokens[8].kind, TokenKind.KwProvides);
-    assert.equal(tokens[9].kind, TokenKind.KwWith);
-    assert.equal(tokens[10].kind, TokenKind.KwSealed);
-    assert.equal(tokens[11].kind, TokenKind.KwPermits);
+    for (const t of tokens.slice(0, 12)) assert.equal(t.kind, TokenKind.Ident);
     assert.equal(tokens[12].kind, TokenKind.KwNonSealed);
   });
 
@@ -636,7 +633,7 @@ describe("Parser", () => {
     const m = cls.methods[0];
     assert.equal(m.name, "run");
     assert.equal(m.isStatic, true);
-    assert.equal(m.returnType, "String");
+    assert.deepEqual(m.returnType, { className: "String" });
     assert.equal(m.body.length, 1);
     assert.equal(m.body[0].kind, "return");
   });
@@ -771,7 +768,7 @@ describe("Parser", () => {
   test("extends clause resolves imported JDK type", () => {
     const src = `import java.util.concurrent.RecursiveTask;
     public class Child extends RecursiveTask {}`;
-    const cls = parse(lex(src));
+    const cls = parseBound(lex(src));
     assert.equal(cls.superClass, "java/util/concurrent/RecursiveTask");
   });
 
@@ -948,7 +945,7 @@ describe("Parser", () => {
       }
     }`;
     const cls = parse(lex(src));
-    assert.equal(cls.isRecord, true);
+    assert.equal(cls.kind, "record");
   });
 
   test("instanceof with record pattern parses", () => {
@@ -961,7 +958,7 @@ describe("Parser", () => {
       }
     }`;
     const cls = parse(lex(src));
-    assert.equal(cls.isRecord, true);
+    assert.equal(cls.kind, "record");
   });
 
   test("interface declaration parses", () => {
@@ -970,7 +967,7 @@ describe("Parser", () => {
       default String label() { return name(); }
       static String kind() { return "iface"; }
     }`;
-    const cls = parse(lex(src));
+    const cls = parseBound(lex(src));
     assert.equal(cls.kind, "interface");
     assert.ok((cls.interfaces ?? []).includes("java/io/Serializable"));
     assert.ok(cls.methods.some(m => m.name === "name" && m.isAbstract));
@@ -1009,7 +1006,7 @@ describe("Parser", () => {
       T value;
       public T get() { return value; }
     }`;
-    const cls = parse(lex(src));
+    const cls = parseBound(lex(src));
     assert.equal(cls.name, "Box");
     assert.ok((cls.interfaces ?? []).includes("java/io/Serializable"));
   });
@@ -1047,7 +1044,7 @@ describe("Parser", () => {
     const src = `public class ThrowsDecl {
       public static void run() throws java.io.IOException {}
     }`;
-    const cls = parse(lex(src));
+    const cls = parseBound(lex(src));
     const run = cls.methods.find(m => m.name === "run");
     assert.ok(run);
     assert.deepEqual(run.throwsTypes, ["java/io/IOException"]);
@@ -1062,10 +1059,10 @@ describe("Parser", () => {
     assert.equal(cls.methods.length, 1);
     assert.equal(cls.methods[0].name, "run");
   });
-  test("compact source file: main() is implicitly static", () => {
+  test("compact source file: main() is an instance method of the implicit class", () => {
     const classes = parseAll(lex(`void main() { System.out.println("hi"); }`), "Main");
     assert.equal(classes[0].methods[0].name, "main");
-    assert.equal(classes[0].methods[0].isStatic, true);
+    assert.equal(classes[0].methods[0].isStatic, false);
   });
   test("compact source file: top-level field and method", () => {
     const classes = parseAll(lex(`static int x = 42;\nint getX() { return x; }`), "Foo");
@@ -1078,14 +1075,12 @@ describe("Parser", () => {
   test("compact source file: record before void main() is treated as compact source", () => {
     const src = `record Email(String value) {}\nrecord Age(int value) {}\nvoid main() { var e = new Email("x"); }`;
     const classes = parseAll(lex(src), "Main");
-    // Should produce Email class, Age class, and implicit Main class
-    assert.ok(classes.length >= 3, `expected ≥3 classes, got ${classes.length}`);
-    const names = classes.map(c => c.name);
-    assert.ok(names.includes("Email"), "Email class missing");
-    assert.ok(names.includes("Age"), "Age class missing");
-    assert.ok(names.includes("Main"), "Main implicit class missing");
-    const main = classes.find(c => c.name === "Main");
-    assert.equal(main?.isImplicit, true);
+    // The records are member classes of the implicit class (JEP 512).
+    assert.equal(classes.length, 1);
+    const main = classes[0];
+    assert.equal(main.name, "Main");
+    assert.equal(main.isImplicit, true);
+    assert.deepEqual(main.nestedClasses.map(c => c.name), ["Main$Email", "Main$Age"]);
   });
   test("compact source file: enum alone (no void main) is explicit class", () => {
     const src = `public enum Color { RED, GREEN, BLUE; }`;
@@ -1186,9 +1181,8 @@ describe("Parser", () => {
       /abstract.*final/i);
   });
 
-  test("sealed class without permits is rejected", () => {
-    assert.throws(() => parse(lex(`public sealed class X { }`)),
-      /sealed.*permits/i);
+  test("sealed class without permits or subclasses is rejected", () => {
+    assert.throws(() => compile(`public sealed class X { }`), /sealed class X must have subclasses/i);
   });
 
   test("volatile on method is rejected", () => {
@@ -1264,7 +1258,7 @@ describe("Parser", () => {
   test("protected field modifier is tracked", () => {
     const cls = parse(lex(`public class Foo { protected int x = 1; }`));
     assert.equal(cls.fields[0].isProtected, true);
-    assert.equal(cls.fields[0].isPrivate, false);
+    assert.ok(!cls.fields[0].isPrivate);
   });
 
   test("abstract on record is rejected", () => {
@@ -1560,22 +1554,18 @@ describe("Code generator", () => {
     assert.equal(readClassName(bytes), "WithPackage");
   });
 
-  test("wildcard import resolves unqualified static call to imported class", () => {
+  test("a type-import-on-demand does not import static methods (JLS 7.5.2)", () => {
     setMethodRegistry(RAOH_TEST_REGISTRY);
     setClassInfo(RAOH_TEST_CLASS_INFO);
     try {
-      const bytes = compile(`
+      assert.throws(() => compile(`
         import net.unit8.raoh.ObjectDecoders.*;
         public class Hello {
           public static String run() {
             return string().decode("abc");
           }
         }
-      `);
-      assertValidClassFile(bytes);
-      const text = new TextDecoder().decode(bytes);
-      assert.ok(text.includes("ObjectDecoders"), "wildcard class in constant pool");
-      assert.ok(text.includes("string"), "method name in constant pool");
+      `), /Cannot find symbol: method Hello\.string\(\)/);
     } finally { resetMethodRegistry(); reloadShimRegistry(); }
   });
 
@@ -1611,8 +1601,7 @@ describe("Code generator", () => {
           }
         }
       `),
-      (e: Error) => /Cannot find symbol: method DateTimeFormatter\.ofPattern/.test(e.message)
-        && !e.message.includes("java.lang.DateTimeFormatter"),
+      (e: Error) => /Cannot find symbol: variable DateTimeFormatter/.test(e.message),
     );
   });
 
@@ -1700,14 +1689,13 @@ describe("Code generator", () => {
     assert.ok(run, "run method exists");
   });
 
-  test("compact source file: main() emitted as ACC_STATIC", () => {
+  test("compact source file: main() is emitted as a package-access instance method", () => {
     const bytes = compile(`void main() { System.out.println("hello"); }`, "__implicit__");
     assertValidClassFile(bytes);
     const info = parseClassFile(bytes);
     const mainFlags = info.methodFlags.get("main");
     assert.ok(mainFlags !== undefined, "main method exists");
-    assert.ok((mainFlags! & 0x0008) !== 0, "ACC_STATIC set on main");
-    assert.ok((mainFlags! & 0x0001) !== 0, "ACC_PUBLIC set on main");
+    assert.equal(mainFlags! & 0x0009, 0, "main is neither static nor public");
   });
 
   test("enum class emits $VALUES field", () => {
@@ -1841,8 +1829,7 @@ public class VarInfer {
     assert.equal(decls.length, 1);
     assert.equal(decls[0].name, "R");
     const init = decls[0].methods.find(m => m.name === "<init>");
-    assert.ok(init, "<init> method present");
-    assert.equal(init!.params.length, 2, "canonical constructor has 2 params");
+    assert.ok(init?.isCompactConstructor, "compact constructor present");
   });
 
   test("compact canonical constructor compiles", () => {
@@ -2196,7 +2183,7 @@ public class VarInfer {
         missing(1);
         return "ng";
       }
-    }`), /Cannot resolve unqualified method call/);
+    }`), /Cannot find symbol: method BadUnqualifiedCall\.missing/);
   });
 
   test("compiles switch statement with int labels", () => {
@@ -2393,7 +2380,7 @@ public class VarInfer {
           default -> "c";
         };
       }
-    }`), /dominated switch label pattern/);
+    }`), /switch label is dominated by a preceding pattern label/);
   });
 
   test("switch expression with exhaustive boolean labels compiles without default", () => {
@@ -3232,24 +3219,24 @@ describe("Runtime (WASM)", () => {
     assert.equal(result, "13:28");
   });
 
-  test("assert false throws AssertionError", async () => {
+  test("assert is not checked while assertions are disabled, as they are by default", async () => {
     const result = await runSnippet(`public class AssertRun {
       public static String run() {
         assert false : "boom";
         return "ng";
       }
     }`, "AssertRun");
-    assert.match(result, /^ERROR: Exception: java\/lang\/AssertionError:/);
+    assert.equal(result, "ng");
   });
 
-  test("assert primitive message is boxed", async () => {
+  test("assert with a primitive message compiles, its message boxed", async () => {
     const result = await runSnippet(`public class AssertPrimitiveMsgRun {
       public static String run() {
         assert false : 1;
         return "ng";
       }
     }`, "AssertPrimitiveMsgRun");
-    assert.match(result, /^ERROR: Exception: java\/lang\/AssertionError:/);
+    assert.equal(result, "ng");
   });
 
   test("synchronized block executes", async () => {
@@ -3522,7 +3509,7 @@ describe("Parser – new syntax", () => {
     assert.equal(body[0].kind, "tryCatch");
     const tc = body[0] as any;
     assert.equal(tc.catches.length, 1);
-    assert.equal(tc.catches[0].exType, "Exception");
+    assert.deepEqual(tc.catches[0].types, ["Exception"]);
     assert.equal(tc.catches[0].varName, "e");
   });
 
@@ -3590,58 +3577,20 @@ describe("Parser – new syntax", () => {
     assert.throws(() => parse(lex(src)));
   });
 
-  test("try-with-resources parses and lowers", () => {
+  test("try-with-resources parses its resources", () => {
     const src = `public class TwrStmt {
-      int closed;
-      public void close() { closed = closed + 1; }
+      static class Res implements AutoCloseable { public void close() {} }
       public static String run() {
-        try (TwrStmt r = new TwrStmt()) {
+        try (Res a = new Res(); Res b = a) {
           int x = 1;
         }
         return "ok";
       }
     }`;
     const cls = parse(lex(src));
-    const body = cls.methods.find(m => m.name === "run")!.body;
-    assert.equal(body[0].kind, "tryCatch");
-    const tc = body[0] as any;
-    assert.equal(tc.tryBody[0].kind, "block");
-    assert.equal(tc.tryBody[0].stmts[0].kind, "varDecl");
-  });
-
-  test("try-with-resources lowering includes catch/rethrow close path", () => {
-    const src = `public class TwrStmtTwo {
-      static class Res {
-        Res(boolean fail) {}
-        void close() {}
-      }
-      public static String run() {
-        try (Res a = new Res(false); Res b = new Res(true)) {
-          return "ok";
-        }
-      }
-    }`;
-    const cls = parse(lex(src));
-    const body = cls.methods.find(m => m.name === "run")!.body;
-    const outer = body[0] as any;
-    assert.equal(outer.kind, "tryCatch");
-    const firstBlock = outer.tryBody[0];
-    assert.equal(firstBlock.kind, "block");
-    assert.equal(firstBlock.stmts[1].kind, "varDecl");
-    const innerTry = firstBlock.stmts[2];
-    assert.equal(innerTry.kind, "tryCatch");
-    assert.equal(innerTry.catches[0].exType, "Throwable");
-    assert.ok(innerTry.finallyBody && innerTry.finallyBody.length > 0);
-    const caughtBody = innerTry.catches[0].body;
-    assert.equal(caughtBody[0].kind, "assign");
-    assert.equal(caughtBody[1].kind, "throw");
-    const closeWithPrimary = innerTry.finallyBody[0];
-    assert.equal(closeWithPrimary.kind, "if");
-    const primaryGuard = closeWithPrimary.then[0];
-    assert.equal(primaryGuard.kind, "if");
-    const nestedCloseTry = primaryGuard.then[0];
-    assert.equal(nestedCloseTry.kind, "tryCatch");
-    assert.equal(nestedCloseTry.catches[0].body[0].kind, "exprStmt");
+    const tc = cls.methods.find(m => m.name === "run")!.body[0] as any;
+    assert.equal(tc.kind, "tryCatch");
+    assert.deepEqual(tc.resources.map((r: any) => r.name), ["a", "b"]);
   });
 
   test("enhanced for loop", () => {
@@ -3727,8 +3676,9 @@ describe("Parser – new syntax", () => {
     const cls = parse(lex(src));
     const body = cls.methods[0].body;
     const decl = body[1] as any;
-    assert.equal(decl.init.kind, "preIncrement");
-    assert.equal(decl.init.op, "++");
+    assert.equal(decl.init.kind, "assign");
+    assert.equal(decl.init.op, "+");
+    assert.ok(!decl.init.postfix);
   });
 
   test("prefix decrement", () => {
@@ -3741,8 +3691,8 @@ describe("Parser – new syntax", () => {
     }`;
     const cls = parse(lex(src));
     const decl = cls.methods[0].body[1] as any;
-    assert.equal(decl.init.kind, "preIncrement");
-    assert.equal(decl.init.op, "--");
+    assert.equal(decl.init.kind, "assign");
+    assert.equal(decl.init.op, "-");
   });
 
   test("break and continue", () => {
@@ -3815,9 +3765,11 @@ describe("Parser – new syntax", () => {
   });
 
   test("sealed class emits PermittedSubclasses attribute", () => {
-    const bytes = compile(`public sealed class Shape permits Circle, Square {
+    const bytes = compileToClassFiles(`public sealed class Shape permits Circle, Square {
       public static String run() { return "ok"; }
-    }`);
+    }
+    final class Circle extends Shape {}
+    final class Square extends Shape {}`).find(c => c.name === "Shape")!.bytes;
     const info = parseClassFile(bytes);
     assert.ok(info.classAttrs.has("PermittedSubclasses"), "should have PermittedSubclasses attribute");
     const attrData = info.classAttrs.get("PermittedSubclasses")!;
@@ -3833,9 +3785,10 @@ describe("Parser – new syntax", () => {
   });
 
   test("sealed class does not have ACC_FINAL", () => {
-    const bytes = compile(`public sealed class Shape permits Circle {
+    const bytes = compileToClassFiles(`public sealed class Shape permits Circle {
       public static String run() { return "ok"; }
-    }`);
+    }
+    final class Circle extends Shape {}`).find(c => c.name === "Shape")!.bytes;
     const info = parseClassFile(bytes);
     assert.ok(!(info.classAccessFlags & 0x0010), "sealed class should not have ACC_FINAL");
   });
@@ -4261,10 +4214,7 @@ public class RecordToStringTest {
         return a.toString();
     }
 }`;
-    const tokens = lex(src);
-    const decls = parseAll(tokens);
-    const ageDecl = decls.find(d => d.name === "Age")!;
-    const bytes = generateClassFile(ageDecl, decls);
+    const bytes = compileToClassFiles(src).find(c => c.name === "Age")!.bytes;
     const output = disassemble(bytes);
     // toString must concatenate field value, not just return "Age[]"
     assert.ok(!output.includes(`"Age[]"`), "toString must not be a literal 'Age[]', got: " + output);
@@ -4307,10 +4257,7 @@ public class RaohDomainMap {
         return email.toString();
     }
 }`;
-      const tokens = lex(src);
-      const decls = parseAll(tokens);
-      const mainDecl = decls.find(d => d.name === "RaohDomainMap")!;
-      const bytes = generateClassFile(mainDecl, decls);
+      const bytes = compileToClassFiles(src).find(c => c.name === "RaohDomainMap")!.bytes;
       const output = disassemble(bytes);
       // trim/toLowerCase/email must use invokevirtual (StringDecoder methods, not interface)
       assert.ok(output.includes("invokevirtual") && output.includes("trim"), "trim must be invokevirtual");
@@ -4585,7 +4532,7 @@ describe("Typing, conversions and control flow as javac compiles them", () => {
     ["a primitive array as a reference array", `Object[] a = new int[1];`, ``, /cannot assign \[I to \[Ljava\/lang\/Object;/],
     ["int[] as Integer[]", `Integer[] a = new int[1];`, ``, /cannot assign \[I to \[Ljava\/lang\/Integer;/],
     ["a narrowing array conversion", `String[] a = new Object[1];`, ``, /cannot assign \[Ljava\/lang\/Object; to \[Ljava\/lang\/String;/],
-    ["int[] passed for long[]", `g(new int[1]);`, ``, /g\/1/],
+    ["int[] passed for long[]", `g(new int[1]);`, ``, /Cannot find symbol: method T\.g\(\[I\)/],
     ["an initializer of a non-reifiable array type", `java.util.List<String>[] a = { null };`, ``, /Generic array creation/],
     ["a field initializer of a non-reifiable array type", ``, `static java.util.List<String>[] F = {};`, /Generic array creation/],
     ["a boolean dimension", `Object o = new int[true];`, ``, /Array dimension must be an int, not Z/],
@@ -4616,7 +4563,7 @@ describe("Typing, conversions and control flow as javac compiles them", () => {
     ["a method that can complete normally without returning", ``, `static int w(boolean b) { if (b) return 1; }`, /Missing return statement in T.w/],
     ["if (true) as a loop for reachability", ``, `static int w() { if (true) return 1; }`, /Missing return statement in T.w/],
     ["continue naming a block", `a: { for (int i = 0; i < 3; i++) continue a; }`, ``, /continue label 'a' does not name a loop/],
-    ["assigning a final local", `final int n = 1; n = 2;`, ``, /final variable 'n'/],
+    ["assigning a final local", `final int n = 1; n = 2;`, ``, /final variable n/],
     ["+ on booleans", `boolean a = true; Object o = a + a;`, ``, /Bad operand types for '\+': Z and Z/],
     ["~ on a double", `Object o = ~1.0;`, ``, /Bad operand type for '~': D/],
     ["! on an int", `boolean b = !1;`, ``, /Bad operand type for '!': I/],
@@ -4694,13 +4641,13 @@ describe("Programs as javac 25 compiles them", () => {
     ["yield pattern var from instanceof", "public class T { static int m(Object o) { return switch (1) { default -> { if (o instanceof String s) yield s.length(); yield 0; } }; } public static String run() { return \"\" + m(\"abc\"); } }", "3"],
     ["unconditional + default", "public class T { static int m(Object o) { return switch (o) { case Object x -> 1; default -> 2; }; } public static String run() { return \"\" + m(1); } }", /switch has both an unconditional pattern and a default label/],
     ["incompatible pattern", "public class T { static int m(String s) { return switch (s) { case Integer i -> 1; default -> 2; }; } public static String run() { return \"\" + m(\"a\"); } }", /Incompatible types: Ljava\/lang\/String; cannot be converted to Ljava\/lang\/Integer;/],
-    ["guard true dominates", "public class T { static int m(Object o) { return switch (o) { case String s when true -> 1; case String t -> 2; default -> 3; }; } public static String run() { return \"\" + m(\"a\"); } }", /dominated switch label pattern: java\/lang\/String/],
+    ["guard true dominates", "public class T { static int m(Object o) { return switch (o) { case String s when true -> 1; case String t -> 2; default -> 3; }; } public static String run() { return \"\" + m(\"a\"); } }", /switch label is dominated by a preceding pattern label/],
     ["return in switch expr", "public class T { static int m(int i) { return switch (i) { default -> { return 1; } }; } public static String run() { return \"\" + m(0); } }", /return outside of enclosing switch expression/],
     ["continue in switch expr", "public class T { static int m(int i) { for (;;) { int x = switch (i) { default -> { continue; } }; } } public static String run() { return \"x\"; } }", /continue outside of loop/],
     ["default + total pattern stmt", "public class T { static int m(Object o) { switch (o) { case Object x: return 1; default: return 2; } } public static String run() { return \"\" + m(1); } }", /switch has both an unconditional pattern and a default label/],
     ["guard false", "public class T { static int m(Object o) { return switch (o) { case String s when false -> 1; default -> 3; }; } public static String run() { return \"\" + m(\"a\"); } }", /A case label guard must not be the constant false/],
     ["pattern after default", "public class T { static int m(Object o) { return switch (o) { default -> 3; case String s -> 1; }; } public static String run() { return \"\" + m(\"a\"); } }", /switch label is dominated by a preceding default label/],
-    ["constant after pattern of wrapper type", "public class T { static int m(Integer o) { return switch (o) { case Integer i -> 1; case 2 -> 2; }; } public static String run() { return \"\" + m(2); } }", /switch label is dominated by a preceding unconditional pattern/],
+    ["constant after pattern of wrapper type", "public class T { static int m(Integer o) { return switch (o) { case Integer i -> 1; case 2 -> 2; }; } public static String run() { return \"\" + m(2); } }", /switch label is dominated by a preceding pattern label/],
     ["return in finally overrides", "public class T { static int m() { try { return 1; } finally { return 2; } } public static String run() { return \"\" + m(); } }", "2"],
     ["finally discards checked exception", "public class T { static int m() { try { throw new Exception(); } finally { return 2; } } public static String run() { return \"\" + m(); } }", "2"],
     ["break in finally", "public class T { static int m() { int r = 0; for (int i = 0; i < 3; i++) { try { r += 10; continue; } finally { r++; if (i == 1) break; } } return r; } public static String run() { return \"\" + m(); } }", "22"],
@@ -4771,6 +4718,68 @@ describe("Programs as javac 25 compiles them", () => {
     ["lambda with while true", "public class T { static int call(java.util.function.Supplier<Integer> s) { return s.get(); } public static String run() { return \"\" + call(() -> { int i = 0; while (true) { if (++i > 3) return i; } }); } }", "4"],
     ["record pattern in if with and (top-level record)", "public class T { static int m(Object o) { if (o instanceof P(int x, int y) && x < y) return y - x; return 0; } public static String run() { return m(new P(1, 5)) + \",\" + m(new P(5, 1)); } }\nrecord P(int x, int y) {}", "4,0"],
     ["record pattern negated", "public class T { static int m(Object o) { if (!(o instanceof P(int x, int y))) return -1; return x * y; } public static String run() { return m(new P(3, 5)) + \",\" + m(\"s\"); } }\nrecord P(int x, int y) {}", "15,-1"],
+    ["DA if-else", "public class T { static int m() { int x; if (Math.random() < 2) x = 1; else x = 2; return x; } public static String run() { return \"\" + m(); } }", "1"],
+    ["DA missing else", "public class T { static int m() { int x; if (Math.random() < 2) x = 1; return x; } public static String run() { return \"\" + m(); } }", /Variable x might not have been initialized/],
+    ["DA while true break", "public class T { static int m() { int x; while (true) { x = 3; break; } return x; } public static String run() { return \"\" + m(); } }", "3"],
+    ["DA while cond", "public class T { static int m() { int x; int i = 0; while (i < 1) { x = 3; i++; } return x; } public static String run() { return \"\" + m(); } }", /Variable x might not have been initialized/],
+    ["DA && cond", "public class T { static int m() { int x; if (Math.random() < 2 && (x = 4) > 0) return x; return 0; } public static String run() { return \"\" + m(); } }", "4"],
+    ["DA || cond false", "public class T { static int m() { int x; if (Math.random() > 2 || (x = 4) < 0) return 0; return x; } public static String run() { return \"\" + m(); } }", "4"],
+    ["DA switch default", "public class T { static int m() { int x; switch ((int) Math.random()) { case 0: x = 1; break; default: x = 2; } return x; } public static String run() { return \"\" + m(); } }", "1"],
+    ["DA switch no default", "public class T { static int m() { int x; switch ((int) Math.random()) { case 0: x = 1; break; case 1: x = 2; } return x; } public static String run() { return \"\" + m(); } }", /Variable x might not have been initialized/],
+    ["DA enum switch exhaustive arrow", "public class T { enum E { A, B } static int m() { E e = E.A; int x; switch (e) { case A -> x = 1; case B -> x = 2; } return x; } public static String run() { return \"\" + m(); } }", /Variable x might not have been initialized/],
+    ["DA try-catch", "public class T { static int m() { int x; try { x = Integer.parseInt(\"1\"); } catch (RuntimeException e) { x = 0; } return x; } public static String run() { return \"\" + m(); } }", "1"],
+    ["DA try only", "public class T { static int m() { int x; try { x = Integer.parseInt(\"1\"); } catch (RuntimeException e) { } return x; } public static String run() { return \"\" + m(); } }", /Variable x might not have been initialized/],
+    ["DA finally", "public class T { static int m() { int x; try { } finally { x = 5; } return x; } public static String run() { return \"\" + m(); } }", "5"],
+    ["final assigned twice", "public class T { static int m() { final int x; x = 1; x = 2; return x; } public static String run() { return \"\" + m(); } }", /Variable x might already have been assigned/],
+    ["final in loop", "public class T { static int m() { final int x; for (int i = 0; i < 2; i++) { x = i; } return 0; } public static String run() { return \"\" + m(); } }", /Variable x might already have been assigned/],
+    ["final DU branches", "public class T { static int m() { final int x; if (Math.random() < 2) x = 1; else x = 2; return x; } public static String run() { return \"\" + m(); } }", "1"],
+    ["final in catch after try", "public class T { static int m() { final int x; try { x = Integer.parseInt(\"1\"); } catch (RuntimeException e) { x = 0; } return x; } public static String run() { return \"\" + m(); } }", /Variable x might already have been assigned/],
+    ["effectively final after decl assign", "public class T { static int m() { int x; x = 3; java.util.function.IntSupplier s = () -> x; return s.getAsInt(); } public static String run() { return \"\" + m(); } }", "3"],
+    ["not effectively final", "public class T { static int m() { int x = 1; x++; java.util.function.IntSupplier s = () -> x; return s.getAsInt(); } public static String run() { return \"\" + m(); } }", /Local variable x referenced from a lambda expression must be final or effectively final/],
+    ["assigned in lambda", "public class T { static int m() { int x = 1; Runnable r = () -> { x = 2; }; return x; } public static String run() { return \"\" + m(); } }", /Local variable x referenced from a lambda expression must be final or effectively final/],
+    ["captured not DA", "public class T { static int m() { int x; Runnable r = () -> System.out.print(x); x = 1; return x; } public static String run() { return \"\" + m(); } }", /Variable x might not have been initialized/],
+    ["anon class captures", "public class T { static int m() { int x = 7; Object o = new Object() { public String toString() { return \"\" + x; } }; return Integer.parseInt(o.toString()); } public static String run() { return \"\" + m(); } }", "7"],
+    ["guard captures non-final", "public class T { static int m() { int k = 1; k = 2; Object o = \"s\"; return switch (o) { case String s when s.length() == k -> 1; default -> 0; }; } public static String run() { return \"\" + m(); } }", /Local variable k referenced from a guard must be final or effectively final/],
+    ["unreachable after return", "public class T { static int m() { return 1; int y = 2; } public static String run() { return \"\" + m(); } }", /Unreachable statement/],
+    ["unreachable after while true", "public class T { static int m() { while (true) { } int y = 2; } public static String run() { return \"\" + m(); } }", /Unreachable statement/],
+    ["reachable after while true break", "public class T { static int m() { int i = 0; while (true) { if (i++ > 2) break; } return i; } public static String run() { return \"\" + m(); } }", "4"],
+    ["missing return", "public class T { static int m() { if (Math.random() < 2) return 1; } public static String run() { return \"\" + m(); } }", /Missing return statement in T\.m/],
+    ["while false body", "public class T { static int m() { while (false) { int a = 1; } return 1; } public static String run() { return \"\" + m(); } }", /Unreachable statement/],
+    ["if false ok", "public class T { static int m() { if (false) { return 2; } return 1; } public static String run() { return \"\" + m(); } }", "1"],
+    ["unreachable after continue", "public class T { static int m() { for (int i = 0; i < 2; i++) { continue; int z = 1; } return 1; } public static String run() { return \"\" + m(); } }", /Unreachable statement/],
+    ["unreachable after throw in try", "public class T { static int m() { try { throw new RuntimeException(); } catch (RuntimeException e) { return 3; } } public static String run() { return \"\" + m(); } }", "3"],
+    ["checked unhandled", "public class T { static int m() { throw new Exception(); } public static String run() { return \"\" + m(); } }", /Unhandled checked exception java\.lang\.Exception in T\.m: it must be caught or declared to be thrown/],
+    ["checked declared", "public class T { static int m() throws Exception { throw new Exception(); } public static String run() { try { return \"\" + m(); } catch (Exception e) { return \"c\"; } } }", "c"],
+    ["checked caught", "public class T { static int m() { try { throw new java.io.IOException(); } catch (java.io.IOException e) { return 2; } } public static String run() { return \"\" + m(); } }", "2"],
+    ["checked caught by super", "public class T { static int m() { try { throw new java.io.IOException(); } catch (Exception e) { return 2; } } public static String run() { return \"\" + m(); } }", "2"],
+    ["library throws unhandled", "public class T { static int m() { Thread.sleep(1); return 1; } public static String run() { return \"\" + m(); } }", /Unhandled checked exception java\.lang\.InterruptedException in T\.m: it must be caught or declared to be thrown/],
+    ["library throws caught", "public class T { static int m() { try { Thread.sleep(1); } catch (InterruptedException e) { } return 1; } public static String run() { return \"\" + m(); } }", "1"],
+    ["precise rethrow", "public class T { static void f() throws java.io.IOException { throw new java.io.IOException(); } static int m() throws java.io.IOException { try { f(); } catch (Exception e) { throw e; } return 1; } public static String run() { try { return \"\" + m(); } catch (java.io.IOException e) { return \"io\"; } } }", "io"],
+    ["rethrow reassigned", "public class T { static void f() throws java.io.IOException { } static int m() throws java.io.IOException { try { f(); } catch (Exception e) { e = new Exception(); throw e; } return 1; } public static String run() { return \"\" + m(); } }", /Unhandled checked exception java\.lang\.Exception in T\.m: it must be caught or declared to be thrown/],
+    ["lambda checked in Runnable", "public class T { static int m() { Runnable r = () -> { throw new Exception(); }; return 1; } public static String run() { return \"\" + m(); } }", /Unhandled checked exception java\.lang\.Exception in a lambda body: it must be caught or declared to be thrown/],
+    ["lambda checked in Callable", "public class T { static int m() throws Exception { java.util.concurrent.Callable<Integer> c = () -> { if (Math.random() > 2) throw new Exception(); return 4; }; return c.call(); } public static String run() { try { return \"\" + m(); } catch (Exception e) { return \"e\"; } } }", "4"],
+    ["constructor throws", "public class T { static class A { A() throws Exception { } } static int m() { new A(); return 1; } public static String run() { return \"\" + m(); } }", /Unhandled checked exception java\.lang\.Exception in T\.m: it must be caught or declared to be thrown/],
+    ["finally abrupt discards", "public class T { @SuppressWarnings(\"finally\") static int m() { try { throw new Exception(); } finally { return 3; } } public static String run() { return \"\" + m(); } }", "3"],
+    ["twr close throws", "public class T { static class Rz implements AutoCloseable { public void close() throws Exception { } } static int m() { try (Rz r = new Rz()) { } return 1; } public static String run() { return \"\" + m(); } }", /Unhandled checked exception java\.lang\.Exception in T\.m: it must be caught or declared to be thrown/],
+    ["twr close throws caught", "public class T { static class Rz implements AutoCloseable { public void close() throws Exception { } } static int m() { try (Rz r = new Rz()) { } catch (Exception e) { } return 1; } public static String run() { return \"\" + m(); } }", "1"],
+    ["field initializer DA local", "public class T { static int m() { int y; int z = y + 1; return z; } public static String run() { return \"\" + m(); } }", /Variable y might not have been initialized/],
+    ["compound on unassigned", "public class T { static int m() { int y; y += 1; return y; } public static String run() { return \"\" + m(); } }", /Variable y might not have been initialized/],
+    ["for loop var DA", "public class T { static int m() { int s = 0; for (int i = 0; i < 3; i++) s += i; return s; } public static String run() { return \"\" + m(); } }", "3"],
+    ["do-while DA", "public class T { static int m() { int x; do { x = 1; } while (x < 0); return x; } public static String run() { return \"\" + m(); } }", "1"],
+    ["labeled break DA", "public class T { static int m() { int x; out: { if (Math.random() < 2) { x = 1; break out; } x = 2; } return x; } public static String run() { return \"\" + m(); } }", "1"],
+    ["labeled break not DA", "public class T { static int m() { int x; out: { if (Math.random() < 2) break out; x = 2; } return x; } public static String run() { return \"\" + m(); } }", /Variable x might not have been initialized/],
+    ["switch expr yields DA", "public class T { static int m() { int x; int y = switch ((int) Math.random()) { case 0 -> { x = 1; yield 1; } default -> { x = 2; yield 2; } }; return x + y; } public static String run() { return \"\" + m(); } }", "2"],
+    ["instanceof pattern DA", "public class T { static int m() { Object o = \"ab\"; if (!(o instanceof String s)) return 0; return s.length(); } public static String run() { return \"\" + m(); } }", "2"],
+    ["catch param effectively final", "public class T { static int m() { try { throw new RuntimeException(); } catch (RuntimeException e) { Runnable r = () -> e.getMessage(); return 1; } } public static String run() { return \"\" + m(); } }", "1"],
+    ["foreach var final lambda", "public class T { static int m() { int t = 0; for (int v : new int[]{1, 2}) { java.util.function.IntSupplier s = () -> v; t += s.getAsInt(); } return t; } public static String run() { return \"\" + m(); } }", "3"],
+    ["empty try catch body", "public class T { static int m() { int x = 0; try { } catch (RuntimeException e) { x = 1; } return x; } public static String run() { return \"\" + m(); } }", "0"],
+    ["empty try catch abrupt then stmt", "public class T { static int m() { try { } catch (RuntimeException e) { return 2; int q = 1; } return 1; } public static String run() { return \"\" + m(); } }", /Unreachable statement/],
+    ["abrupt try, catch completes", "public class T { static int m() { try { return 1; } catch (RuntimeException e) { } } public static String run() { return \"\" + m(); } }", /Missing return statement in T\.m/],
+    ["empty try checked catch", "public class T { static int m() { try { } catch (java.io.IOException e) { } return 1; } public static String run() { return \"\" + m(); } }", /exception java\.io\.IOException is never thrown in body of corresponding try statement/],
+    ["finally after abrupt try and catch", "public class T { static int m() { int r = 0; try { return 1; } catch (RuntimeException e) { return 2; } finally { r = 3; } } public static String run() { return \"\" + m(); } }", "1"],
+    ["static imports on demand resolve together", "import static java.lang.Math.*; import static java.lang.Integer.*; public class T { public static String run() { return \"\" + abs(-1) + parseInt(\"2\") + min(1L, 2L) + signum(-5); } }", "121-1"],
+    ["static imports on demand: same signature is ambiguous", "import static java.lang.Math.*; import static java.lang.Integer.*; public class T { public static String run() { return \"\" + max(1, 2); } }", /Ambiguous method call: max\(II\) matches java\.lang\.Math\.max\(II\) and java\.lang\.Integer\.max\(II\)/],
+    ["single static import shadows on-demand", "import static java.lang.Math.max; import static java.lang.Integer.*; public class T { public static String run() { return \"\" + max(1, 2); } }", "2"],
   ];
   for (const [name, source, expected] of programs) {
     if (expected instanceof RegExp) {

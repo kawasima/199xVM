@@ -1223,6 +1223,20 @@ fn compact_source_file() {
     assert_eq!(result, "ok");
 }
 
+/// A compact source file's main is an instance method of its implicit class,
+/// and main(String[]) is chosen over main() (JEP 512).
+#[test]
+fn instance_main_of_compact_source_file() {
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("failed to load test JAR");
+    vm.invoke_main_threaded("InstanceMainTest").expect("run main");
+    let seen = vm
+        .invoke_static_threaded("InstanceMainTest", "run", "()Ljava/lang/String;", vec![])
+        .expect("read what main saw");
+    assert_eq!(jvalue_to_string(&seen), "instance main, 0 arguments");
+}
+
 // ---------------------------------------------------------------------------
 // Lambda default method dispatch
 // ---------------------------------------------------------------------------

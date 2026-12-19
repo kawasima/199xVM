@@ -35,6 +35,8 @@ export interface MethodMeta {
   descriptor: string;     // "(ILjava/lang/Object;)Ljava/lang/Object;"
   accessFlags: number;
   signature?: string;
+  /** Exceptions attribute (JVMS 4.7.5): the classes of the throws clause. */
+  exceptions?: string[];
 }
 
 export interface MethodSig {
@@ -122,9 +124,9 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     interfaces.push(resolveClass(u16()));
   }
 
-  /** Read an attribute table, keeping the Signature and ConstantValue attributes. */
-  function readAttributes(): { signature?: string; constant?: number | bigint | string } {
-    const attrs: { signature?: string; constant?: number | bigint | string } = {};
+  /** Read an attribute table, keeping the Signature, ConstantValue and Exceptions attributes. */
+  function readAttributes(): { signature?: string; constant?: number | bigint | string; exceptions?: string[] } {
+    const attrs: { signature?: string; constant?: number | bigint | string; exceptions?: string[] } = {};
     const attrCount = u16();
     for (let a = 0; a < attrCount; a++) {
       const attrName = cp[u16()];
@@ -134,6 +136,8 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
         const index = u16();
         const str = cp[index]?.match(/^#str:(\d+)$/);
         attrs.constant = str ? cp[+str[1]] ?? undefined : numbers.get(index);
+      } else if (attrName === "Exceptions") {
+        attrs.exceptions = Array.from({ length: u16() }, () => resolveClass(u16()));
       } else skip(len);
     }
     return attrs;
@@ -160,8 +164,8 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     const mDescIdx = u16();
     const mName = cp[mNameIdx] ?? "";
     const mDesc = cp[mDescIdx] ?? "";
-    const { signature: mSignature } = readAttributes();
-    methods.push({ name: mName, descriptor: mDesc, accessFlags: mFlags, ...(mSignature ? { signature: mSignature } : {}) });
+    const { signature: mSignature, exceptions } = readAttributes();
+    methods.push({ name: mName, descriptor: mDesc, accessFlags: mFlags, ...(mSignature ? { signature: mSignature } : {}), ...(exceptions?.length ? { exceptions } : {}) });
   }
   const { signature: classSignature } = readAttributes();
 
@@ -295,6 +299,17 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
   return result;
 }
 
+/**
+ * The classes a method's throws clause names. One that the Signature
+ * attribute gives as a type variable, as `<X extends Throwable> T
+ * orElseThrow(Supplier<? extends X>)` does, is left out: what it throws is
+ * the type argument of each invocation (JLS 8.4.6).
+ */
+function classThrows(m: MethodMeta): string[] {
+  const generic = m.signature?.split("^").slice(1) ?? [];
+  return m.exceptions!.filter((_, i) => !generic[i]?.startsWith("T"));
+}
+
 export function buildMethodRegistry(classes: ClassMeta[]): Record<string, MethodSig> {
   const registry: Record<string, MethodSig> = {};
   for (const cls of classes) {
@@ -333,6 +348,7 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
         ...(isVarargs ? { isVarargs: true } : {}),
         ...(isSignaturePolymorphic ? { isSignaturePolymorphic: true } : {}),
         ...(m.signature ? { signature: m.signature } : {}),
+        ...(m.exceptions ? { throws: classThrows(m) } : {}),
         isAbstract,
       };
     }

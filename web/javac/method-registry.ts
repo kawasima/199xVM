@@ -26,6 +26,8 @@ export interface MethodSig {
   isSignaturePolymorphic?: boolean;
   /** Method Signature attribute: type parameters and generic parameter and return types. */
   signature?: string;
+  /** The classes of the throws clause (JVMS 4.7.5). */
+  throws?: string[];
 }
 
 // VM-specific methods that are not in jdk-shim/bundle.bin.
