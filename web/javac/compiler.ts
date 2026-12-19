@@ -1148,13 +1148,16 @@ function checkInheritance(ctx: CompileContext, what: string, self: ClassType, su
   }
 
   for (const g of all) {
-    // A declared method overrides or hides the inherited methods with a supersignature (JLS 8.4.8.1–3).
-    const overriders = own.filter(d => g.some(x => isSubsignature(d, x)));
-    for (const d of overriders) for (const x of notOverridden(ctx, fromClass, g)) if (isSubsignature(d, x)) checkOverride(ctx, d, x);
+    // The overriding this declaration brings about is checked here (JLS 8.4.8.3): each method a declared method
+    // overrides or hides, else each the type's inherited class method overrides from it that its own class did
+    // not already override, its interfaces' methods.
+    const overriders = own.filter(d => g.some(x => overridesFrom(ctx, fromClass, d, x)));
+    for (const d of overriders) for (const x of g) if (overridesFrom(ctx, fromClass, d, x)) checkOverride(ctx, d, x);
     if (overriders.length > 0) continue;
-    // A concrete method of a class overrides from it the interfaces' methods (JLS 8.4.8.1).
-    for (const c of g) for (const x of g) if (overridesFrom(ctx, fromClass, c, x) && !isClassSupertype(ctx, x.m.owner, c.m.owner)) checkOverride(ctx, c, x);
     const inherited = notOverridden(ctx, fromClass, g);
+    for (const c of inherited) {
+      for (const x of g) if (overridesFrom(ctx, fromClass, c, x) && !isClassSupertype(ctx, x.m.owner, c.m.owner)) checkOverride(ctx, c, x);
+    }
     if (inherited.length === 1) {
       if (concrete && inherited[0].m.isAbstract) fail(notAbstract(inherited[0].m));
       continue;
@@ -4916,6 +4919,7 @@ function emitBridge(ctx: CompileContext, cp: ConstantPoolBuilder, bridge: Bridge
   const targetDescriptor = methodTypeDescriptor(bridge.target.paramTypes, bridge.target.returnType);
   if (isInterfaceType(ctx, ctx.className)) emitter.emitInvoke(0xb9, cp.addInterfaceMethodref(ctx.className, bridge.target.name, targetDescriptor));
   else emitter.emitInvoke(0xb6, cp.addMethodref(ctx.className, bridge.target.name, targetDescriptor));
+  emitGenericCast(ctx, emitter, bridge.target.returnType, bridge.returnType);
   emitter.emitReturn(bridge.returnType);
   const access = [0x0002, 0, 0x0004, 0x0001][bridge.target.access];
   const descriptor = "(" + bridge.params.map(typeToDescriptor).join("") + ")" + typeToDescriptor(bridge.returnType);

@@ -135,21 +135,29 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
 
   // Type parameters in scope (JLS 6.3), innermost scope last: a name denotes the type variable its declaration declares.
   const typeVarScopes: Map<string, TypeParam>[] = [];
+  // The scopes below this one are those of classes a static context is in, whose type variables it may not name (JLS 8.1.3).
+  let staticFrom = 0;
   function lookupTypeVar(name: string): TypeParam | undefined {
     for (let i = typeVarScopes.length - 1; i >= 0; i--) {
       const p = typeVarScopes[i].get(name);
+      if (p && i < staticFrom) throw new Error(`non-static type variable ${name} cannot be referenced from a static context`);
       if (p) return p;
     }
     return undefined;
   }
-  /** Run `parse` and drop any type-variable scope it opened. */
+  /** Run `parse` and drop any type-variable scope and static context it opened. */
   function withTypeVarScope<T>(parse: () => T): T {
-    const depth = typeVarScopes.length;
+    const [depth, from] = [typeVarScopes.length, staticFrom];
     try {
       return parse();
     } finally {
       typeVarScopes.length = depth;
+      staticFrom = from;
     }
+  }
+  /** Enter a static context: the type variables of the classes around it are not in scope. */
+  function enterStaticContext(): void {
+    staticFrom = typeVarScopes.length;
   }
   /**
    * Parse `<T extends B1 & B2, U>` if present and bring its names into scope,
@@ -487,8 +495,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       // A member or local interface, enum or record is static (JLS 8.1.3, 8.9, 8.10, 9.1.1); so is a member of an interface.
       const implicitlyStatic = kind !== "class" || outer?.decl.kind === "interface" || outer?.decl.kind === "annotation";
       const isStatic = !outer || mods.has("static") || implicitlyStatic || (local && outer.staticContext);
-      // A static member type does not see the type variables of the classes around it.
-      if (isStatic) typeVarScopes.push(new Map());
+      if (isStatic) enterStaticContext();
       const decl = newClassDecl(name, simpleName, kind, {
         outer: outer?.decl.name,
         isStatic,
@@ -607,7 +614,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       if (inInterface) fail("An interface cannot have initializers");
       if (decl.kind === "record" && !isStatic) fail("A record cannot declare instance initializers");
       current().staticContext = isStatic;
-      const block: InitializerBlock = { isStatic, body: parseBlock() };
+      const block: InitializerBlock = { isStatic, body: withTypeVarScope(() => (isStatic && enterStaticContext(), parseBlock())) };
       current().staticContext = false;
       decl.initializers.push(block);
       return;
@@ -634,6 +641,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     const isStatic = mods.has("static");
     if (decl.kind === "record" && mods.has("native")) fail("A record cannot declare native methods");
     current().staticContext = isStatic;
+    if (isStatic) enterStaticContext();
     const typeParams = parseTypeParams();
     // A member of an interface that is not private is public (JLS 9.3, 9.4).
     const common = {
