@@ -52,6 +52,7 @@ pub(crate) struct Method {
 }
 
 pub(crate) struct MethodCode {
+    pub max_stack: usize,
     pub max_locals: usize,
     pub bytes: Vec<u8>,
     pub exception_table: Vec<ExceptionTableEntry>,
@@ -141,6 +142,7 @@ impl Vm {
                     name: cp.utf8(m.name_index).to_owned(),
                     access_flags: m.access_flags,
                     code: m.code().map(|code| MethodCode {
+                        max_stack: code.max_stack as usize,
                         max_locals: code.max_locals as usize,
                         bytes: code.code.clone(),
                         exception_table: code.exception_table.clone(),
@@ -372,7 +374,7 @@ impl Vm {
         args: Vec<JValue>,
         push_return: bool,
     ) -> FrameInfo {
-        let max_locals = method.code.as_ref().map_or(0, |code| code.max_locals);
+        let (max_stack, max_locals) = method.code.as_ref().map_or((0, 0), |code| (code.max_stack, code.max_locals));
         let first_arg_slot = usize::from(receiver.is_some());
         let mut locals = vec![JValue::Void; max_locals.max(first_arg_slot + method.arg_slots)];
         if let Some(this) = &receiver {
@@ -393,7 +395,7 @@ impl Vm {
         });
         FrameInfo {
             method,
-            frame: Frame { locals, stack: Vec::new(), pc: 0 },
+            frame: Frame { locals, stack: Vec::with_capacity(max_stack), pc: 0 },
             push_return,
             return_adapt: None,
             synchronized_monitor,
