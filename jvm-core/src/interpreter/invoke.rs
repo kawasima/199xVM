@@ -155,12 +155,14 @@ impl Vm {
     // Top-level entry point with green thread scheduling
     // ------------------------------------------------------------------
 
-    /// The `main` the java launcher runs for `class_name` (JLS 12.1.4): one
-    /// taking `String[]`, else one taking nothing, declared or inherited.
+    /// The `main` the java launcher runs for `class_name` (JLS 12.1.4): a
+    /// non-private one taking `String[]`, else a non-private one taking
+    /// nothing, declared or inherited.
     pub(crate) fn main_method(&mut self, class_name: &str) -> Result<Option<Rc<Method>>, String> {
         for descriptor in ["([Ljava/lang/String;)V", "()V"] {
-            if let Some(main) = self.find_method_by_name(class_name, "main", descriptor)? {
-                return Ok(Some(main));
+            match self.find_method_by_name(class_name, "main", descriptor)? {
+                Some(main) if !main.is_private() => return Ok(Some(main)),
+                _ => {}
             }
         }
         Ok(None)
@@ -176,6 +178,11 @@ impl Vm {
         let receiver = if main.is_static() {
             None
         } else {
+            // Constructors are not inherited: the class itself must declare one.
+            let declared = self.declared_methods(class_id);
+            if !declared.iter().any(|m| m.name == "<init>" && m.descriptor == "()V" && !m.is_private()) {
+                return Err(format!("{class_name} must declare a non-private constructor with no parameters to run an instance main"));
+            }
             let object = self.instantiate(class_id)?;
             self.invoke_special(object.clone(), class_name, "<init>", "()V", vec![])?;
             Some(object)

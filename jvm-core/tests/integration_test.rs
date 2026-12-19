@@ -1237,6 +1237,29 @@ fn instance_main_of_compact_source_file() {
     assert_eq!(jvalue_to_string(&seen), "instance main, 0 arguments");
 }
 
+/// An instance main needs a constructor without parameters that the class itself declares.
+#[test]
+fn instance_main_without_own_constructor() {
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("failed to load test JAR");
+    let err = vm.invoke_main_threaded("InstanceMainNoCtorTest").expect_err("no constructor to run main with");
+    assert!(err.contains("non-private constructor with no parameters"), "{err}");
+}
+
+/// A private main is not a candidate (JLS 12.1.4).
+#[test]
+fn private_main_is_not_selected() {
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("failed to load test JAR");
+    vm.invoke_main_threaded("PrivateMainTest").expect("run main");
+    let seen = vm
+        .invoke_static_threaded("PrivateMainTest", "run", "()Ljava/lang/String;", vec![])
+        .expect("read what main saw");
+    assert_eq!(jvalue_to_string(&seen), "main()");
+}
+
 // ---------------------------------------------------------------------------
 // Lambda default method dispatch
 // ---------------------------------------------------------------------------
