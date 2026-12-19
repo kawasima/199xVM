@@ -270,6 +270,13 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     if (varErasure !== undefined) return { className: varErasure, typeVar: name };
     return typeArgs ? { className: name, typeArgs } : { className: name };
   }
+  function intersection(types: Type[]): ClassType {
+    const bounds = types.map(t => {
+      if (typeof t !== "object" || !("className" in t)) fail("An intersection type is of class and interface types");
+      return t as ClassType;
+    });
+    return { className: bounds[0].className, bounds };
+  }
   function parseNonArrayType(): Type {
     while (at(TokenKind.At)) skipAnnotation();
     const primitive = PRIMITIVE_TOKENS[peek().kind];
@@ -1174,7 +1181,11 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     if (at(TokenKind.LParen)) {
       const cast = attempt(() => {
         advance();
-        const type = parseType();
+        const first = parseType();
+        // A reference type with additional bounds casts to their intersection (JLS 15.16).
+        const bounds = [first];
+        while (match(TokenKind.BitAnd)) bounds.push(parseClassType());
+        const type: Type = bounds.length > 1 ? intersection(bounds) : first;
         expect(TokenKind.RParen);
         // A primitive type casts any unary expression, a reference type one that does not start with + or - (JLS 15.16).
         const primitive = typeof type === "string";

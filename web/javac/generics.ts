@@ -123,6 +123,14 @@ export function classBindings(env: GenericEnv, t: ClassType, className: string):
   return bindings;
 }
 
+/** The type variable a type parameter declares; with several bounds, it is their intersection (JLS 4.4, 4.9). */
+export function typeVariable(p: TypeParam): ClassType {
+  const bounds = p.bounds.map(classTypeOf).filter((b): b is ClassType => b !== undefined);
+  return bounds.length > 1
+    ? { className: bounds[0].className, typeVar: p.name, bounds }
+    : { className: erasureOfParam(p).className, typeVar: p.name };
+}
+
 /** The erasure of a type parameter: the erasure of its leftmost bound (JLS 4.6). */
 export function erasureOfParam(p: TypeParam): ClassType {
   const bound = p.bounds[0] ? classTypeOf(p.bounds[0]) : undefined;
@@ -135,6 +143,14 @@ export function erasureOfParam(p: TypeParam): ClassType {
  * supertypes. Undefined when `target` is not a supertype of `t`.
  */
 export function asSuper(env: GenericEnv, t: ClassType, target: string, seen = new Set<string>()): ClassType | undefined {
+  // An intersection type has the supertypes of each of its types (JLS 4.10.2).
+  if (t.bounds) {
+    for (const b of t.bounds) {
+      const found = asSuper(env, b, target, seen);
+      if (found) return found;
+    }
+    return undefined;
+  }
   const cls = env.resolve(t.className);
   if (cls === env.resolve(target)) return t;
   if (seen.has(cls)) return undefined;

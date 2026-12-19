@@ -6,10 +6,11 @@
 // binary name (JLS 13.1). Later passes look these up instead of names.
 
 import type {
-  CatchClause, ClassDecl, ClassType, Expr, FieldDecl, LambdaParam, MethodDecl, ParamDecl, Pattern, Stmt, SwitchCase, Type, TypeArg,
+  CatchClause, ClassDecl, ClassType, Expr, FieldDecl, LambdaParam, MethodDecl, ParamDecl, Pattern, Stmt, SwitchCase, Type, TypeArg, TypeParam,
 } from "./ast.js";
 import { completion } from "./flow.js";
 import { lowerRecord, resourceReferences } from "./lower.js";
+import { typeVariable } from "./generics.js";
 import { getKnownClassInfo, hasKnownMethodOwnerPrefix } from "./method-registry.js";
 
 /** A local variable, parameter, exception parameter or pattern variable (JLS 4.12.3). */
@@ -68,6 +69,8 @@ interface Scope {
   types?: Map<string, string>;
   /** The body of a class. */
   cls?: ClassDecl;
+  /** The type parameters of a generic class or method. */
+  typeParams?: TypeParam[];
 }
 
 const OBJECT = "java/lang/Object";
@@ -187,10 +190,33 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     return resolved;
   };
 
+  /** The type parameters whose bounds are resolved, which a type variable then has as its own (JLS 4.4). */
+  const resolvedParams = new WeakSet<TypeParam>();
+  const resolveParams = (scope: Scope, params: TypeParam[] | undefined): void => {
+    for (const p of params ?? []) {
+      p.bounds = p.bounds.map(b => resolveType(scope, b));
+      resolvedParams.add(p);
+    }
+  };
+  const typeParam = (scope: Scope | undefined, name: string): TypeParam | undefined => {
+    for (let s = scope; s; s = s.parent) {
+      const p = s.typeParams?.find(p => p.name === name);
+      if (p) return p;
+    }
+    return undefined;
+  };
+
   function resolveType<T extends Type>(scope: Scope | undefined, t: T): T;
   function resolveType(scope: Scope | undefined, t: Type): Type {
     if (typeof t !== "object") return t;
     if ("array" in t) return { array: resolveType(scope, t.array) };
+    if (t.bounds && !t.typeVar) {
+      const bounds = t.bounds.map(b => resolveClassType(scope, b));
+      return { className: bounds[0].className, bounds };
+    }
+    // A type variable with several bounds is their intersection (JLS 4.9).
+    const param = t.typeVar ? typeParam(scope, t.typeVar) : undefined;
+    if (param && resolvedParams.has(param)) return typeVariable(param);
     const className = resolveClassName(scope, t.className);
     if (className === "java/lang/String" && !t.typeArgs && !t.typeVar) return "String";
     if (!t.typeArgs) return { ...t, className };
@@ -209,9 +235,9 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   const enter = (decl: ClassDecl, outer: Scope | undefined): void => {
     classes.set(decl.name, decl);
     order.push(decl);
-    const own: Scope = { parent: outer, cls: decl };
+    const own: Scope = { parent: outer, cls: decl, typeParams: decl.typeParams };
     // A class's own type parameters are in scope in its header.
-    for (const p of decl.typeParams ?? []) p.bounds = p.bounds.map(b => resolveType(own, b));
+    resolveParams(own, decl.typeParams);
     if (decl.superType) decl.superType = resolveClassType(outer, decl.superType);
     decl.superClass = decl.superType?.className ?? resolveClassName(outer, decl.superClass);
     if (decl.interfaceTypes) decl.interfaceTypes = decl.interfaceTypes.map(t => resolveClassType(outer, t));
@@ -234,14 +260,15 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   };
 
   const enterMembers = (decl: ClassDecl, outer: Scope | undefined, outerFrame: Frame | undefined): void => {
-    const own: Scope = { parent: outer, cls: decl };
+    const own: Scope = { parent: outer, cls: decl, typeParams: decl.typeParams };
     for (const f of decl.fields) f.type = resolveType(own, f.type);
     for (const c of decl.recordComponents ?? []) c.type = resolveType(own, c.type);
     for (const m of decl.methods) {
-      for (const p of m.typeParams ?? []) p.bounds = p.bounds.map(b => resolveType(own, b));
-      m.returnType = resolveType(own, m.returnType);
-      for (const p of m.params) p.type = resolveType(own, p.type);
-      m.throwsTypes = m.throwsTypes?.map(t => resolveType(own, t));
+      const sig: Scope = { parent: own, typeParams: m.typeParams };
+      resolveParams(sig, m.typeParams);
+      m.returnType = resolveType(sig, m.returnType);
+      for (const p of m.params) p.type = resolveType(sig, p.type);
+      m.throwsTypes = m.throwsTypes?.map(t => resolveType(sig, t));
     }
     // A record's implicit members depend on the types of those it declares (JLS 8.10.3, 8.10.4).
     if (decl.kind === "record") lowerRecord(decl);
@@ -255,7 +282,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   // Bodies (JLS 6.3): locals are in scope from their declaration to the end of their block.
 
   const bodies = (decl: ClassDecl, outer: Scope | undefined, outerFrame: Frame | undefined): void => {
-    const own: Scope = { parent: outer, cls: decl };
+    const own: Scope = { parent: outer, cls: decl, typeParams: decl.typeParams };
     const frame = (): Frame => ({ cls: decl, parent: outerFrame });
     for (const init of decl.initializers) {
       if ("body" in init) block(init.body, own, frame());
@@ -286,7 +313,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   };
 
   const method = (m: MethodDecl, classScope: Scope, frame: Frame): void => {
-    const scope: Scope = { parent: classScope };
+    const scope: Scope = { parent: classScope, typeParams: m.typeParams };
     for (const p of m.params) param(p, scope, frame);
     block(m.body, scope, frame);
   };
