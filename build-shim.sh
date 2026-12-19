@@ -7,7 +7,10 @@
 #
 # Every file under a package directory of jdk-shim that is not a .java source
 # is a resource of java.base and goes into the bundle at the same path, as
-# java.base's resources are in the JDK's runtime image.
+# java.base's resources are in the JDK's runtime image. jdk-shim/lib holds the
+# files the JDK reads from <java.home>/lib, which the VM has no file system
+# for: lib/tzdb.dat, the time zone database of JDK 25, is read as the resource
+# /lib/tzdb.dat by TzdbZoneRulesProvider and ZoneInfoFile.
 #
 # Usage:
 #   ./build-shim.sh

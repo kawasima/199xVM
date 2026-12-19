@@ -1961,6 +1961,27 @@ fn date_time_formatter_formats_and_parses_with_locale_data() {
     );
 }
 
+// Expected values from JDK 25 (java --limit-modules java.base, en_US, UTC).
+#[test]
+fn region_zones_read_the_time_zone_database() {
+    let result = run_jar_test("ZoneRulesTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "Europe/Paris +01:00 +02:00 true +01:00 Transition[Gap at 2026-03-29T02:00+01:00 to +02:00] Transition[Overlap at 2026-10-25T03:00+02:00 to +01:00]\n",
+            "America/New_York -05:00 -04:00 true -05:00 Transition[Gap at 2026-03-08T02:00-05:00 to -04:00] Transition[Overlap at 2026-11-01T02:00-04:00 to -05:00]\n",
+            "2026-03-08T03:30-04:00[America/New_York]|2026-11-01T01:30-04:00[America/New_York]|2026-11-01T01:30-05:00[America/New_York]|2026-11-01T01:30-05:00[America/New_York]|2026-07-15T21:00+09:00[Asia/Tokyo]|2026-12-19T21:00+11:00[Australia/Sydney]\n",
+            "604 true true false 28 America/Panama Asia/Tokyo US/Pacific UTC\n",
+            "ZoneRulesException: Unknown time-zone ID: Mars/Olympus\n",
+            "2026-07-04 09:30 EDT|Eastern Daylight Time|America/New_York|GMT-4|GMT-04:00|2026-01-04 09:30 CET|Central European Standard Time|Europe/Paris|GMT+1|GMT+01:00\n",
+            "2026-07-04T09:30-07:00[America/Los_Angeles]|2026-07-04T09:30+02:00[Europe/Paris]|2026-07-04T09:30+05:30[Asia/Kolkata]|2026-07-04T09:30+05:45|Sat, 4 Jul 2026 09:30:00 -0400\n",
+            "America/Los_Angeles -28800000 -25200000 -28800000 true false true 3600000 America/Los_Angeles Pacific Standard Time PDT\n",
+            "632 true 13 GMT GMT+05:30 GMT-03:00 Europe/Berlin UTC true -1487087254\n",
+            "21 32400000|2026-07-15 14:00 CEST Central European Summer Time +0200|2026-01-15 13:00 CET Central European Standard Time +0100",
+        )
+    );
+}
+
 // Expected values from JDK 25.
 #[test]
 fn data_streams_round_trip_every_type_and_modified_utf8() {
@@ -1992,6 +2013,18 @@ fn copy_on_write_list_and_reversed_views() {
             "[a, c, d, e] abc [z, c, d, e] [e, d, c, a] [e, d, c, a] [c, d] 2\n",
             "[0, 1, 2, 3, 4, 8, 9] [9, 8, 4, 3, 2, 1, 0] [9, 8, 4, 3, 2, 1, 0] [3, 2, 1] [3, 2, 1] {2=y, 1=x}\n",
             "true false true 2",
+        )
+    );
+}
+
+// Expected values from JDK 25 (java --limit-modules java.base, en_US, UTC).
+#[test]
+fn hijrah_chronology_reads_its_configuration_resource() {
+    let result = run_jar_test("HijrahDateTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "Hijrah-umalqura AH 1448-07-10|30|355|187|2026-02-18|Hijrah-umalqura islamic-umalqura|1300 - 1600|Hijrah-umalqura AH 1448-10-10|AH 1448 Rajab 10",
         )
     );
 }

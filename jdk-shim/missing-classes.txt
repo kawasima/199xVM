@@ -97,9 +97,6 @@ java/text/RuleBasedCollator
 sun/text/DictionaryBasedBreakIterator
 sun/text/RuleBasedBreakIterator
 
-# The time zone database: lib/tzdb.dat, which the VM has no file for.
-sun/util/calendar/ZoneInfoFile
-
 # Currency reads java/util/currency.data, a resource of java.base the VM
 # has no boot resources for.
 java/util/Currency

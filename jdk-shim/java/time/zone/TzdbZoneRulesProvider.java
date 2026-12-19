@@ -61,13 +61,9 @@
  */
 package java.time.zone;
 
-import jdk.internal.util.StaticProperty;
-
 import java.io.ByteArrayInputStream;
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
-import java.io.File;
-import java.io.FileInputStream;
 import java.io.StreamCorruptedException;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -106,10 +102,12 @@ final class TzdbZoneRulesProvider extends ZoneRulesProvider {
      */
     public TzdbZoneRulesProvider() {
         try {
-            String libDir = StaticProperty.javaHome() + File.separator + "lib";
+            // 199xVM: the VM has no file system, so there is no
+            // <java.home>/lib/tzdb.dat file; the same file is a resource of
+            // java.base at lib/tzdb.dat in the shim bundle.
             try (DataInputStream dis = new DataInputStream(
-                     new BufferedInputStream(new FileInputStream(
-                         new File(libDir, "tzdb.dat"))))) {
+                     new BufferedInputStream(
+                         TzdbZoneRulesProvider.class.getResourceAsStream("/lib/tzdb.dat")))) {
                 load(dis);
             }
         } catch (Exception ex) {
