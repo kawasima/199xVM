@@ -26,13 +26,30 @@
 package java.lang;
 
 import java.io.Serializable;
+import java.io.UnsupportedEncodingException;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.CoderResult;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.IllegalCharsetNameException;
+import java.nio.charset.UnsupportedCharsetException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import java.util.stream.StreamImpl;
+import sun.nio.cs.ArrayDecoder;
+import sun.nio.cs.ArrayEncoder;
+import sun.nio.cs.ISO_8859_1;
+import sun.nio.cs.US_ASCII;
+import sun.nio.cs.UTF_8;
 
 public final class String implements CharSequence, Comparable<String>, Serializable {
     public static final Comparator<String> CASE_INSENSITIVE_ORDER = new Comparator<String>() {
@@ -41,22 +58,127 @@ public final class String implements CharSequence, Comparable<String>, Serializa
         }
     };
 
-    // String payload is stored natively in VM (NativePayload::JavaString).
-    public String() {}
-    public String(String original) {}
-    public String(char[] value) {}
-    public String(char[] value, int offset, int count) {}
-    public String(int[] codePoints, int offset, int count) {}
-    public String(byte[] bytes) {}
-    public String(byte[] bytes, int offset, int length) {}
-    public String(byte[] bytes, int offset, int length, String charsetName) {}
-    public String(byte[] bytes, int offset, int length, java.nio.charset.Charset charset) {}
-    public String(byte[] bytes, String charsetName) {}
-    public String(byte[] bytes, java.nio.charset.Charset charset) {}
-    public String(byte[] ascii, int hibyte, int offset, int count) {}
-    public String(byte[] ascii, int hibyte) {}
-    public String(StringBuffer buffer) {}
-    public String(StringBuilder builder) {}
+    // The characters are stored natively in the VM (NativePayload::JavaString):
+    // String(char[], int, int, Void) is the one constructor the VM implements,
+    // and every other constructor computes the characters and calls it.
+
+    public String() {
+        this(new char[0], 0, 0, null);
+    }
+
+    public String(String original) {
+        this(original.toCharArray(), 0, original.length(), null);
+    }
+
+    public String(char[] value) {
+        this(value, 0, value.length, null);
+    }
+
+    public String(char[] value, int offset, int count) {
+        this(value, offset, count, rangeCheck(value, offset, count));
+    }
+
+    private static Void rangeCheck(char[] value, int offset, int count) {
+        checkBoundsOffCount(offset, count, value.length);
+        return null;
+    }
+
+    public String(int[] codePoints, int offset, int count) {
+        checkBoundsOffCount(offset, count, codePoints.length);
+        // StringUTF16.toBytes: size the result, then fill it.
+        int end = offset + count;
+        int n = count;
+        for (int i = offset; i < end; i++) {
+            int cp = codePoints[i];
+            if (Character.isBmpCodePoint(cp)) {
+                continue;
+            } else if (Character.isValidCodePoint(cp)) {
+                n++;
+            } else {
+                throw new IllegalArgumentException(Integer.toString(cp));
+            }
+        }
+        char[] chars = new char[n];
+        for (int i = offset, j = 0; i < end; i++) {
+            j += Character.toChars(codePoints[i], chars, j);
+        }
+        this(chars, 0, n, null);
+    }
+
+    @Deprecated(since="1.1")
+    public String(byte[] ascii, int hibyte, int offset, int count) {
+        checkBoundsOffCount(offset, count, ascii.length);
+        hibyte <<= 8;
+        char[] chars = new char[count];
+        for (int i = 0; i < count; i++) {
+            chars[i] = (char) (hibyte | (ascii[offset++] & 0xff));
+        }
+        this(chars, 0, count, null);
+    }
+
+    @Deprecated(since="1.1")
+    public String(byte[] ascii, int hibyte) {
+        this(ascii, hibyte, 0, ascii.length);
+    }
+
+    public String(byte[] bytes, int offset, int length, String charsetName)
+            throws UnsupportedEncodingException {
+        this(lookupCharset(charsetName), bytes, checkBoundsOffCount(offset, length, bytes.length), length);
+    }
+
+    public String(byte[] bytes, int offset, int length, Charset charset) {
+        this(java.util.Objects.requireNonNull(charset), bytes, checkBoundsOffCount(offset, length, bytes.length), length);
+    }
+
+    public String(byte[] bytes, String charsetName)
+            throws UnsupportedEncodingException {
+        this(lookupCharset(charsetName), bytes, 0, bytes.length);
+    }
+
+    public String(byte[] bytes, Charset charset) {
+        this(java.util.Objects.requireNonNull(charset), bytes, 0, bytes.length);
+    }
+
+    public String(byte[] bytes, int offset, int length) {
+        this(Charset.defaultCharset(), bytes, checkBoundsOffCount(offset, length, bytes.length), length);
+    }
+
+    public String(byte[] bytes) {
+        this(Charset.defaultCharset(), bytes, 0, bytes.length);
+    }
+
+    public String(StringBuffer buffer) {
+        this(buffer.toString());
+    }
+
+    public String(StringBuilder builder) {
+        this(builder.toString());
+    }
+
+    private String(Charset charset, byte[] bytes, int offset, int length) {
+        char[] chars = decode(charset, bytes, offset, length);
+        this(chars, 0, chars.length, null);
+    }
+
+    /** Implemented by the VM: the string of {@code value[off, off + len)}, whose bounds are checked. */
+    private String(char[] value, int off, int len, Void sig) {}
+
+    static int checkBoundsOffCount(int offset, int count, int length) {
+        if ((length | offset | count) < 0 || count > length - offset) {
+            throw new StringIndexOutOfBoundsException(
+                "offset " + offset + ", count " + count + ", length " + length);
+        }
+        return offset;
+    }
+
+    private static Charset lookupCharset(String csn) throws UnsupportedEncodingException {
+        java.util.Objects.requireNonNull(csn);
+        try {
+            return Charset.forName(csn);
+        } catch (UnsupportedCharsetException | IllegalCharsetNameException x) {
+            throw new UnsupportedEncodingException(csn);
+        }
+    }
 
     // Native core
     public native int length();
@@ -77,7 +199,6 @@ public final class String implements CharSequence, Comparable<String>, Serializa
     public native String toLowerCase();
     public native String toUpperCase();
     public native char[] toCharArray();
-    public native byte[] getBytes();
 
     public int codePointAt(int index) {
         return Character.codePointAt(this, index);
@@ -114,19 +235,356 @@ public final class String implements CharSequence, Comparable<String>, Serializa
         }
     }
 
+    @Deprecated(since="1.1")
     public void getBytes(int srcBegin, int srcEnd, byte[] dst, int dstBegin) {
-        if (srcBegin < 0 || srcEnd < srcBegin || srcEnd > length()) throw new IndexOutOfBoundsException();
+        if (srcBegin < 0 || srcEnd < srcBegin || srcEnd > length()) {
+            throw new StringIndexOutOfBoundsException(
+                "begin " + srcBegin + ", end " + srcEnd + ", length " + length());
+        }
+        java.util.Objects.requireNonNull(dst);
+        if (dstBegin < 0 || dstBegin > dst.length - (srcEnd - srcBegin)) {
+            throw new StringIndexOutOfBoundsException(
+                "offset " + dstBegin + ", count " + (srcEnd - srcBegin) + ", length " + dst.length);
+        }
         for (int i = srcBegin; i < srcEnd; i++) {
             dst[dstBegin++] = (byte) charAt(i);
         }
     }
 
-    public byte[] getBytes(String charsetName) {
-        return getBytes();
+    public byte[] getBytes(String charsetName) throws UnsupportedEncodingException {
+        return encode(lookupCharset(charsetName), toCharArray());
     }
 
-    public byte[] getBytes(java.nio.charset.Charset charset) {
-        return getBytes();
+    public byte[] getBytes(Charset charset) {
+        return encode(java.util.Objects.requireNonNull(charset), toCharArray());
+    }
+
+    public byte[] getBytes() {
+        return encode(Charset.defaultCharset(), toCharArray());
+    }
+
+    // ---- Coding with a charset ----
+    // UTF-8, ISO-8859-1 and US-ASCII have String's own coders, as in JDK 25.
+    // Every other charset codes as JDK 25's String does it: a new decoder or
+    // encoder that replaces malformed input and unmappable characters, into
+    // an array sized from its maximum per byte or char, through the charset's
+    // ArrayDecoder or ArrayEncoder when it has one. The JDK's paths that
+    // produce LATIN1 strings have no counterpart: a String here holds UTF-16.
+
+    private static final char REPL = '\ufffd';
+
+    private static char[] decode(Charset cs, byte[] bytes, int offset, int length) {
+        if (cs == UTF_8.INSTANCE) {
+            char[] dst = new char[length];
+            int dp = decodeUTF8_UTF16(bytes, offset, offset + length, dst, 0);
+            return dp == dst.length ? dst : Arrays.copyOf(dst, dp);
+        } else if (cs == ISO_8859_1.INSTANCE) {
+            char[] dst = new char[length];
+            for (int i = 0; i < length; i++) {
+                dst[i] = (char) (bytes[offset + i] & 0xff);
+            }
+            return dst;
+        } else if (cs == US_ASCII.INSTANCE) {
+            char[] dst = new char[length];
+            for (int i = 0; i < length; i++) {
+                int b = bytes[offset + i];
+                dst[i] = (b >= 0) ? (char) b : REPL;
+            }
+            return dst;
+        } else if (length == 0) {
+            return new char[0];
+        }
+        CharsetDecoder cd = cs.newDecoder();
+        int en = scale(length, cd.maxCharsPerByte());
+        cd.onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        char[] ca = new char[en];
+        int caLen;
+        if (cd instanceof ArrayDecoder ad) {
+            caLen = ad.decode(bytes, offset, length, ca);
+        } else {
+            try {
+                caLen = decodeWithDecoder(cd, ca, bytes, offset, length);
+            } catch (CharacterCodingException x) {
+                // Substitution is enabled, so this shouldn't happen
+                throw new Error(x);
+            }
+        }
+        return caLen == en ? ca : Arrays.copyOf(ca, caLen);
+    }
+
+    private static int decodeWithDecoder(CharsetDecoder cd, char[] dst, byte[] src, int offset, int length)
+                                            throws CharacterCodingException {
+        ByteBuffer bb = ByteBuffer.wrap(src, offset, length);
+        CharBuffer cb = CharBuffer.wrap(dst, 0, dst.length);
+        CoderResult cr = cd.decode(bb, cb, true);
+        if (!cr.isUnderflow())
+            cr.throwException();
+        cr = cd.flush(cb);
+        if (!cr.isUnderflow())
+            cr.throwException();
+        return cb.position();
+    }
+
+    private static int scale(int len, float expansionFactor) {
+        // We need to perform double, not float, arithmetic; otherwise
+        // we lose low order bits when len is larger than 2**24.
+        return (int)(len * (double)expansionFactor);
+    }
+
+    private static byte[] encode(Charset cs, char[] val) {
+        if (cs == UTF_8.INSTANCE) {
+            return encodeUTF8_UTF16(val);
+        } else if (cs == ISO_8859_1.INSTANCE) {
+            return encodeSingleByte(val, 0xff);
+        } else if (cs == US_ASCII.INSTANCE) {
+            return encodeSingleByte(val, 0x7f);
+        }
+        return encodeWithEncoder(cs, val);
+    }
+
+    private static byte[] encodeWithEncoder(Charset cs, char[] val) {
+        CharsetEncoder ce = cs.newEncoder();
+        int len = val.length;
+        int en = scale(len, ce.maxBytesPerChar());
+        byte[] ba = new byte[en];
+        if (len == 0) {
+            return ba;
+        }
+        // fastpath with ArrayEncoder implies `doReplace`.
+        if (ce instanceof ArrayEncoder ae) {
+            int blen = ae.encode(val, 0, len, ba);
+            if (blen != -1) {
+                return blen == en ? ba : Arrays.copyOf(ba, blen);
+            }
+        }
+        ce.onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        ByteBuffer bb = ByteBuffer.wrap(ba);
+        CharBuffer cb = CharBuffer.wrap(val, 0, len);
+        try {
+            CoderResult cr = ce.encode(cb, bb, true);
+            if (!cr.isUnderflow())
+                cr.throwException();
+            cr = ce.flush(bb);
+            if (!cr.isUnderflow())
+                cr.throwException();
+        } catch (CharacterCodingException x) {
+            throw new Error(x);
+        }
+        return bb.position() == en ? ba : Arrays.copyOf(ba, bb.position());
+    }
+
+    // encodeASCII and encode8859_1: a character above max, or a surrogate
+    // pair, becomes one '?'.
+    private static byte[] encodeSingleByte(char[] val, int max) {
+        int len = val.length;
+        byte[] dst = new byte[len];
+        int dp = 0;
+        for (int i = 0; i < len; i++) {
+            char c = val[i];
+            if (c <= max) {
+                dst[dp++] = (byte) c;
+                continue;
+            }
+            if (Character.isHighSurrogate(c) && i + 1 < len &&
+                    Character.isLowSurrogate(val[i + 1])) {
+                i++;
+            }
+            dst[dp++] = '?';
+        }
+        return dp == len ? dst : Arrays.copyOf(dst, dp);
+    }
+
+    private static boolean isNotContinuation(int b) {
+        return (b & 0xc0) != 0x80;
+    }
+
+    private static boolean isMalformed3(int b1, int b2, int b3) {
+        return (b1 == (byte)0xe0 && (b2 & 0xe0) == 0x80) ||
+                (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80;
+    }
+
+    private static boolean isMalformed3_2(int b1, int b2) {
+        return (b1 == (byte)0xe0 && (b2 & 0xe0) == 0x80) ||
+                (b2 & 0xc0) != 0x80;
+    }
+
+    private static boolean isMalformed4(int b2, int b3, int b4) {
+        return (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 ||
+                (b4 & 0xc0) != 0x80;
+    }
+
+    private static boolean isMalformed4_2(int b1, int b2) {
+        return (b1 == 0xf0 && (b2 < 0x90 || b2 > 0xbf)) ||
+                (b1 == 0xf4 && (b2 & 0xf0) != 0x80) ||
+                (b2 & 0xc0) != 0x80;
+    }
+
+    private static boolean isMalformed4_3(int b3) {
+        return (b3 & 0xc0) != 0x80;
+    }
+
+    private static char decode2(int b1, int b2) {
+        return (char)(((b1 << 6) ^ b2) ^
+                (((byte) 0xC0 << 6) ^
+                        ((byte) 0x80 << 0)));
+    }
+
+    private static char decode3(int b1, int b2, int b3) {
+        return (char)((b1 << 12) ^
+                (b2 <<  6) ^
+                (b3 ^
+                        (((byte) 0xE0 << 12) ^
+                                ((byte) 0x80 <<  6) ^
+                                ((byte) 0x80 <<  0))));
+    }
+
+    private static int decode4(int b1, int b2, int b3, int b4) {
+        return ((b1 << 18) ^
+                (b2 << 12) ^
+                (b3 <<  6) ^
+                (b4 ^
+                        (((byte) 0xF0 << 18) ^
+                                ((byte) 0x80 << 12) ^
+                                ((byte) 0x80 <<  6) ^
+                                ((byte) 0x80 <<  0))));
+    }
+
+    private static int malformed3(byte[] src, int sp) {
+        int b1 = src[sp++];
+        int b2 = src[sp];    // no need to lookup b3
+        return ((b1 == (byte)0xe0 && (b2 & 0xe0) == 0x80) ||
+                isNotContinuation(b2)) ? 1 : 2;
+    }
+
+    private static int malformed4(byte[] src, int sp) {
+        // we don't care the speed here
+        int b1 = src[sp++] & 0xff;
+        int b2 = src[sp++] & 0xff;
+        if (b1 > 0xf4 ||
+                (b1 == 0xf0 && (b2 < 0x90 || b2 > 0xbf)) ||
+                (b1 == 0xf4 && (b2 & 0xf0) != 0x80) ||
+                isNotContinuation(b2))
+            return 1;
+        if (isNotContinuation(src[sp]))
+            return 2;
+        return 3;
+    }
+
+    private static int decodeUTF8_UTF16(byte[] src, int sp, int sl, char[] dst, int dp) {
+        while (sp < sl) {
+            int b1 = src[sp++];
+            if (b1 >= 0) {
+                dst[dp++] = (char) b1;
+            } else if ((b1 >> 5) == -2 && (b1 & 0x1e) != 0) {
+                if (sp < sl) {
+                    int b2 = src[sp++];
+                    if (isNotContinuation(b2)) {
+                        dst[dp++] = REPL;
+                        sp--;
+                    } else {
+                        dst[dp++] = decode2(b1, b2);
+                    }
+                    continue;
+                }
+                dst[dp++] = REPL;
+                break;
+            } else if ((b1 >> 4) == -2) {
+                if (sp + 1 < sl) {
+                    int b2 = src[sp++];
+                    int b3 = src[sp++];
+                    if (isMalformed3(b1, b2, b3)) {
+                        dst[dp++] = REPL;
+                        sp -= 3;
+                        sp += malformed3(src, sp);
+                    } else {
+                        char c = decode3(b1, b2, b3);
+                        if (Character.isSurrogate(c)) {
+                            dst[dp++] = REPL;
+                        } else {
+                            dst[dp++] = c;
+                        }
+                    }
+                    continue;
+                }
+                if (sp < sl && isMalformed3_2(b1, src[sp])) {
+                    dst[dp++] = REPL;
+                    continue;
+                }
+                dst[dp++] = REPL;
+                break;
+            } else if ((b1 >> 3) == -2) {
+                if (sp + 2 < sl) {
+                    int b2 = src[sp++];
+                    int b3 = src[sp++];
+                    int b4 = src[sp++];
+                    int uc = decode4(b1, b2, b3, b4);
+                    if (isMalformed4(b2, b3, b4) ||
+                            !Character.isSupplementaryCodePoint(uc)) { // shortest form check
+                        dst[dp++] = REPL;
+                        sp -= 4;
+                        sp += malformed4(src, sp);
+                    } else {
+                        dst[dp++] = Character.highSurrogate(uc);
+                        dst[dp++] = Character.lowSurrogate(uc);
+                    }
+                    continue;
+                }
+                b1 &= 0xff;
+                if (b1 > 0xf4 || sp < sl && isMalformed4_2(b1, src[sp] & 0xff)) {
+                    dst[dp++] = REPL;
+                    continue;
+                }
+                sp++;
+                dst[dp++] = REPL;
+                if (sp < sl && isMalformed4_3(src[sp])) {
+                    continue;
+                }
+                break;
+            } else {
+                dst[dp++] = REPL;
+            }
+        }
+        return dp;
+    }
+
+    private static byte[] encodeUTF8_UTF16(char[] val) {
+        int dp = 0;
+        int sp = 0;
+        int sl = val.length;
+        byte[] dst = new byte[sl * 3];
+        while (sp < sl) {
+            char c = val[sp++];
+            if (c < 0x80) {
+                dst[dp++] = (byte)c;
+            } else if (c < 0x800) {
+                dst[dp++] = (byte)(0xc0 | (c >> 6));
+                dst[dp++] = (byte)(0x80 | (c & 0x3f));
+            } else if (Character.isSurrogate(c)) {
+                int uc = -1;
+                char c2;
+                if (Character.isHighSurrogate(c) && sp < sl &&
+                        Character.isLowSurrogate(c2 = val[sp])) {
+                    uc = Character.toCodePoint(c, c2);
+                }
+                if (uc < 0) {
+                    dst[dp++] = '?';
+                } else {
+                    dst[dp++] = (byte)(0xf0 | ((uc >> 18)));
+                    dst[dp++] = (byte)(0x80 | ((uc >> 12) & 0x3f));
+                    dst[dp++] = (byte)(0x80 | ((uc >>  6) & 0x3f));
+                    dst[dp++] = (byte)(0x80 | (uc & 0x3f));
+                    sp++;  // 2 chars
+                }
+            } else {
+                // 3 bytes, 16 bits
+                dst[dp++] = (byte)(0xe0 | ((c >> 12)));
+                dst[dp++] = (byte)(0x80 | ((c >>  6) & 0x3f));
+                dst[dp++] = (byte)(0x80 | (c & 0x3f));
+            }
+        }
+        return dp == dst.length ? dst : Arrays.copyOf(dst, dp);
     }
 
     public boolean contentEquals(StringBuffer sb) {
@@ -291,39 +749,101 @@ public final class String implements CharSequence, Comparable<String>, Serializa
         return sb.toString();
     }
 
-    public String[] split(String regex) {
-        return split(regex, 0);
-    }
-
-    public String[] split(String regex, int limit) {
-        if (regex == null) throw new NullPointerException();
-        if (regex.length() == 0) return new String[] { this };
-        ArrayList<String> out = new ArrayList<>();
-        int from = 0;
-        int at;
-        while ((at = indexOf(regex, from)) >= 0) {
-            if (limit > 0 && out.size() + 1 >= limit) break;
-            out.add(substring(from, at));
-            from = at + regex.length();
-        }
-        out.add(substring(from));
-        return out.toArray(new String[out.size()]);
-    }
-
-    public String[] splitWithDelimiters(String regex, int limit) {
-        return split(regex, limit);
-    }
-
     public boolean matches(String regex) {
         return java.util.regex.Pattern.matches(regex, this);
     }
 
     public String replaceFirst(String regex, String replacement) {
-        return java.util.regex.Pattern.compile(regex).matcher(this).replaceAll(replacement);
+        return java.util.regex.Pattern.compile(regex).matcher(this).replaceFirst(replacement);
     }
 
     public String replaceAll(String regex, String replacement) {
         return java.util.regex.Pattern.compile(regex).matcher(this).replaceAll(replacement);
+    }
+
+    public String[] split(String regex, int limit) {
+        return split(regex, limit, false);
+    }
+
+    public String[] splitWithDelimiters(String regex, int limit) {
+        return split(regex, limit, true);
+    }
+
+    private String[] split(String regex, int limit, boolean withDelimiters) {
+        /* fastpath if the regex is a
+         * (1) one-char String and this character is not one of the
+         *     RegEx's meta characters ".$|()[{^?*+\\", or
+         * (2) two-char String and the first char is the backslash and
+         *     the second is not the ascii digit or ascii letter.
+         */
+        char ch = 0;
+        if (((regex.length() == 1 &&
+                ".$|()[{^?*+\\".indexOf(ch = regex.charAt(0)) == -1) ||
+                (regex.length() == 2 &&
+                        regex.charAt(0) == '\\' &&
+                        (((ch = regex.charAt(1))-'0')|('9'-ch)) < 0 &&
+                        ((ch-'a')|('z'-ch)) < 0 &&
+                        ((ch-'A')|('Z'-ch)) < 0)) &&
+                (ch < Character.MIN_HIGH_SURROGATE ||
+                        ch > Character.MAX_LOW_SURROGATE))
+        {
+            // All the checks above can potentially be constant folded by
+            // a JIT/AOT compiler when the regex is a constant string.
+            // That requires method inlining of the checks, which is only
+            // possible when the actual split logic is in a separate method
+            // because the large split loop can usually not be inlined.
+            return split(ch, limit, withDelimiters);
+        }
+        java.util.regex.Pattern pattern = java.util.regex.Pattern.compile(regex);
+        return withDelimiters
+                ? pattern.splitWithDelimiters(this, limit)
+                : pattern.split(this, limit);
+    }
+
+    private String[] split(char ch, int limit, boolean withDelimiters) {
+        int matchCount = 0;
+        int off = 0;
+        int next;
+        boolean limited = limit > 0;
+        ArrayList<String> list = new ArrayList<>();
+        String del = withDelimiters ? String.valueOf(ch) : null;
+        while ((next = indexOf(ch, off)) != -1) {
+            if (!limited || matchCount < limit - 1) {
+                list.add(substring(off, next));
+                if (withDelimiters) {
+                    list.add(del);
+                }
+                off = next + 1;
+                ++matchCount;
+            } else {    // last one
+                int last = length();
+                list.add(substring(off, last));
+                off = last;
+                ++matchCount;
+                break;
+            }
+        }
+        // If no match was found, return this
+        if (off == 0)
+            return new String[] {this};
+
+        // Add remaining segment
+        if (!limited || matchCount < limit)
+            list.add(substring(off, length()));
+
+        // Construct result
+        int resultSize = list.size();
+        if (limit == 0) {
+            while (resultSize > 0 && list.get(resultSize - 1).isEmpty()) {
+                resultSize--;
+            }
+        }
+        String[] result = new String[resultSize];
+        return list.subList(0, resultSize).toArray(result);
+    }
+
+    public String[] split(String regex) {
+        return split(regex, 0, false);
     }
 
     public static String join(CharSequence delimiter, CharSequence... elements) {

@@ -1,6 +1,7 @@
 import { TokenKind, type Token } from "./lexer.js";
 import type { ClassDecl, ClassType, Expr, FieldDecl, MethodDecl, Stmt, Type, TypeArg, TypeParam } from "./ast.js";
 import { hasKnownMethodOwnerPrefix } from "./method-registry.js";
+import { binaryTypeName, importedTypeName } from "./type-names.js";
 
 export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl[] {
   let pos = 0;
@@ -70,16 +71,24 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     return nextDepth;
   }
 
+  /**
+   * A type name as far as the imports and the known classes resolve it. A
+   * name that needs the types of this compilation unit stays as written,
+   * qualified or not, and the compiler resolves it.
+   */
   function resolveDeclaredClassName(name: string): string {
     if (name.includes("/")) return name;
-    if (name.includes(".")) return name.replace(/\./g, "/");
+    if (name.includes(".")) return binaryTypeName(name, resolveImportedSimpleName, hasKnownMethodOwnerPrefix) ?? name;
+    return resolveImportedSimpleName(name) ?? name;
+  }
+  function resolveImportedSimpleName(name: string): string | undefined {
     const explicit = importMap.get(name);
     if (explicit) return explicit;
     const javaLangCandidate = `java/lang/${name}`;
     if (packageImports.includes("java/lang") && hasKnownMethodOwnerPrefix(javaLangCandidate)) {
       return javaLangCandidate;
     }
-    return name;
+    return undefined;
   }
 
   // Type variables in scope (JLS 6.3): innermost scope last, name → erasure.
@@ -217,9 +226,9 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       if (match(TokenKind.Dot)) {
         if (match(TokenKind.Star)) {
           if (isStaticImport) {
-            staticWildcardImports.push(base.replace(/\./g, "/"));
+            staticWildcardImports.push(importedTypeName(base, hasKnownMethodOwnerPrefix));
           } else {
-            const internalBase = base.replace(/\./g, "/");
+            const internalBase = importedTypeName(base, hasKnownMethodOwnerPrefix);
             packageImports.push(internalBase);
             // Backward compatibility: if wildcard target looks like a type, allow unqualified static calls.
             if (/^[A-Z]/.test(base.split(".").pop() ?? "")) {
@@ -230,13 +239,13 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
           const member = expect(TokenKind.Ident).value;
           if (!isStaticImport) {
             const fqn = `${base}.${member}`;
-            importMap.set(member, fqn.replace(/\./g, "/"));
+            importMap.set(member, importedTypeName(fqn, hasKnownMethodOwnerPrefix));
           }
           // single static import is parsed but not resolved yet
         }
       } else if (!isStaticImport) {
         const simpleName = base.split(".").pop()!;
-        importMap.set(simpleName, base.replace(/\./g, "/"));
+        importMap.set(simpleName, importedTypeName(base, hasKnownMethodOwnerPrefix));
       } else {
         const lastDot = base.lastIndexOf(".");
         if (lastDot < 0) throw new Error(`Invalid static import near "${base}"`);

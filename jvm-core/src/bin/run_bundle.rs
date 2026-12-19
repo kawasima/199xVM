@@ -4,18 +4,27 @@ use std::fs;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 5 {
-        eprintln!("usage: run_bundle <bundle_or_jar>... <main_class> <method> <descriptor>");
+        eprintln!("usage: run_bundle <shim_bundle> <bundle_or_jar>... <main_class> <method> <descriptor>");
+        eprintln!("  The shim bundle is a JAR of the bootstrap loader's classes and resources.");
         eprintln!("  Files ending in .jar are loaded via the JAR loader.");
         eprintln!("  All other files are treated as flat bundle format.");
         std::process::exit(2);
     }
-    // Last 3 args are class, method, descriptor; everything before is input files
-    let input_files = &args[1..args.len() - 3];
+    // The shim bundle first, then the class path; the last 3 args are class, method, descriptor.
+    let shim = fs::read(&args[1]).unwrap_or_else(|e| {
+        eprintln!("failed to read {}: {}", args[1], e);
+        std::process::exit(2);
+    });
+    let input_files = &args[2..args.len() - 3];
     let main_class = &args[args.len() - 3];
     let method = &args[args.len() - 2];
     let descriptor = &args[args.len() - 1];
 
     let mut vm = jvm_core::interpreter::Vm::new();
+    if let Err(e) = vm.load_boot_jar(&shim) {
+        eprintln!("failed to load the shim bundle {}: {}", args[1], e);
+        std::process::exit(2);
+    }
 
     for path in input_files {
         let data = fs::read(path).unwrap_or_else(|e| {

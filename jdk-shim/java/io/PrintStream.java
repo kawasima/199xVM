@@ -400,10 +400,6 @@ public class PrintStream extends FilterOutputStream
      */
     @Override
     public void flush() {
-        if (usesNativeBridge()) {
-            nativeFlush();
-            return;
-        }
         synchronized (this) {
             try {
                 ensureOpen();
@@ -427,11 +423,6 @@ public class PrintStream extends FilterOutputStream
     public void close() {
         synchronized (this) {
             if (!closing) {
-                if (usesNativeBridge()) {
-                    closing = true;
-                    nativeFlush();
-                    return;
-                }
                 closing = true;
                 try {
                     textOut.close();
@@ -455,7 +446,7 @@ public class PrintStream extends FilterOutputStream
      *         invoked
      */
     public boolean checkError() {
-        if (out != null || usesNativeBridge())
+        if (out != null)
             flush();
         if (out instanceof PrintStream ps) {
             return ps.checkError();
@@ -489,56 +480,6 @@ public class PrintStream extends FilterOutputStream
         trouble = false;
     }
 
-    private boolean usesNativeBridge() {
-        return !closing && nativeBridgeEnabled();
-    }
-
-    private native boolean nativeBridgeEnabled();
-
-    private native void nativeWriteByte(int b);
-
-    private native void nativeWriteBytes(byte[] buf, int off, int len);
-
-    private native void nativeFlush();
-
-    private void writeString(String s, boolean newline) {
-        try {
-            synchronized (this) {
-                if (usesNativeBridge()) {
-                    byte[] bytes = s.getBytes(charset);
-                    nativeWriteBytes(bytes, 0, bytes.length);
-                    if (newline) {
-                        byte[] lineSeparator = System.lineSeparator().getBytes(charset);
-                        nativeWriteBytes(lineSeparator, 0, lineSeparator.length);
-                        if (autoFlush) {
-                            nativeFlush();
-                        }
-                    } else if (autoFlush && s.indexOf('\n') >= 0) {
-                        nativeFlush();
-                    }
-                    return;
-                }
-
-                ensureOpen();
-                textOut.write(s);
-                if (newline) {
-                    textOut.newLine();
-                }
-                textOut.flushBuffer();
-                charOut.flushBuffer();
-                if (autoFlush && (newline || s.indexOf('\n') >= 0)) {
-                    out.flush();
-                }
-            }
-        }
-        catch (InterruptedIOException x) {
-            Thread.currentThread().interrupt();
-        }
-        catch (IOException x) {
-            trouble = true;
-        }
-    }
-
     /*
      * Exception-catching, synchronized output operations,
      * which also implement the write() methods of OutputStream
@@ -559,12 +500,6 @@ public class PrintStream extends FilterOutputStream
      */
     @Override
     public void write(int b) {
-        if (usesNativeBridge()) {
-            nativeWriteByte(b);
-            if ((b == '\n') && autoFlush)
-                nativeFlush();
-            return;
-        }
         try {
             synchronized (this) {
                 ensureOpen();
@@ -598,12 +533,6 @@ public class PrintStream extends FilterOutputStream
      */
     @Override
     public void write(byte[] buf, int off, int len) {
-        if (usesNativeBridge()) {
-            nativeWriteBytes(buf, off, len);
-            if (autoFlush)
-                nativeFlush();
-            return;
-        }
         try {
             synchronized (this) {
                 ensureOpen();
@@ -676,6 +605,120 @@ public class PrintStream extends FilterOutputStream
         this.write(buf, 0, buf.length);
     }
 
+    /*
+     * The following private methods on the text- and character-output streams
+     * always flush the stream buffers, so that writes to the underlying byte
+     * stream occur as promptly as with the original PrintStream.
+     */
+
+    private void write(char[] buf) {
+        try {
+            synchronized (this) {
+                ensureOpen();
+                textOut.write(buf);
+                textOut.flushBuffer();
+                charOut.flushBuffer();
+                if (autoFlush) {
+                    for (int i = 0; i < buf.length; i++)
+                        if (buf[i] == '\n') {
+                            out.flush();
+                            break;
+                        }
+                }
+            }
+        } catch (InterruptedIOException x) {
+            Thread.currentThread().interrupt();
+        } catch (IOException x) {
+            trouble = true;
+        }
+    }
+
+    // Used to optimize away back-to-back flushing and synchronization when
+    // using println, but since subclasses could exist which depend on
+    // observing a call to print followed by newLine() we only use this if
+    // getClass() == PrintStream.class to avoid compatibility issues.
+    private void writeln(char[] buf) {
+        try {
+            synchronized (this) {
+                ensureOpen();
+                textOut.write(buf);
+                textOut.newLine();
+                textOut.flushBuffer();
+                charOut.flushBuffer();
+                if (autoFlush)
+                    out.flush();
+            }
+        }
+        catch (InterruptedIOException x) {
+            Thread.currentThread().interrupt();
+        }
+        catch (IOException x) {
+            trouble = true;
+        }
+    }
+
+    private void write(String s) {
+        try {
+            synchronized (this) {
+                ensureOpen();
+                textOut.write(s);
+                textOut.flushBuffer();
+                charOut.flushBuffer();
+                if (autoFlush && (s.indexOf('\n') >= 0))
+                    out.flush();
+            }
+        }
+        catch (InterruptedIOException x) {
+            Thread.currentThread().interrupt();
+        }
+        catch (IOException x) {
+            trouble = true;
+        }
+    }
+
+    // Used to optimize away back-to-back flushing and synchronization when
+    // using println, but since subclasses could exist which depend on
+    // observing a call to print followed by newLine we only use this if
+    // getClass() == PrintStream.class to avoid compatibility issues.
+    private void writeln(String s) {
+        try {
+            synchronized (this) {
+                ensureOpen();
+                textOut.write(s);
+                textOut.newLine();
+                textOut.flushBuffer();
+                charOut.flushBuffer();
+                if (autoFlush)
+                    out.flush();
+            }
+        }
+        catch (InterruptedIOException x) {
+            Thread.currentThread().interrupt();
+        }
+        catch (IOException x) {
+            trouble = true;
+        }
+    }
+
+    private void newLine() {
+        try {
+            synchronized (this) {
+                ensureOpen();
+                textOut.newLine();
+                textOut.flushBuffer();
+                charOut.flushBuffer();
+                if (autoFlush)
+                    out.flush();
+            }
+        }
+        catch (InterruptedIOException x) {
+            Thread.currentThread().interrupt();
+        }
+        catch (IOException x) {
+            trouble = true;
+        }
+    }
+
     /* Methods that do not terminate lines */
 
     /**
@@ -689,7 +732,7 @@ public class PrintStream extends FilterOutputStream
      * @see Charset#defaultCharset()
      */
     public void print(boolean b) {
-        writeString(String.valueOf(b), false);
+        write(String.valueOf(b));
     }
 
     /**
@@ -702,7 +745,7 @@ public class PrintStream extends FilterOutputStream
      * @see Charset#defaultCharset()
      */
     public void print(char c) {
-        writeString(String.valueOf(c), false);
+        write(String.valueOf(c));
     }
 
     /**
@@ -717,7 +760,7 @@ public class PrintStream extends FilterOutputStream
      * @see Charset#defaultCharset()
      */
     public void print(int i) {
-        writeString(String.valueOf(i), false);
+        write(String.valueOf(i));
     }
 
     /**
@@ -732,7 +775,7 @@ public class PrintStream extends FilterOutputStream
      * @see Charset#defaultCharset()
      */
     public void print(long l) {
-        writeString(String.valueOf(l), false);
+        write(String.valueOf(l));
     }
 
     /**
@@ -747,7 +790,7 @@ public class PrintStream extends FilterOutputStream
      * @see Charset#defaultCharset()
      */
     public void print(float f) {
-        writeString(String.valueOf(f), false);
+        write(String.valueOf(f));
     }
 
     /**
@@ -762,7 +805,7 @@ public class PrintStream extends FilterOutputStream
      * @see Charset#defaultCharset()
      */
     public void print(double d) {
-        writeString(String.valueOf(d), false);
+        write(String.valueOf(d));
     }
 
     /**
@@ -777,7 +820,7 @@ public class PrintStream extends FilterOutputStream
      * @throws  NullPointerException  If {@code s} is {@code null}
      */
     public void print(char[] s) {
-        writeString(new String(s), false);
+        write(s);
     }
 
     /**
@@ -792,7 +835,7 @@ public class PrintStream extends FilterOutputStream
      * @see Charset#defaultCharset()
      */
     public void print(String s) {
-        writeString(String.valueOf(s), false);
+        write(String.valueOf(s));
     }
 
     /**
@@ -807,7 +850,7 @@ public class PrintStream extends FilterOutputStream
      * @see Charset#defaultCharset()
      */
     public void print(Object obj) {
-        writeString(String.valueOf(obj), false);
+        write(String.valueOf(obj));
     }
 
 
@@ -820,7 +863,7 @@ public class PrintStream extends FilterOutputStream
      * character ({@code '\n'}).
      */
     public void println() {
-        writeString("", true);
+        newLine();
     }
 
     /**
@@ -831,7 +874,14 @@ public class PrintStream extends FilterOutputStream
      * @param x  The {@code boolean} to be printed
      */
     public void println(boolean x) {
-        writeString(String.valueOf(x), true);
+        if (getClass() == PrintStream.class) {
+            writeln(String.valueOf(x));
+        } else {
+            synchronized (this) {
+                print(x);
+                newLine();
+            }
+        }
     }
 
     /**
@@ -842,7 +892,14 @@ public class PrintStream extends FilterOutputStream
      * @param x  The {@code char} to be printed.
      */
     public void println(char x) {
-        writeString(String.valueOf(x), true);
+        if (getClass() == PrintStream.class) {
+            writeln(String.valueOf(x));
+        } else {
+            synchronized (this) {
+                print(x);
+                newLine();
+            }
+        }
     }
 
     /**
@@ -853,7 +910,14 @@ public class PrintStream extends FilterOutputStream
      * @param x  The {@code int} to be printed.
      */
     public void println(int x) {
-        writeString(String.valueOf(x), true);
+        if (getClass() == PrintStream.class) {
+            writeln(String.valueOf(x));
+        } else {
+            synchronized (this) {
+                print(x);
+                newLine();
+            }
+        }
     }
 
     /**
@@ -864,7 +928,14 @@ public class PrintStream extends FilterOutputStream
      * @param x  a The {@code long} to be printed.
      */
     public void println(long x) {
-        writeString(String.valueOf(x), true);
+        if (getClass() == PrintStream.class) {
+            writeln(String.valueOf(x));
+        } else {
+            synchronized (this) {
+                print(x);
+                newLine();
+            }
+        }
     }
 
     /**
@@ -875,7 +946,14 @@ public class PrintStream extends FilterOutputStream
      * @param x  The {@code float} to be printed.
      */
     public void println(float x) {
-        writeString(String.valueOf(x), true);
+        if (getClass() == PrintStream.class) {
+            writeln(String.valueOf(x));
+        } else {
+            synchronized (this) {
+                print(x);
+                newLine();
+            }
+        }
     }
 
     /**
@@ -886,7 +964,14 @@ public class PrintStream extends FilterOutputStream
      * @param x  The {@code double} to be printed.
      */
     public void println(double x) {
-        writeString(String.valueOf(x), true);
+        if (getClass() == PrintStream.class) {
+            writeln(String.valueOf(x));
+        } else {
+            synchronized (this) {
+                print(x);
+                newLine();
+            }
+        }
     }
 
     /**
@@ -897,7 +982,14 @@ public class PrintStream extends FilterOutputStream
      * @param x  an array of chars to print.
      */
     public void println(char[] x) {
-        writeString(new String(x), true);
+        if (getClass() == PrintStream.class) {
+            writeln(x);
+        } else {
+            synchronized (this) {
+                print(x);
+                newLine();
+            }
+        }
     }
 
     /**
@@ -908,7 +1000,14 @@ public class PrintStream extends FilterOutputStream
      * @param x  The {@code String} to be printed.
      */
     public void println(String x) {
-        writeString(String.valueOf(x), true);
+        if (getClass() == PrintStream.class) {
+            writeln(String.valueOf(x));
+        } else {
+            synchronized (this) {
+                print(x);
+                newLine();
+            }
+        }
     }
 
     /**
@@ -921,7 +1020,17 @@ public class PrintStream extends FilterOutputStream
      * @param x  The {@code Object} to be printed.
      */
     public void println(Object x) {
-        writeString(String.valueOf(x), true);
+        String s = String.valueOf(x);
+        if (getClass() == PrintStream.class) {
+            // need to apply String.valueOf again since first invocation
+            // might return null
+            writeln(String.valueOf(s));
+        } else {
+            synchronized (this) {
+                print(s);
+                newLine();
+            }
+        }
     }
 
 

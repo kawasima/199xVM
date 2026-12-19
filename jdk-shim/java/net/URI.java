@@ -2784,7 +2784,7 @@ public final class URI
 
     // Encode a single non-ASCII char to UTF-8 percent-escape sequences
     private static void appendEncoded(StringBuilder sb, char c) {
-        byte[] bytes = String.valueOf(c).getBytes("UTF-8");
+        byte[] bytes = String.valueOf(c).getBytes(java.nio.charset.StandardCharsets.UTF_8);
         for (byte b : bytes) {
             int v = b & 0xff;
             if (v >= 0x80)
@@ -2846,7 +2846,7 @@ public final class URI
         }
 
         String ns = Normalizer.normalize(s, Normalizer.Form.NFC);
-        byte[] bytes = ns.getBytes("UTF-8");
+        byte[] bytes = ns.getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
         StringBuilder sb = new StringBuilder();
         for (byte rawByte : bytes) {
@@ -2926,7 +2926,7 @@ public final class URI
                 if (c != '%')
                     break;
             }
-            sb.append(new String(bb, 0, numBytes, "UTF-8"));
+            sb.append(new String(bb, 0, numBytes, java.nio.charset.StandardCharsets.UTF_8));
         }
 
         return sb.toString();

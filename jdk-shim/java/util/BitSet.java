@@ -33,6 +33,8 @@ import java.util.function.IntConsumer;
 import java.util.stream.IntStream;
 import java.util.stream.StreamSupport;
 
+import jdk.internal.util.ArraysSupport;
+
 /**
  * This class implements a vector of bits that grows as needed. Each
  * component of the bit set has a {@code boolean} value. The
@@ -107,7 +109,6 @@ public class BitSet implements Cloneable, java.io.Serializable {
     /* use serialVersionUID from JDK 1.0.2 for interoperability */
     @java.io.Serial
     private static final long serialVersionUID = 7997698588986878753L;
-    private static final int SOFT_MAX_ARRAY_LENGTH = Integer.MAX_VALUE - 8;
 
     /**
      * Given a bit index, return word index containing it.
@@ -1081,7 +1082,7 @@ public class BitSet implements Cloneable, java.io.Serializable {
             return false;
 
         // Check words in use by both BitSets
-        return mismatch(words, 0, set.words, 0, wordsInUse) == -1;
+        return ArraysSupport.mismatch(words, 0, set.words, 0, wordsInUse) == -1;
     }
 
     /**
@@ -1183,7 +1184,7 @@ public class BitSet implements Cloneable, java.io.Serializable {
     public String toString() {
         checkInvariants();
 
-        final int MAX_INITIAL_CAPACITY = SOFT_MAX_ARRAY_LENGTH;
+        final int MAX_INITIAL_CAPACITY = ArraysSupport.SOFT_MAX_ARRAY_LENGTH;
         int numBits = (wordsInUse > 128) ?
             cardinality() : wordsInUse * BITS_PER_WORD;
         // Avoid overflow in the case of a humongous numBits
@@ -1395,15 +1396,6 @@ public class BitSet implements Cloneable, java.io.Serializable {
                 return -1;
             word = words[u];
         }
-    }
-
-    private static int mismatch(long[] a, int aFrom, long[] b, int bFrom, int len) {
-        for (int i = 0; i < len; i++) {
-            if (a[aFrom + i] != b[bFrom + i]) {
-                return i;
-            }
-        }
-        return -1;
     }
 
 }

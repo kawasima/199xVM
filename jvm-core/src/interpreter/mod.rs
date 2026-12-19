@@ -15,10 +15,13 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
 use crate::class_file::{
-    self, ClassFile, ConstantPoolEntry,
+    self, ClassFile, ConstantPool, ConstantPoolEntry, ConstantPoolRefs,
 };
+use cp_cache::{Resolved, ResolvedFieldEntry};
 use crate::heap::{JavaStringValue, JObject, JRef, JValue};
-use class_identity::{ClassId, ClassIdentityRegistry, ClassRecord, DefineClassError, LoaderId};
+use rustc_hash::{FxHashMap, FxHashSet};
+use class_identity::{ClassId, ClassIdentityRegistry, ClassKind, ClassRecord, DefineClassError};
+pub use class_identity::LoaderId;
 pub(crate) use method::Method;
 
 type OwnedJarArchive = zip::ZipArchive<std::io::Cursor<Vec<u8>>>;
@@ -27,17 +30,19 @@ const ACC_PUBLIC: u16 = 0x0001;
 const ACC_PRIVATE: u16 = 0x0002;
 const ACC_PROTECTED: u16 = 0x0004;
 const ACC_STATIC: u16 = 0x0008;
+const ACC_FINAL: u16 = 0x0010;
 const ACC_INTERFACE: u16 = 0x0200;
 const ACC_ABSTRACT: u16 = 0x0400;
 
 /// Loader-aware field resolution result for bytecode Fieldref entries.
 pub(super) struct ResolvedFieldTarget {
-    /// Not read yet: static field storage is still keyed by `owner_class`
-    /// until Phase 5 moves it to the declaring ClassId.
-    #[allow(dead_code)]
+    /// The class that declares the field, which holds a static field's value.
     pub owner_class_id: ClassId,
     pub owner_class: String,
     pub name: String,
+    /// Where an object holds the value of this instance field (see
+    /// [`Vm::instance_field_key`]).
+    pub key: String,
     pub descriptor: String,
     pub access_flags: u16,
     /// Set once the owner class has been initialized for a static access,
@@ -48,7 +53,7 @@ pub(super) struct ResolvedFieldTarget {
 /// ClassId → method name → descriptor → result per [`MethodLookupMode`].
 /// Nested so that a hit is found with `&str` keys, without allocating.
 type MethodLookupCache =
-    HashMap<ClassId, HashMap<String, HashMap<String, [Option<Rc<MethodLookup>>; 2]>>>;
+    FxHashMap<ClassId, FxHashMap<String, FxHashMap<String, [Option<Rc<MethodLookup>>; 2]>>>;
 
 /// Whether a method lookup implements resolution (JVMS 5.4.3.3) or
 /// selection (JVMS 5.4.6).
@@ -75,63 +80,22 @@ pub(super) enum MethodLookup {
     NotFound,
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct RegexCacheKey {
-    pattern: String,
-    flags: i32,
-}
-
-struct RegexCache {
-    capacity: usize,
-    order: VecDeque<RegexCacheKey>,
-    entries: HashMap<RegexCacheKey, regex::Regex>,
-}
-
-impl RegexCache {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            order: VecDeque::new(),
-            entries: HashMap::new(),
-        }
-    }
-
-    fn compile(&mut self, pattern: &str, flags: i32) -> Option<regex::Regex> {
-        let key = RegexCacheKey {
-            pattern: pattern.to_owned(),
-            flags,
-        };
-        if let Some(regex) = self.entries.get(&key).cloned() {
-            self.touch(&key);
-            return Some(regex);
-        }
-
-        let regex = regex::Regex::new(pattern).ok()?;
-        if self.capacity != 0 {
-            while self.entries.len() >= self.capacity {
-                let Some(lru_key) = self.order.pop_front() else {
-                    break;
-                };
-                self.entries.remove(&lru_key);
-            }
-            self.order.push_back(key.clone());
-            self.entries.insert(key, regex.clone());
-        }
-        Some(regex)
-    }
-
-    fn touch(&mut self, key: &RegexCacheKey) {
-        if let Some(pos) = self.order.iter().position(|existing| existing == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key.clone());
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{LazyClass, RegexCache, RegexCacheKey, Vm};
+    use super::{LazyClass, LoaderId, Vm};
     use std::io::{Cursor, Write};
+
+    /// The class file entry of the class the system loader defines as `name`.
+    fn lazy_class<'a>(vm: &'a Vm, name: &str) -> Option<&'a LazyClass> {
+        let class_id = vm.class_id_for_defined(LoaderId::SYSTEM, name)?;
+        vm.classes_by_id.get(&class_id)
+    }
+
+    fn parse_system_class(vm: &mut Vm, name: &str) {
+        if let Some(class_id) = vm.class_id_for_defined(LoaderId::SYSTEM, name) {
+            vm.ensure_class_ready_by_id(class_id);
+        }
+    }
 
     fn build_misnamed_jar() -> Vec<u8> {
         let mut archive = zip::ZipArchive::new(Cursor::new(include_bytes!("../../tests/test.jar").as_slice()))
@@ -178,11 +142,11 @@ mod tests {
         let mut vm = Vm::new();
         let count = vm.load_jar(include_bytes!("../../tests/test.jar")).expect("load_jar failed");
         assert!(count > 0, "expected at least one class in test JAR");
-        assert!(matches!(vm.classes.get("JarTestEntry"), Some(LazyClass::PendingJarEntry(_))));
+        assert!(matches!(lazy_class(&vm, "JarTestEntry"), Some(LazyClass::PendingJarEntry(_))));
 
-        vm.ensure_class_ready("JarTestEntry");
+        parse_system_class(&mut vm, "JarTestEntry");
 
-        assert!(matches!(vm.classes.get("JarTestEntry"), Some(LazyClass::Ready(_))));
+        assert!(matches!(lazy_class(&vm, "JarTestEntry"), Some(LazyClass::Ready(_))));
     }
 
     #[test]
@@ -190,12 +154,12 @@ mod tests {
         let mut vm = Vm::new();
         let count = vm.load_jar(&build_misnamed_jar()).expect("load_jar failed");
         assert_eq!(count, 1, "expected one class in misnamed jar");
-        assert!(matches!(vm.classes.get("wrong/Path"), Some(LazyClass::PendingJarEntry(_))));
-        assert!(vm.resolve_class("JarTestEntry").is_none(), "must not recover by internal name");
+        assert!(matches!(lazy_class(&vm, "wrong/Path"), Some(LazyClass::PendingJarEntry(_))));
+        assert!(vm.class("JarTestEntry").unwrap().is_none(), "must not recover by internal name");
 
-        vm.ensure_class_ready("wrong/Path");
+        parse_system_class(&mut vm, "wrong/Path");
 
-        match vm.classes.get("wrong/Path") {
+        match lazy_class(&vm, "wrong/Path") {
             Some(LazyClass::ParseError(err)) => {
                 assert!(err.contains("Class name mismatch"), "unexpected error: {err}");
                 assert!(err.contains("wrong/Path"), "unexpected error: {err}");
@@ -216,42 +180,20 @@ mod tests {
 
         for class_name in &class_names {
             assert!(
-                matches!(vm.classes.get(class_name), Some(LazyClass::PendingJarEntry(_))),
+                matches!(lazy_class(&vm, class_name), Some(LazyClass::PendingJarEntry(_))),
                 "expected pending jar entry before miss: {class_name}"
             );
         }
 
-        vm.ensure_class_ready("missing/Type");
+        vm.load_system_class("missing/Type").expect("a missing class is no error");
 
         for class_name in &class_names {
             assert!(
-                matches!(vm.classes.get(class_name), Some(LazyClass::PendingJarEntry(_))),
+                matches!(lazy_class(&vm, class_name), Some(LazyClass::PendingJarEntry(_))),
                 "packaged miss must not parse or rewrite pending entry: {class_name}"
             );
         }
-        assert!(vm.resolve_class("missing/Type").is_none(), "missing class must remain unresolved");
-    }
-
-    #[test]
-    fn regex_cache_evicts_least_recently_used_entry() {
-        let mut cache = RegexCache::new(2);
-        cache.compile("a", 0).expect("compile a");
-        cache.compile("b", 0).expect("compile b");
-        cache.compile("a", 0).expect("touch a");
-        cache.compile("c", 0).expect("compile c");
-
-        assert!(cache.entries.contains_key(&RegexCacheKey {
-            pattern: "a".to_owned(),
-            flags: 0,
-        }));
-        assert!(cache.entries.contains_key(&RegexCacheKey {
-            pattern: "c".to_owned(),
-            flags: 0,
-        }));
-        assert!(!cache.entries.contains_key(&RegexCacheKey {
-            pattern: "b".to_owned(),
-            flags: 0,
-        }));
+        assert!(vm.class("missing/Type").unwrap().is_none(), "missing class must remain unresolved");
     }
 
 }
@@ -284,20 +226,24 @@ pub(in crate::interpreter) enum LazyClass {
 
 mod annotations;
 mod bytecode;
+mod call_site;
 pub(crate) mod class_identity;
 pub(crate) mod cp_cache;
 mod descriptors;
 mod dispatch;
 mod frame;
 mod invoke;
+mod lambda;
 mod method;
 pub(crate) mod launcher;
 mod native_static;
 mod native_virtual;
+mod object_methods;
 mod reflection;
+mod string_concat;
+mod switch;
 pub(crate) mod trampoline;
 
-use descriptors::*;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -331,6 +277,38 @@ impl StdioMode {
             _ => Err(format!("Unsupported stdio mode: {spec}")),
         }
     }
+}
+
+/// The initialization state of a class (JVMS §5.5); a class not yet
+/// initialized has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassInit {
+    /// Its `<clinit>` (or a supertype's) is running on the current thread.
+    InProgress,
+    Done,
+    /// Initialization failed; the class is erroneous.
+    Failed,
+}
+
+/// The run-time state of one class: whether it has been initialized and
+/// the values of its static fields. Both belong to the class identity, so
+/// two classes of the same name under different loaders never share them.
+#[derive(Default)]
+struct ClassRuntimeState {
+    init: Option<ClassInit>,
+    static_fields: HashMap<String, JValue>,
+    /// How many instance fields the class and its superclasses declare,
+    /// counted at the first instantiation: a new object's field map is
+    /// allocated with room for them.
+    instance_field_count: Option<usize>,
+}
+
+/// The direct supertypes of a class, resolved when the class was loaded
+/// (JVMS 5.3.5): a class that has a ClassId has them, or failed to load.
+#[derive(Default)]
+struct ClassLinks {
+    superclass: Option<ClassId>,
+    interfaces: Rc<[ClassId]>,
 }
 
 /// The execution state of a green thread.
@@ -543,47 +521,48 @@ impl Scheduler {
 
 /// The central virtual machine that holds loaded classes and drives execution.
 pub struct Vm {
-    /// Legacy class registry: keyed by internal name (`net/unit8/raoh/Result`).
-    /// Loader-scoped identity truth lives in `class_identities`; this map remains
-    /// as the Phase 1 bytecode storage path until execution is migrated.
-    /// Entries start as `LazyClass::PendingBytes`/`PendingJarEntry` and are promoted to
-    /// `LazyClass::Ready` (parsed `ClassFile`) on first access.
-    pub(in crate::interpreter) classes: HashMap<String, LazyClass>,
-    /// Loader-scoped bytecode storage for classes whose plain binary name is not
-    /// enough to identify the defining class.
-    pub(in crate::interpreter) classes_by_id: HashMap<ClassId, LazyClass>,
-    /// ClassId of the class whose bytes occupy `classes[name]`, so name-keyed
-    /// lookups keep the identity of the class they actually found.
-    class_ids_by_name: HashMap<String, ClassId>,
+    /// The class file of each class or interface, by identity. Entries start
+    /// as `LazyClass::PendingBytes`/`PendingJarEntry` and become
+    /// `LazyClass::Ready` when the class is loaded.
+    pub(in crate::interpreter) classes_by_id: FxHashMap<ClassId, LazyClass>,
     /// The methods each class declares, built on first lookup.
-    method_tables: HashMap<ClassId, Rc<[Rc<Method>]>>,
+    method_tables: FxHashMap<ClassId, Rc<[Rc<Method>]>>,
     /// Positive method lookup results keyed by loader-scoped class identity.
     method_lookup_cache: MethodLookupCache,
-    /// Number of supertype resolutions that failed inside member lookups. A
-    /// lookup that saw a failure is not cached: the supertype may be defined later.
-    supertype_resolution_failures: u64,
-    /// Number of `<clinit>` methods currently running. While it is non-zero a
-    /// class in `clinit_done` may still fail its initialization.
-    pub(super) clinit_depth: u32,
+    /// The method selected (JVMS 5.4.6) for a receiver class and a resolved
+    /// method, by the resolved method's identity. Each entry holds the
+    /// resolved method too, so its address names no other method while the
+    /// entry exists.
+    selections: FxHashMap<(ClassId, *const Method), Selection>,
+    /// Every superclass and superinterface of a class, built on its first
+    /// subtype check.
+    supertypes: FxHashMap<ClassId, Rc<FxHashSet<ClassId>>>,
+    /// The direct supertypes of each loaded class.
+    class_links: FxHashMap<ClassId, Rc<ClassLinks>>,
+    /// Classes whose supertypes are being loaded, to detect a class that is
+    /// its own supertype (ClassCircularityError).
+    linking: FxHashSet<ClassId>,
+    /// Number of times a class whose bytes were replaced could not be linked
+    /// again. A lookup that saw such a failure is not cached.
+    /// How many classes call sites have spun, for their display names.
+    pub(in crate::interpreter) spun_classes: u64,
     /// Loader-owned class identity records for defining and initiating loaders.
     class_identities: ClassIdentityRegistry,
     /// Java ClassLoader object identity to VM LoaderId side table.
-    classloader_ids: HashMap<usize, LoaderId>,
+    classloader_ids: FxHashMap<usize, LoaderId>,
     /// VM LoaderId to Java ClassLoader object side table for Java-visible mirrors.
-    classloader_objects: HashMap<LoaderId, JRef>,
+    classloader_objects: FxHashMap<LoaderId, JRef>,
     /// Next dynamically assigned LoaderId. Built-in ids occupy 0 and 1.
     next_loader_id: u64,
     /// Interned strings cache keyed by UTF-16 content.
-    pub(in crate::interpreter) string_pool: HashMap<JavaStringValue, JRef>,
-    /// Static field storage keyed by class name → field name.
-    /// Avoids allocating a `"ClassName.fieldName"` string on every getstatic/putstatic.
-    pub(in crate::interpreter) static_fields: HashMap<String, HashMap<String, JValue>>,
-    /// Classes whose `<clinit>` has already been run successfully.
-    pub(in crate::interpreter) clinit_done: HashSet<String>,
-    /// Classes whose `<clinit>` threw an exception (erroneous state per JVMS §5.5).
-    pub(in crate::interpreter) clinit_failed: HashSet<String>,
+    pub(in crate::interpreter) string_pool: FxHashMap<JavaStringValue, JRef>,
+    /// Initialization state and static fields of each class (JVMS §5.5).
+    class_runtime: FxHashMap<ClassId, ClassRuntimeState>,
     /// Canonical Class objects keyed by loader-scoped class identity.
-    pub(in crate::interpreter) class_pool: HashMap<ClassId, JRef>,
+    pub(in crate::interpreter) class_pool: FxHashMap<ClassId, JRef>,
+    /// The class each mirror in `class_pool` stands for, keyed by the
+    /// mirror's address; `class_pool` keeps every mirror alive.
+    class_ids_by_mirror: FxHashMap<usize, ClassId>,
     /// Buffered `System.out.print` content until newline/println.
     pub(in crate::interpreter) stdout_buffer: String,
     /// Buffered `System.err.print` content until newline/println.
@@ -609,37 +588,74 @@ pub struct Vm {
     /// Green thread scheduler.
     pub(in crate::interpreter) scheduler: Scheduler,
     /// Object monitors keyed by object identity (Rc pointer address).
-    monitors: HashMap<usize, Monitor>,
-    /// Bounded LRU cache for compiled host-side regular expressions.
-    regex_cache: RegexCache,
-    /// Materialized non-class resources from loaded JARs, keyed by path.
-    pub resources: HashMap<String, Vec<u8>>,
-    /// Non-class resources that still point at compressed JAR entries.
-    pending_resources: HashMap<String, JarEntryRef>,
+    monitors: FxHashMap<usize, Monitor>,
     /// Parsed ZIP archives kept alive so lazy entry reads do not re-scan the central directory.
     jar_archives: Vec<OwnedJarArchive>,
+    /// The class path of each built-in class loader: the JARs loaded for it,
+    /// as indices into `jar_archives`, in the order they were loaded. A
+    /// loader's resources are the entries of these JARs.
+    class_paths: FxHashMap<LoaderId, Vec<usize>>,
+}
+
+/// The built-in class loader a `resource:` URL names
+/// (`sun.net.www.protocol.resource.Handler`): `boot` for the bootstrap
+/// loader, `app` for the system (application) loader.
+pub(in crate::interpreter) fn builtin_loader_named(name: &str) -> Option<LoaderId> {
+    match name {
+        "boot" => Some(LoaderId::BOOTSTRAP),
+        "app" => Some(LoaderId::SYSTEM),
+        _ => None,
+    }
+}
+
+/// A method selection: the resolved method, then the method selected for it.
+type Selection = (Rc<Method>, Rc<Method>);
+
+/// The time a JAR entry was last modified, in milliseconds since the epoch,
+/// as `ZipEntry.getTime` gives it: the modification time of its extended
+/// timestamp field (`extended`, in seconds) if it has one, else its MS-DOS
+/// date and time, which `ZipEntry` reads in the default time zone, UTC in
+/// this VM. 0 when the entry has neither.
+fn jar_entry_time(extended: Option<u32>, dos: Option<zip::DateTime>) -> i64 {
+    if let Some(seconds) = extended {
+        return i64::from(seconds) * 1000;
+    }
+    let Some(time) = dos else {
+        return 0;
+    };
+    // Days from 1970-01-01 to the date in the proleptic Gregorian calendar
+    // (the days_from_civil algorithm of Howard Hinnant).
+    let (month, day) = (i64::from(time.month()), i64::from(time.day()));
+    let year = i64::from(time.year()) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = i64::from(time.hour()) * 3600 + i64::from(time.minute()) * 60 + i64::from(time.second());
+    (days * 86_400 + seconds) * 1000
 }
 
 impl Vm {
     /// Create an empty VM with a main thread.
     pub fn new() -> Self {
         Vm {
-            classes: HashMap::new(),
-            classes_by_id: HashMap::new(),
-            class_ids_by_name: HashMap::new(),
-            method_tables: HashMap::new(),
-            method_lookup_cache: HashMap::new(),
-            supertype_resolution_failures: 0,
-            clinit_depth: 0,
+            classes_by_id: FxHashMap::default(),
+            method_tables: FxHashMap::default(),
+            method_lookup_cache: FxHashMap::default(),
+            selections: FxHashMap::default(),
+            supertypes: FxHashMap::default(),
+            class_links: FxHashMap::default(),
+            linking: FxHashSet::default(),
+            spun_classes: 0,
             class_identities: ClassIdentityRegistry::new(),
-            classloader_ids: HashMap::new(),
-            classloader_objects: HashMap::new(),
+            classloader_ids: FxHashMap::default(),
+            classloader_objects: FxHashMap::default(),
             next_loader_id: 2,
-            string_pool: HashMap::new(),
-            static_fields: HashMap::new(),
-            clinit_done: HashSet::new(),
-            clinit_failed: HashSet::new(),
-            class_pool: HashMap::new(),
+            string_pool: FxHashMap::default(),
+            class_runtime: FxHashMap::default(),
+            class_pool: FxHashMap::default(),
+            class_ids_by_mirror: FxHashMap::default(),
             stdout_buffer: String::new(),
             stderr_buffer: String::new(),
             stdin_mode: StdioMode::Pipe,
@@ -652,16 +668,10 @@ impl Vm {
             system_stdin: None,
             system_classloader: None,
             scheduler: Scheduler::new(),
-            monitors: HashMap::new(),
-            regex_cache: RegexCache::new(64),
-            resources: HashMap::new(),
-            pending_resources: HashMap::new(),
+            monitors: FxHashMap::default(),
             jar_archives: Vec::new(),
+            class_paths: FxHashMap::default(),
         }
-    }
-
-    pub(super) fn compile_regex_cached(&mut self, pattern: &str, flags: i32) -> Option<regex::Regex> {
-        self.regex_cache.compile(pattern, flags)
     }
 
     fn read_jar_entry(&mut self, entry: &JarEntryRef) -> Result<Vec<u8>, String> {
@@ -973,18 +983,18 @@ impl Vm {
             return Err("java/lang/IllegalThreadStateException: thread already started".to_owned());
         }
 
+        // The thread runs Thread.runThread(), which runs run() and handles
+        // what the VM handles around it in the JDK.
+        let thread = self.core_class_id("java/lang/Thread")?;
+        let body = self
+            .find_method_owner_by_class_id(thread, "runThread", "()V")
+            .ok_or_else(|| "java/lang/NoSuchMethodError: java.lang.Thread.runThread()V".to_owned())?;
         let id = self.scheduler.spawn(Some(Rc::clone(&thread_obj)));
-
-        // Build a frame for `run()V` on the Thread object.
-        let class_name = thread_obj.borrow().class_name.clone();
-        match self.invoke_by_name(thread_obj, &class_name, "run", "()V", vec![], false)? {
+        match self.invoke_method(&body, Some(thread_obj), vec![], false)? {
             method::Invoked::Frame(frame_info) => {
                 self.scheduler.thread_mut(id).unwrap().call_stack.push(frame_info);
             }
-            method::Invoked::Returned(_) => {
-                // A native run() already finished.
-                self.scheduler.thread_mut(id).unwrap().state = ThreadState::Terminated;
-            }
+            method::Invoked::Returned(_) => unreachable!("Thread.runThread() is bytecode"),
         }
         Ok(id)
     }
@@ -1002,28 +1012,89 @@ impl Vm {
     }
 
     /// Get the java.lang.Thread object for the current thread.
-    /// Creates one lazily for the main thread if it doesn't exist.
-    pub(in crate::interpreter) fn current_thread_object(&mut self) -> JRef {
+    pub(in crate::interpreter) fn current_thread_object(&mut self) -> Result<JRef, String> {
         if let Some(ref obj) = self.scheduler.current_thread().thread_object {
-            return Rc::clone(obj);
+            return Ok(Rc::clone(obj));
         }
-        // Main thread — create a Thread object lazily.
-        // Use tid=0 to avoid collision with Thread.nextId which starts at 1.
-        let obj = JObject::new("java/lang/Thread");
-        {
-            let mut b = obj.borrow_mut();
-            b.fields.insert("tid".to_owned(), JValue::Int(0));
-            b.fields.insert("name".to_owned(), JValue::Ref(Some(self.intern_string("main"))));
-            b.fields.insert("priority".to_owned(), JValue::Int(5));
-            b.fields.insert("daemon".to_owned(), JValue::Int(0));
+        self.main_thread_object()
+    }
+
+    /// The main thread's java.lang.Thread object, made on first use: the VM
+    /// starts the main thread without one. Every other thread is started
+    /// from its object. As HotSpot's `create_initial_thread` does, the object
+    /// is the main thread's before `Thread(ThreadGroup, String)` constructs
+    /// it in the main thread group, so the constructor's parent thread is
+    /// itself; then, as `System.initPhase3` does, its context class loader
+    /// is set to the system class loader.
+    fn main_thread_object(&mut self) -> Result<JRef, String> {
+        if let Some(obj) = self.scheduler.thread(0).and_then(|t| t.thread_object.clone()) {
+            return Ok(obj);
         }
-        self.scheduler.current_thread_mut().thread_object = Some(Rc::clone(&obj));
-        obj
+        let thread_class = self.core_class_id("java/lang/Thread")?;
+        let obj = self.instantiate(thread_class)?;
+        self.scheduler.thread_mut(0).expect("the main thread exists").thread_object = Some(Rc::clone(&obj));
+        let constructed = self.construct_main_thread(thread_class, &obj);
+        if constructed.is_err() {
+            self.scheduler.thread_mut(0).expect("the main thread exists").thread_object = None;
+        }
+        constructed.map(|()| obj)
+    }
+
+    fn construct_main_thread(&mut self, thread_class: ClassId, obj: &JRef) -> Result<(), String> {
+        let group_class = self.core_class_id("java/lang/ThreadGroup")?;
+        self.ensure_class_init(group_class)?;
+        let main_group = self.static_field(group_class, "MAIN").cloned().unwrap_or(JValue::Ref(None));
+        let name = JValue::Ref(Some(self.intern_string("main")));
+        let constructor = self
+            .declared_method(thread_class, "<init>", "(Ljava/lang/ThreadGroup;Ljava/lang/String;)V")
+            .ok_or_else(|| "java/lang/NoSuchMethodError: java.lang.Thread.<init>(ThreadGroup, String)".to_owned())?;
+        let invoked = self.invoke_method(&constructor, Some(Rc::clone(obj)), vec![main_group, name], true)?;
+        self.complete_invocation(invoked)?;
+        let loader = self.system_class_loader()?;
+        self.invoke_virtual(
+            Rc::clone(obj),
+            "java/lang/Thread",
+            "setContextClassLoader",
+            "(Ljava/lang/ClassLoader;)V",
+            vec![JValue::Ref(Some(loader))],
+        )?;
+        Ok(())
     }
 
     /// Find the thread ID associated with a java.lang.Thread object.
     pub(in crate::interpreter) fn find_thread_id_by_object(&self, thread_obj: &JRef) -> Option<ThreadId> {
         self.scheduler.find_thread_id_by_object(thread_obj)
+    }
+
+    /// The ordinal of the `Thread.State` of a thread.
+    pub(in crate::interpreter) fn thread_status(&self, thread_obj: &JRef) -> i32 {
+        // Thread.State: NEW, RUNNABLE, BLOCKED, WAITING, TIMED_WAITING, TERMINATED.
+        let Some(id) = self.find_thread_id_by_object(thread_obj) else { return 0 };
+        match self.scheduler.thread(id).map(|t| t.state) {
+            Some(ThreadState::Runnable | ThreadState::Yielded) => 1,
+            Some(ThreadState::WaitingOnMonitor(_)) => 2,
+            Some(ThreadState::WaitingOnCondition(_) | ThreadState::Joining(_)) => 3,
+            Some(ThreadState::Sleeping) => 4,
+            Some(ThreadState::Terminated) | None => 5,
+        }
+    }
+
+    /// The java.lang.Thread objects of the threads that have not terminated.
+    pub(in crate::interpreter) fn live_thread_objects(&mut self) -> Result<Vec<JValue>, String> {
+        self.main_thread_object()?;
+        Ok(self.scheduler
+            .threads
+            .iter()
+            .filter(|t| t.state != ThreadState::Terminated)
+            .filter_map(|t| t.thread_object.clone())
+            .map(|t| JValue::Ref(Some(t)))
+            .collect())
+    }
+
+    /// Whether the current thread holds the monitor of `obj`.
+    pub(in crate::interpreter) fn holds_lock(&self, obj: &JRef) -> bool {
+        let thread_id = self.scheduler.current_thread().id;
+        self.monitors.get(&Self::object_id(obj)).is_some_and(|m| m.owner == Some(thread_id))
     }
 
     /// Check if a thread (identified by its java.lang.Thread object) is alive.
@@ -1095,44 +1166,42 @@ impl Vm {
         loader_id
     }
 
-    /// Register a pre-parsed class file (always stored as `Ready`).
-    pub fn load_class(&mut self, class_file: ClassFile) {
-        self.load_class_with_loader(LoaderId::SYSTEM, class_file);
-    }
-
-    pub(crate) fn load_class_with_loader(
-        &mut self,
-        defining_loader: LoaderId,
-        class_file: ClassFile,
-    ) {
+    /// Register a pre-parsed class file with the system loader. A class of
+    /// that name that is already parsed is redefined, as JVMTI
+    /// `RedefineClasses` redefines a class: only its method bodies may
+    /// change, so it keeps its identity, its place in the hierarchy, its
+    /// fields and its static state, and every Method object of every other
+    /// class (with the call sites it has linked) stays as it is.
+    pub fn load_class(&mut self, class_file: ClassFile) -> Result<(), String> {
         let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
-        let class_id = self.register_defined_class(defining_loader, name.clone());
-        self.record_initiating_loader(defining_loader, name.clone(), class_id);
-        // A redefinition replaces the bytes behind an existing ClassId, so
-        // every resolution made against the old bytes is dropped.
-        if self.classes_by_id.contains_key(&class_id) {
-            self.forget_resolutions();
+        let class_id = self.register_defined_class(LoaderId::SYSTEM, name);
+        if let Some(LazyClass::Ready(old)) = self.classes_by_id.get(&class_id) {
+            if let Some(change) = unsupported_redefinition(old, &class_file) {
+                let detail = format!("class redefinition failed: attempted to {change}");
+                return Err(self.vm_error("java/lang/UnsupportedOperationException", detail));
+            }
+            self.forget_resolutions_against(class_id);
         }
-        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file.clone()));
-        self.class_ids_by_name.insert(name.clone(), class_id);
-        self.classes.insert(name, LazyClass::Ready(class_file));
+        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
+        Ok(())
     }
 
-    /// Register raw `.class` bytes for lazy parsing.
-    /// The class is parsed only when first accessed via [`Self::ensure_class_ready`].
-    /// If the class is already registered (e.g., as `Ready`), the existing entry is kept.
-    /// Drop every cached method table, method lookup and constant pool
-    /// resolution, so later code resolves against the classes now loaded.
-    fn forget_resolutions(&mut self) {
+    /// Drop what was derived from the bytes of `class_id`, which is being
+    /// redefined: its own methods, and the resolutions that may point at
+    /// them, which are rebuilt on demand. The hierarchy, field layouts and
+    /// other classes' methods do not depend on a method body.
+    fn forget_resolutions_against(&mut self, class_id: ClassId) {
+        self.method_tables.remove(&class_id);
         self.method_lookup_cache.clear();
-        self.method_tables.clear();
-        for class in self.classes_by_id.values().chain(self.classes.values()) {
+        self.selections.clear();
+        for class in self.classes_by_id.values() {
             if let LazyClass::Ready(cf) = class {
-                cf.constant_pool.cache.borrow_mut().iter_mut().for_each(|entry| *entry = None);
+                cf.constant_pool.cache.borrow_mut().iter_mut().filter(|entry| cp_cache::is_method(entry)).for_each(|entry| *entry = None);
             }
         }
     }
 
+    /// Register class bytes the system (application) class loader defines.
     pub fn load_lazy(&mut self, name: String, bytes: Vec<u8>) {
         self.load_lazy_with_loader(LoaderId::SYSTEM, name, bytes);
     }
@@ -1143,175 +1212,133 @@ impl Vm {
         name: String,
         bytes: Vec<u8>,
     ) -> ClassId {
-        let class_id = self.register_defined_class(defining_loader, name.clone());
-        self.record_initiating_loader(defining_loader, name.clone(), class_id);
+        let class_id = self.register_defined_class(defining_loader, name);
         self.classes_by_id
             .entry(class_id)
-            .or_insert_with(|| LazyClass::PendingBytes(bytes.clone()));
-        if !self.classes.contains_key(&name) {
-            self.class_ids_by_name.insert(name.clone(), class_id);
-            self.classes.insert(name, LazyClass::PendingBytes(bytes));
-        }
+            .or_insert_with(|| LazyClass::PendingBytes(bytes));
         class_id
     }
 
-    fn load_lazy_jar_entry(&mut self, name: String, entry: JarEntryRef) {
-        let class_id = self.register_defined_class(LoaderId::SYSTEM, name.clone());
-        self.record_initiating_loader(LoaderId::SYSTEM, name.clone(), class_id);
+    fn load_lazy_jar_entry(&mut self, defining_loader: LoaderId, name: String, entry: JarEntryRef) {
+        let class_id = self.register_defined_class(defining_loader, name);
         self.classes_by_id
             .entry(class_id)
-            .or_insert_with(|| LazyClass::PendingJarEntry(entry.clone()));
-        if !self.classes.contains_key(&name) {
-            self.class_ids_by_name.insert(name.clone(), class_id);
-            self.classes.insert(name, LazyClass::PendingJarEntry(entry));
-        }
+            .or_insert_with(|| LazyClass::PendingJarEntry(entry));
+    }
+
+    /// Load classes and resources of the class path from a JAR: the system
+    /// (application) class loader defines its classes.
+    /// Returns the number of classes loaded.
+    pub fn load_jar(&mut self, jar_bytes: &[u8]) -> Result<usize, String> {
+        self.load_jar_with_loader(LoaderId::SYSTEM, jar_bytes)
+    }
+
+    /// Load the JDK shim, a JAR of the Java SE platform's classes and
+    /// resources: the bootstrap class loader defines its classes, whose
+    /// `getClassLoader()` is null.
+    /// Returns the number of classes loaded.
+    pub fn load_boot_jar(&mut self, jar_bytes: &[u8]) -> Result<usize, String> {
+        self.load_jar_with_loader(LoaderId::BOOTSTRAP, jar_bytes)
     }
 
     /// Load classes and resources from a JAR (ZIP) byte array.
-    /// `.class` entries are registered lazily from their ZIP entry metadata; all other
-    /// non-directory entries are recorded and decompressed only on first access.
+    /// `.class` entries are registered lazily from their ZIP entry metadata.
+    /// The JAR goes at the end of the class path of `defining_loader`, whose
+    /// resources are then its entries too; an entry is decompressed only
+    /// when it is read.
     ///
     /// The ZIP entry path is treated as the canonical class name (`pkg/Foo.class` -> `pkg/Foo`).
     /// We intentionally do not scan class bodies to recover mismatched internal names:
     /// such JARs are nonstandard, and keeping that fallback would add decompression and
     /// parsing work to ordinary lazy-loading paths.
-    /// Returns the number of classes loaded.
-    pub fn load_jar(&mut self, jar_bytes: &[u8]) -> Result<usize, String> {
+    fn load_jar_with_loader(&mut self, defining_loader: LoaderId, jar_bytes: &[u8]) -> Result<usize, String> {
         use std::io::Cursor;
         let reader = Cursor::new(jar_bytes.to_vec());
-        let mut archive = zip::ZipArchive::new(reader)
+        let archive = zip::ZipArchive::new(reader)
             .map_err(|e| format!("Invalid JAR/ZIP: {e}"))?;
         let jar_id = self.jar_archives.len();
         let mut class_entries = Vec::new();
-        let mut resource_entries = Vec::new();
         let mut count = 0;
         for i in 0..archive.len() {
-            let file = archive.by_index(i)
-                .map_err(|e| format!("ZIP entry error: {e}"))?;
-            let name = file.name().to_owned();
+            // The name is in the central directory: opening the entry
+            // would read its local header and set up a decompressor.
+            let name = archive.name_for_index(i)
+                .ok_or_else(|| format!("ZIP entry error: no entry {i}"))?
+                .to_owned();
             let entry = JarEntryRef { jar_id, entry_index: i, entry_name: name.clone() };
             if let Some(class_name) = name.strip_suffix(".class") {
                 if !class_name.is_empty() {
                     class_entries.push((class_name.to_owned(), entry));
                     count += 1;
                 }
-            } else if !name.ends_with('/') {
-                resource_entries.push((name, entry));
             }
         }
         self.jar_archives.push(archive);
+        self.class_paths.entry(defining_loader).or_default().push(jar_id);
         for (class_name, entry) in class_entries {
-            self.load_lazy_jar_entry(class_name, entry);
-        }
-        for (name, entry) in resource_entries {
-            self.resources.remove(&name);
-            self.pending_resources.insert(name, entry);
+            self.load_lazy_jar_entry(defining_loader, class_name, entry);
         }
         Ok(count)
     }
 
-    /// Ensure the named class is fully parsed (`Ready`).
-    /// If the entry is pending, parses it in place and promotes it to `Ready`.
-    /// On parse failure the entry is set to `ParseError` so the failure is
-    /// diagnosable and repeated parse attempts are avoided.
-    /// Does nothing if the class is already `Ready`, `ParseError`, or not registered.
-    pub(in crate::interpreter) fn ensure_class_ready(&mut self, name: &str) {
-        if !matches!(
-            self.classes.get(name),
-            Some(LazyClass::PendingBytes(_) | LazyClass::PendingJarEntry(_))
-        ) {
-            return;
-        }
-        let pending = self.classes.remove(name);
-        let result = match pending {
-            Some(LazyClass::PendingBytes(bytes)) => class_file::parse(&bytes).map_err(|e| e.to_string()),
-            Some(LazyClass::PendingJarEntry(entry)) => match self.read_jar_entry(&entry) {
-                Ok(bytes) => match class_file::parse(&bytes) {
-                    Ok(cf) => {
-                        let actual_name = cf.constant_pool.class_name(cf.this_class);
-                        if actual_name == name {
-                            Ok(cf)
-                        } else {
-                            // We deliberately reject classes whose internal name disagrees with
-                            // the ZIP entry path. Recovering them would require a fallback scan
-                            // that penalizes the normal lazy-loading hot path for a nonstandard JAR.
-                            Err(format!(
-                                "Class name mismatch for {}: expected {}, found {}",
-                                entry.entry_name, name, actual_name
-                            ))
-                        }
-                    }
-                    Err(e) => Err(e.to_string()),
-                },
-                Err(e) => Err(e),
-            },
-            Some(other) => {
-                self.classes.insert(name.to_owned(), other);
-                return;
-            }
-            None => return,
+    /// The positions on the class path of the built-in `loader` of the JARs
+    /// that hold a resource named `name`, first one first. A name is
+    /// looked up as `ZipFile.getEntry` looks it up: a directory entry is
+    /// found also by its name without the trailing slash.
+    pub fn find_resources(&self, loader: LoaderId, name: &str) -> Vec<usize> {
+        let Some(class_path) = self.class_paths.get(&loader) else {
+            return Vec::new();
         };
-        match result {
-            Ok(cf) => {
-                if let Some(&class_id) = self.class_ids_by_name.get(name) {
-                    if matches!(
-                        self.classes_by_id.get(&class_id),
-                        Some(LazyClass::PendingBytes(_) | LazyClass::PendingJarEntry(_))
-                    ) {
-                        self.classes_by_id.insert(class_id, LazyClass::Ready(cf.clone()));
-                    }
-                }
-                self.classes.insert(name.to_owned(), LazyClass::Ready(cf));
-            }
-            Err(e) => {
-                eprintln!("Warning: failed to parse class '{name}': {e}");
-                self.classes.insert(name.to_owned(), LazyClass::ParseError(e));
-            }
-        }
+        (0..class_path.len())
+            .filter(|&jar| self.resource_entry(loader, jar, name).is_some())
+            .collect()
     }
 
-    pub fn has_resource(&self, name: &str) -> bool {
-        let normalized = name.strip_prefix('/').unwrap_or(name);
-        self.resources.contains_key(normalized) || self.pending_resources.contains_key(normalized)
-    }
-
-    pub fn read_resource(&mut self, name: &str) -> Result<Option<Vec<u8>>, String> {
-        let normalized = name.strip_prefix('/').unwrap_or(name);
-        if let Some(data) = self.resources.get(normalized) {
-            return Ok(Some(data.clone()));
-        }
-        let Some(entry) = self.pending_resources.get(normalized).cloned() else {
-            return Ok(None);
+    /// The JAR (an index into `jar_archives`) and the index of the entry of
+    /// the resource `name` of the JAR at position `jar` of the class path of
+    /// `loader`.
+    fn resource_entry(&self, loader: LoaderId, jar: usize, name: &str) -> Option<JarEntryRef> {
+        let jar_id = *self.class_paths.get(&loader)?.get(jar)?;
+        let archive = &self.jar_archives[jar_id];
+        let (entry_index, entry_name) = match archive.index_for_name(name) {
+            Some(index) => (index, name.to_owned()),
+            None if !name.is_empty() && !name.ends_with('/') => {
+                let directory = format!("{name}/");
+                (archive.index_for_name(&directory)?, directory)
+            }
+            None => return None,
         };
-        let data = self.read_jar_entry(&entry)?;
-        self.pending_resources.remove(normalized);
-        self.resources.insert(normalized.to_owned(), data.clone());
-        Ok(Some(data))
+        Some(JarEntryRef { jar_id, entry_index, entry_name })
     }
 
-    /// Return a reference to a parsed class.
-    /// Caller must have called `ensure_class_ready` first (or know the class is already Ready).
-    pub(in crate::interpreter) fn get_class(&self, name: &str) -> Option<&ClassFile> {
-        match self.classes.get(name)? {
-            LazyClass::Ready(cf) => Some(cf),
-            LazyClass::PendingBytes(_) | LazyClass::PendingJarEntry(_) | LazyClass::ParseError(_) => None,
+    /// The bytes of the resource `name` of the JAR at position `jar` of the
+    /// class path of `loader`, decompressed now: `None` when that JAR holds
+    /// no such resource.
+    pub fn read_resource(&mut self, loader: LoaderId, jar: usize, name: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.resource_entry(loader, jar, name) {
+            Some(entry) => self.read_jar_entry(&entry).map(Some),
+            None => Ok(None),
         }
     }
 
-    /// Ensure class is ready and return a reference to it.
-    pub(in crate::interpreter) fn resolve_class(&mut self, name: &str) -> Option<&ClassFile> {
-        self.ensure_class_ready(name);
-        self.get_class(name)
+    /// The size of the resource `name` of the JAR at position `jar` of the
+    /// class path of `loader`, and the time it was last modified in
+    /// milliseconds since the epoch, as `ZipEntry.getSize` and
+    /// `ZipEntry.getTime` give them: `None` when that JAR holds no such
+    /// resource.
+    pub fn resource_attributes(&mut self, loader: LoaderId, jar: usize, name: &str) -> Option<(u64, i64)> {
+        let entry = self.resource_entry(loader, jar, name)?;
+        let file = self.jar_archives[entry.jar_id].by_index_raw(entry.entry_index).ok()?;
+        let extended = file.extra_data_fields().find_map(|field| match field {
+            zip::extra_fields::ExtraField::ExtendedTimestamp(timestamp) => timestamp.mod_time(),
+            _ => None,
+        });
+        Some((file.size(), jar_entry_time(extended, file.last_modified())))
     }
 
-    /// Name under which `class_id` owns the name-keyed class table, if it does.
-    /// Such a class is parsed once: the parsed `ClassFile` is cloned into the
-    /// other table, and the clone shares its constant pool and cpCache (`Rc`).
-    fn shared_name_for_id(&self, class_id: ClassId) -> Option<String> {
-        let name = &self.class_record(class_id)?.internal_name;
-        (self.class_ids_by_name.get(name) == Some(&class_id)).then(|| name.clone())
-    }
-
+    /// Parse the class file of `class_id` if it is still pending. A class
+    /// file that cannot be parsed, or that names another class than the one
+    /// it was registered as, is recorded as a `ParseError`.
     pub(in crate::interpreter) fn ensure_class_ready_by_id(&mut self, class_id: ClassId) {
         if !matches!(
             self.classes_by_id.get(&class_id),
@@ -1319,85 +1346,52 @@ impl Vm {
         ) {
             return;
         }
-        if let Some(name) = self.shared_name_for_id(class_id) {
-            // Parsing through the name table also fills this entry.
-            self.ensure_class_ready(&name);
-            if let Some(LazyClass::Ready(cf)) = self.classes.get(&name) {
-                let cf = cf.clone();
-                self.classes_by_id.insert(class_id, LazyClass::Ready(cf));
-                return;
-            }
-        }
         let pending = self.classes_by_id.remove(&class_id);
         let expected_name = self
             .class_record(class_id)
             .map(|record| record.internal_name.clone())
             .unwrap_or_default();
-        let result = match pending {
-            Some(LazyClass::PendingBytes(bytes)) => class_file::parse(&bytes).map_err(|e| e.to_string()),
-            Some(LazyClass::PendingJarEntry(entry)) => match self.read_jar_entry(&entry) {
-                Ok(bytes) => match class_file::parse(&bytes) {
-                    Ok(cf) => {
-                        let actual_name = cf.constant_pool.class_name(cf.this_class);
-                        if actual_name == expected_name {
-                            Ok(cf)
-                        } else {
-                            Err(format!(
-                                "Class name mismatch for {}: expected {}, found {}",
-                                entry.entry_name, expected_name, actual_name
-                            ))
-                        }
-                    }
-                    Err(e) => Err(e.to_string()),
-                },
-                Err(e) => Err(e),
-            },
-            Some(other) => {
-                self.classes_by_id.insert(class_id, other);
-                return;
-            }
-            None => return,
-        };
-        match result {
-            Ok(cf) => {
-                self.classes_by_id.insert(class_id, LazyClass::Ready(cf));
-            }
-            Err(e) => {
-                eprintln!("Warning: failed to parse class '{expected_name}': {e}");
-                self.classes_by_id.insert(class_id, LazyClass::ParseError(e));
-            }
+        let parsed = match pending {
+            Some(LazyClass::PendingBytes(bytes)) => Ok(bytes),
+            Some(LazyClass::PendingJarEntry(entry)) => self.read_jar_entry(&entry),
+            _ => unreachable!("checked above"),
         }
+        .and_then(|bytes| class_file::parse(&bytes).map_err(|e| e.to_string()))
+        .and_then(|cf| {
+            let actual_name = cf.constant_pool.class_name(cf.this_class);
+            // A class whose internal name disagrees with the name it was
+            // registered under (a misplaced JAR entry) is rejected, not
+            // recovered: recovering would need a scan of every class.
+            if actual_name == expected_name {
+                Ok(cf)
+            } else {
+                Err(format!("Class name mismatch: expected {expected_name}, found {actual_name}"))
+            }
+        });
+        let entry = match parsed {
+            Ok(cf) => LazyClass::Ready(cf),
+            Err(e) => LazyClass::ParseError(e),
+        };
+        self.classes_by_id.insert(class_id, entry);
     }
 
     pub(in crate::interpreter) fn get_class_by_id(&self, class_id: ClassId) -> Option<&ClassFile> {
-        if let Some(entry) = self.classes_by_id.get(&class_id) {
-            return match entry {
-                LazyClass::Ready(cf) => Some(cf),
-                LazyClass::PendingBytes(_) | LazyClass::PendingJarEntry(_) | LazyClass::ParseError(_) => None,
-            };
+        match self.classes_by_id.get(&class_id)? {
+            LazyClass::Ready(cf) => Some(cf),
+            LazyClass::PendingBytes(_) | LazyClass::PendingJarEntry(_) | LazyClass::ParseError(_) => None,
         }
-        let name = &self.class_record(class_id)?.internal_name;
-        self.get_class(name)
     }
 
     pub(in crate::interpreter) fn resolve_class_by_id(&mut self, class_id: ClassId) -> Option<&ClassFile> {
         self.ensure_class_ready_by_id(class_id);
-        if self.classes_by_id.contains_key(&class_id) {
-            return self.get_class_by_id(class_id);
-        }
-        let name = self.class_record(class_id)?.internal_name.clone();
-        self.resolve_class(&name)
+        self.get_class_by_id(class_id)
     }
 
-    pub(in crate::interpreter) fn resolve_class_for_class_object(
-        &mut self,
-        class_object: &JRef,
-        internal_name: &str,
-    ) -> Option<&ClassFile> {
-        if let Some(class_id) = self.class_id_from_class_object(class_object) {
-            return self.resolve_class_by_id(class_id);
-        }
-        self.resolve_class(internal_name)
+    /// The class file of the class a `Class` object stands for; `None` for a
+    /// primitive type or an array class.
+    pub(in crate::interpreter) fn class_file_of_mirror(&mut self, mirror: &JRef) -> Option<&ClassFile> {
+        let class_id = self.class_id_from_class_object(mirror)?;
+        self.resolve_class_by_id(class_id)
     }
 
     /// Flush buffered PrintStream output (`print` without trailing `println`).
@@ -1490,6 +1484,12 @@ impl Vm {
         self.intern_string_value(JavaStringValue::new(s))
     }
 
+    /// The interned string of the CONSTANT_Utf8 at `index`, which a
+    /// CONSTANT_String refers to; it may hold unpaired surrogates.
+    pub(crate) fn string_constant(&mut self, cp: &[ConstantPoolEntry], index: u16) -> JRef {
+        self.intern_string_value(cp.string_value(index))
+    }
+
     pub fn intern_string_utf16(&mut self, utf16: Vec<u16>) -> JRef {
         self.intern_string_value(JavaStringValue::from_utf16(utf16))
     }
@@ -1569,16 +1569,35 @@ impl Vm {
     }
 
     /// Return (or lazily create) the singleton system ClassLoader instance.
-    pub(in crate::interpreter) fn get_or_create_system_classloader(&mut self) -> JRef {
-        if let Some(ref cl) = self.system_classloader {
-            return Rc::clone(cl);
+    /// The system class loader, the Java object of `LoaderId::SYSTEM`: JDK
+    /// `ClassLoaders.appClassLoader()`, made by running that class's
+    /// initialization on first use.
+    pub(in crate::interpreter) fn system_class_loader(&mut self) -> Result<JRef, String> {
+        if let Some(loader) = &self.system_classloader {
+            return Ok(Rc::clone(loader));
         }
-        let cl = JObject::new("java/lang/ClassLoader");
-        let object_id = Self::object_id(&cl);
-        self.classloader_ids.insert(object_id, LoaderId::SYSTEM);
-        self.classloader_objects.insert(LoaderId::SYSTEM, Rc::clone(&cl));
-        self.system_classloader = Some(Rc::clone(&cl));
-        cl
+        let loaders = self.core_class_id("jdk/internal/loader/ClassLoaders")?;
+        let app_loader = self
+            .find_method_owner_by_class_id(loaders, "appClassLoader", "()Ljava/lang/ClassLoader;")
+            .ok_or_else(|| "java/lang/NoSuchMethodError: jdk.internal.loader.ClassLoaders.appClassLoader()".to_owned())?;
+        self.ensure_initialized(&app_loader.class_initialized, app_loader.class_id)?;
+        let invoked = self.invoke_method(&app_loader, None, vec![], true)?;
+        let Some(loader) = self.complete_invocation(invoked)?.as_ref().cloned() else {
+            return Err(self.vm_error("java/lang/InternalError", "no application class loader".to_owned()));
+        };
+        self.classloader_ids.insert(Self::object_id(&loader), LoaderId::SYSTEM);
+        self.classloader_objects.insert(LoaderId::SYSTEM, Rc::clone(&loader));
+        self.system_classloader = Some(Rc::clone(&loader));
+        Ok(loader)
+    }
+
+    /// The Java object of `loader`: null for the bootstrap loader.
+    pub(in crate::interpreter) fn class_loader_object(&mut self, loader: LoaderId) -> Result<Option<JRef>, String> {
+        match loader {
+            LoaderId::BOOTSTRAP => Ok(None),
+            LoaderId::SYSTEM => self.system_class_loader().map(Some),
+            _ => Ok(self.classloader_objects.get(&loader).cloned()),
+        }
     }
 
     /// Set `pending_exception` to a `NoClassDefFoundError` for `name`.
@@ -1616,20 +1635,6 @@ impl Vm {
         *self.pending_exception_mut() = Some(exc);
     }
 
-    /// Set `pending_exception` to a `BootstrapMethodError` with a detail message.
-    pub(in crate::interpreter) fn throw_bootstrap_method_error(&mut self, detail: &str) {
-        let exc = self.new_vm_exception_message("java/lang/BootstrapMethodError", detail);
-        *self.pending_exception_mut() = Some(exc);
-    }
-
-    /// Set `pending_exception` to a `RuntimeException` with a detail message.
-    pub(in crate::interpreter) fn throw_runtime_exception(&mut self, detail: &str) {
-        let exc = JObject::new("java/lang/RuntimeException");
-        let msg = self.intern_string(detail.to_owned());
-        exc.borrow_mut().fields.insert("detailMessage".to_owned(), JValue::Ref(Some(msg)));
-        *self.pending_exception_mut() = Some(exc);
-    }
-
     /// Set `pending_exception` to a `ClassFormatError` carrying the parse error message.
     /// Used when a class entry exists as `LazyClass::ParseError` (malformed bytecode).
     pub(in crate::interpreter) fn throw_class_format_error(&mut self, parse_msg: &str) {
@@ -1637,56 +1642,11 @@ impl Vm {
         *self.pending_exception_mut() = Some(exc);
     }
 
-    /// Set `pending_exception` to a `LinkageError` carrying a detail message.
-    pub(in crate::interpreter) fn throw_linkage_error(&mut self, detail: &str) {
-        let exc = self.new_vm_exception_message("java/lang/LinkageError", detail);
-        *self.pending_exception_mut() = Some(exc);
-    }
-
-    fn class_object(&mut self, internal_name: impl Into<String>) -> JRef {
-        let internal_name = internal_name.into();
-        let class_id = self.class_id_for_mirror_name(&internal_name);
-        self.class_object_for_id(class_id)
-            .expect("class identity was just registered")
-    }
-
-    fn class_id_for_mirror_name(&mut self, internal_name: &str) -> ClassId {
-        self.class_id_for_defined(LoaderId::SYSTEM, internal_name)
-            .or_else(|| self.class_id_for_defined(LoaderId::BOOTSTRAP, internal_name))
-            .unwrap_or_else(|| {
-                let defining_loader = if Self::is_vm_defined_mirror_name(internal_name) {
-                    LoaderId::BOOTSTRAP
-                } else {
-                    LoaderId::SYSTEM
-                };
-                self.register_defined_class(defining_loader, internal_name.to_owned())
-            })
-    }
-
-    fn is_vm_defined_mirror_name(internal_name: &str) -> bool {
-        internal_name.starts_with('[')
-            || matches!(
-                internal_name,
-                "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double" | "void"
-            )
-    }
-
-    fn class_loader_ref_for_mirror(&mut self, defining_loader: LoaderId) -> Option<JRef> {
-        if defining_loader == LoaderId::BOOTSTRAP {
-            return None;
-        }
-        if defining_loader == LoaderId::SYSTEM {
-            return Some(self.get_or_create_system_classloader());
-        }
-        self.classloader_objects.get(&defining_loader).cloned()
-    }
-
     pub(crate) fn class_object_for_id(&mut self, class_id: ClassId) -> Option<JRef> {
         if let Some(r) = self.class_pool.get(&class_id) {
             return Some(Rc::clone(r));
         }
         let record = self.class_record(class_id)?.clone();
-        let loader_ref = self.class_loader_ref_for_mirror(record.defining_loader);
         let internal_name = self.intern_string(record.internal_name);
         let binary_name = self.intern_string(record.binary_name);
         let obj = JObject::new("java/lang/Class");
@@ -1698,61 +1658,53 @@ impl Vm {
             obj_ref
                 .fields
                 .insert("__name".to_owned(), JValue::Ref(Some(binary_name)));
-            obj_ref
-                .fields
-                .insert("__class_loader".to_owned(), JValue::Ref(loader_ref));
         }
+        self.class_ids_by_mirror.insert(Self::object_id(&obj), class_id);
         self.class_pool.insert(class_id, Rc::clone(&obj));
         Some(obj)
     }
 
     pub(crate) fn class_id_from_class_object(&self, class_object: &JRef) -> Option<ClassId> {
-        self.class_pool.iter().find_map(|(class_id, existing)| {
-            if Rc::ptr_eq(existing, class_object) {
-                Some(*class_id)
-            } else {
-                None
-            }
-        })
+        self.class_ids_by_mirror.get(&Self::object_id(class_object)).copied()
     }
 
-    /// Resolve a superclass or superinterface while searching for a member.
-    /// A failure skips that supertype without leaving the exception that
-    /// resolution threw pending, so it cannot surface at an unrelated call.
-    fn resolve_supertype_quietly(
-        &mut self,
-        class_id: ClassId,
-        cp: &[ConstantPoolEntry],
-        idx: u16,
-    ) -> Option<ClassId> {
-        let saved = self.pending_exception_mut().take();
-        match self.resolve_symbolic_class(class_id, cp, idx) {
-            Ok(id) => {
-                *self.pending_exception_mut() = saved;
-                Some(id)
-            }
-            Err(_) => {
-                self.supertype_resolution_failures += 1;
-                *self.pending_exception_mut() = saved;
-                None
-            }
+    /// The `Class` object of `class_id`.
+    pub(in crate::interpreter) fn mirror(&mut self, class_id: ClassId) -> JRef {
+        self.class_object_for_id(class_id).expect("every ClassId has a class record")
+    }
+
+    /// The class of `obj`. An object the VM made by naming one of the
+    /// platform classes (a String, an exception it throws) carries no
+    /// ClassId: its class is the one the bootstrap loader finds under that
+    /// name, recorded on the object the first time it is asked for. If the
+    /// bootstrap loader has no such class, the object has none.
+    pub(in crate::interpreter) fn object_class_id(&mut self, obj: &JRef) -> Option<ClassId> {
+        if let Some(class_id) = obj.borrow().class_id {
+            return Some(class_id);
         }
+        let class_name = obj.borrow().class_name.clone();
+        let saved = self.pending_exception_mut().take();
+        let class_id = self.core_class_id(&class_name);
+        *self.pending_exception_mut() = saved;
+        let class_id = class_id.ok()?;
+        obj.borrow_mut().class_id = Some(class_id);
+        Some(class_id)
     }
 
+    /// Resolve the class `internal_name` that `caller_class_id` names (JVMS
+    /// 5.4.3.1): a class names itself, and every other class is loaded with
+    /// the caller's defining loader as the initiating loader.
     pub(crate) fn resolve_symbolic_class(
         &mut self,
         caller_class_id: ClassId,
-        cp: &[ConstantPoolEntry],
+        cp: &ConstantPool,
         idx: u16,
     ) -> Result<ClassId, String> {
-        let name = match cp.get(idx as usize) {
-            Some(ConstantPoolEntry::Class { name_index }) => match cp.get(*name_index as usize) {
-                Some(ConstantPoolEntry::Utf8(name)) => name.clone(),
-                _ => return Err(format!("java/lang/NoClassDefFoundError: invalid class reference #{idx}")),
-            },
-            _ => return Err(format!("java/lang/NoClassDefFoundError: invalid class reference #{idx}")),
-        };
-        self.resolve_symbolic_class_name(caller_class_id, &name)
+        let resolved = self.resolve_cached(&cp.cache, idx, |vm| {
+            vm.resolve_symbolic_class_name(caller_class_id, cp.class_name(idx)).map(Resolved::Class)
+        })?;
+        let Resolved::Class(class_id) = resolved else { unreachable!("a Class entry resolves to a class") };
+        Ok(class_id)
     }
 
     pub(crate) fn resolve_symbolic_class_name(
@@ -1760,143 +1712,414 @@ impl Vm {
         caller_class_id: ClassId,
         internal_name: &str,
     ) -> Result<ClassId, String> {
-        if internal_name.starts_with('[') {
-            return self.resolve_array_class(caller_class_id, internal_name);
-        }
-
-        let initiating_loader = self
+        let record = self
             .class_record(caller_class_id)
-            .map(|record| record.defining_loader)
-            .unwrap_or(LoaderId::SYSTEM);
-        if let Some(class_id) = self.class_id_for_initiating(initiating_loader, internal_name) {
-            return Ok(class_id);
+            .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid resolving class".to_owned())?;
+        // A hidden class is found by no loader, so its references to itself
+        // are resolved here. Every other class is found through its loader,
+        // which is how a class that names itself as a supertype fails.
+        if record.internal_name == internal_name && self.class_identities.is_hidden(caller_class_id) {
+            return Ok(caller_class_id);
         }
+        let initiating_loader = record.defining_loader;
+        match self.load_class_initiated_by(initiating_loader, internal_name)? {
+            Some(class_id) => Ok(class_id),
+            None => Err(self.no_class_def_found(internal_name)),
+        }
+    }
 
-        if let Some(loader_object) = self.classloader_objects.get(&initiating_loader).cloned() {
+    /// The error of resolving a class that its loader does not find, as
+    /// HotSpot reports it: a `NoClassDefFoundError` naming the class by its
+    /// internal name, caused by the loader's `ClassNotFoundException`.
+    pub(in crate::interpreter) fn no_class_def_found(&mut self, internal_name: &str) -> String {
+        let cause = self.new_vm_exception_message("java/lang/ClassNotFoundException", internal_name.replace('/', "."));
+        let error = self.new_vm_exception_message("java/lang/NoClassDefFoundError", internal_name.to_owned());
+        error.borrow_mut().fields.insert("cause".to_owned(), JValue::Ref(Some(cause)));
+        *self.pending_exception_mut() = Some(error);
+        format!("java/lang/NoClassDefFoundError: {internal_name}")
+    }
+
+    /// The class of a field descriptor (`I`, `Ljava/lang/String;`, `[J`, or
+    /// `V` for a return type), named from the class `context`.
+    pub(in crate::interpreter) fn resolve_descriptor_class(
+        &mut self,
+        context: ClassId,
+        descriptor: &str,
+    ) -> Result<ClassId, String> {
+        match descriptor.as_bytes().first() {
+            Some(b'L') => {
+                let name = descriptor
+                    .strip_prefix('L')
+                    .and_then(|d| d.strip_suffix(';'))
+                    .ok_or_else(|| format!("java/lang/ClassFormatError: bad descriptor {descriptor}"))?;
+                self.resolve_symbolic_class_name(context, name)
+            }
+            Some(b'[') => self.resolve_symbolic_class_name(context, descriptor),
+            _ => descriptor
+                .chars()
+                .next()
+                .filter(|_| descriptor.len() == 1)
+                .and_then(class_identity::primitive_name)
+                .map(|name| self.primitive_class(name))
+                .ok_or_else(|| format!("java/lang/ClassFormatError: bad descriptor {descriptor}")),
+        }
+    }
+
+    /// Load the class `internal_name` with `initiating_loader` (JVMS 5.3): a
+    /// class loader object is asked through its `loadClass`, the VM's own
+    /// loaders find the classes defined to them, and an array class is made
+    /// from its component type (JVMS 5.3.3). `None` when no such class
+    /// exists; `Err` when one exists but cannot be loaded.
+    pub(crate) fn load_class_initiated_by(
+        &mut self,
+        initiating_loader: LoaderId,
+        internal_name: &str,
+    ) -> Result<Option<ClassId>, String> {
+        if let Some(class_id) = self.class_id_for_initiating(initiating_loader, internal_name) {
+            return Ok(Some(class_id));
+        }
+        let class_id = if let Some(component) = internal_name.strip_prefix('[') {
+            match self.load_array_class(initiating_loader, component)? {
+                Some(class_id) => class_id,
+                None => return Ok(None),
+            }
+        } else if initiating_loader.is_builtin() {
+            // The system loader delegates to the bootstrap loader first; the
+            // bootstrap loader finds only its own classes.
+            let search: &[LoaderId] = if initiating_loader == LoaderId::BOOTSTRAP {
+                &[LoaderId::BOOTSTRAP]
+            } else {
+                &[LoaderId::BOOTSTRAP, initiating_loader]
+            };
+            let defined = search.iter().find_map(|&loader| self.class_id_for_defined(loader, internal_name));
+            let Some(class_id) = defined else {
+                return Ok(None);
+            };
+            self.ensure_class_ready_by_id(class_id);
+            if let Some(LazyClass::ParseError(msg)) = self.classes_by_id.get(&class_id) {
+                let detail = format!("{internal_name}: {msg}");
+                return Err(self.vm_error("java/lang/ClassFormatError", detail));
+            }
+            self.link_class(class_id)?;
+            class_id
+        } else {
+            let Some(loader_object) = self.classloader_objects.get(&initiating_loader).cloned() else {
+                return Ok(None);
+            };
             let binary_name_ref = self.intern_string(internal_name.replace('/', "."));
             let loader_class_name = loader_object.borrow().class_name.clone();
-            match self.invoke_virtual(
+            let loaded = self.invoke_virtual(
                 loader_object,
                 &loader_class_name,
                 "loadClass",
                 "(Ljava/lang/String;)Ljava/lang/Class;",
                 vec![JValue::Ref(Some(binary_name_ref))],
-            ) {
+            );
+            match loaded {
                 Ok(JValue::Ref(Some(class_object))) => {
-                    if let Some(class_id) = self.class_id_from_class_object(&class_object) {
-                        self.record_initiating_loader(initiating_loader, internal_name.to_owned(), class_id);
-                        return Ok(class_id);
+                    match self.class_id_from_class_object(&class_object) {
+                        Some(class_id) => class_id,
+                        None => return Ok(None),
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => return Ok(None),
                 Err(err) => {
-                    if !err.contains("java/lang/ClassNotFoundException") {
-                        return Err(err);
+                    // A ClassNotFoundException means the loader has no such
+                    // class; anything else it throws is the error of loading.
+                    let thrown = self.thrown_exception(&err);
+                    let not_found = self.core_class_id("java/lang/ClassNotFoundException")?;
+                    if self.object_is_instance_of(&thrown, not_found) {
+                        return Ok(None);
                     }
+                    *self.pending_exception_mut() = Some(thrown);
+                    return Err(err);
                 }
             }
-            self.throw_no_class_def_found(internal_name);
-            return Err(format!("java/lang/NoClassDefFoundError: {internal_name}"));
-        }
-
-        self.ensure_class_ready(internal_name);
-        if matches!(self.classes.get(internal_name), Some(LazyClass::ParseError(_))) {
-            self.throw_class_format_error(internal_name);
-            return Err(format!("java/lang/ClassFormatError: malformed class file for {internal_name}"));
-        }
-        let class_id = self
-            .class_id_for_defined(initiating_loader, internal_name)
-            .or_else(|| self.class_id_for_defined(LoaderId::SYSTEM, internal_name))
-            .or_else(|| self.class_id_for_defined(LoaderId::BOOTSTRAP, internal_name));
-        if let Some(class_id) = class_id {
-            self.record_initiating_loader(initiating_loader, internal_name.to_owned(), class_id);
-            Ok(class_id)
-        } else {
-            self.throw_no_class_def_found(internal_name);
-            Err(format!("java/lang/NoClassDefFoundError: {internal_name}"))
-        }
-    }
-
-    fn resolve_array_class(
-        &mut self,
-        caller_class_id: ClassId,
-        descriptor: &str,
-    ) -> Result<ClassId, String> {
-        let defining_loader = match descriptor.as_bytes().get(1).copied() {
-            Some(b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D') => LoaderId::BOOTSTRAP,
-            Some(b'L') => {
-                let component = descriptor
-                    .strip_prefix("[L")
-                    .and_then(|s| s.strip_suffix(';'))
-                    .ok_or_else(|| format!("java/lang/NoClassDefFoundError: {descriptor}"))?;
-                let component_id = self.resolve_symbolic_class_name(caller_class_id, component)?;
-                self.class_record(component_id)
-                    .map(|record| record.defining_loader)
-                    .unwrap_or(LoaderId::SYSTEM)
-            }
-            Some(b'[') => {
-                let component_id = self.resolve_array_class(caller_class_id, &descriptor[1..])?;
-                self.class_record(component_id)
-                    .map(|record| record.defining_loader)
-                    .unwrap_or(LoaderId::BOOTSTRAP)
-            }
-            _ => return Err(format!("java/lang/NoClassDefFoundError: {descriptor}")),
         };
-        let class_id = self.register_defined_class(defining_loader, descriptor.to_owned());
-        self.record_initiating_loader(defining_loader, descriptor.to_owned(), class_id);
-
-        let initiating_loader = self
-            .class_record(caller_class_id)
-            .map(|record| record.defining_loader)
-            .unwrap_or(LoaderId::BOOTSTRAP);
-        if initiating_loader != defining_loader {
-            self.record_initiating_loader(initiating_loader, descriptor.to_owned(), class_id);
-        }
-
-        Ok(class_id)
+        self.record_initiating_loader(initiating_loader, internal_name.to_owned(), class_id);
+        Ok(Some(class_id))
     }
 
-    pub(in crate::interpreter) fn array_descriptor_for_component(component: &str) -> String {
-        if component.starts_with('[') {
-            format!("[{component}")
-        } else {
-            format!("[L{component};")
-        }
-    }
-
-    pub(in crate::interpreter) fn resolve_array_class_for_component(
+    /// The array class whose component type has the field descriptor
+    /// `component`, loaded with `initiating_loader`.
+    fn load_array_class(
         &mut self,
-        caller_class_id: ClassId,
-        component_class_id: ClassId,
-    ) -> Result<ClassId, String> {
-        let component_record = self
-            .class_record(component_class_id)
-            .cloned()
-            .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid array component".to_owned())?;
-        let descriptor = Self::array_descriptor_for_component(&component_record.internal_name);
-        let class_id = self.register_defined_class(component_record.defining_loader, descriptor.clone());
-        self.record_initiating_loader(component_record.defining_loader, descriptor.clone(), class_id);
-        let initiating_loader = self
-            .class_record(caller_class_id)
-            .map(|record| record.defining_loader)
-            .unwrap_or(LoaderId::BOOTSTRAP);
-        if initiating_loader != component_record.defining_loader {
-            self.record_initiating_loader(initiating_loader, descriptor, class_id);
-        }
-        Ok(class_id)
+        initiating_loader: LoaderId,
+        component: &str,
+    ) -> Result<Option<ClassId>, String> {
+        let component_id = match component.as_bytes().first() {
+            Some(b'L') => {
+                let Some(name) = component.strip_prefix('L').and_then(|c| c.strip_suffix(';')) else {
+                    return Ok(None);
+                };
+                self.load_class_initiated_by(initiating_loader, name)?
+            }
+            Some(b'[') => self.load_class_initiated_by(initiating_loader, component)?,
+            _ => component
+                .chars()
+                .next()
+                .filter(|&c| component.len() == 1 && c != 'V')
+                .and_then(class_identity::primitive_name)
+                .map(|name| self.primitive_class(name)),
+        };
+        Ok(component_id.map(|component_id| self.array_class_of(component_id)))
     }
 
-    pub(in crate::interpreter) fn new_object_for_class_id(
-        &mut self,
-        class_id: ClassId,
-    ) -> Result<JRef, String> {
-        let class_name = self
+    /// Load `internal_name` as the system class loader does.
+    pub(crate) fn load_system_class(&mut self, internal_name: &str) -> Result<Option<ClassId>, String> {
+        self.load_class_initiated_by(LoaderId::SYSTEM, internal_name)
+    }
+
+    /// The class an entry point names (a main class, a class the embedder
+    /// calls), loaded as the system class loader does. A class that cannot
+    /// be found throws `NoClassDefFoundError`, and one that fails to load
+    /// throws its own error.
+    pub(crate) fn entry_class_id(&mut self, internal_name: &str) -> Result<ClassId, String> {
+        match self.load_system_class(internal_name)? {
+            Some(class_id) => Ok(class_id),
+            None => Err(self.no_class_def_found(internal_name)),
+        }
+    }
+
+    /// A class of the Java SE platform that the VM itself uses, such as
+    /// `java/lang/Number`, which the bootstrap loader defines. A class that
+    /// cannot be found throws
+    /// `NoClassDefFoundError`, and one that fails to load throws its error.
+    pub(in crate::interpreter) fn core_class_id(&mut self, internal_name: &str) -> Result<ClassId, String> {
+        if let Some(class_id) = self.class_id_for_initiating(LoaderId::BOOTSTRAP, internal_name) {
+            return Ok(class_id);
+        }
+        match self.load_class_initiated_by(LoaderId::BOOTSTRAP, internal_name)? {
+            Some(class_id) => Ok(class_id),
+            None => Err(self.no_class_def_found(internal_name)),
+        }
+    }
+
+    /// The class of the primitive type or `void` named `name`.
+    pub(in crate::interpreter) fn primitive_class(&mut self, name: &str) -> ClassId {
+        self.class_identities.primitive_class(name)
+    }
+
+    /// The array class whose component type is `component`.
+    pub(in crate::interpreter) fn array_class_of(&mut self, component: ClassId) -> ClassId {
+        self.class_identities
+            .array_class(component)
+            .expect("every ClassId has a class record")
+    }
+
+    /// The array class of the primitive type with field descriptor `descriptor`.
+    pub(in crate::interpreter) fn primitive_array_class(&mut self, descriptor: char) -> ClassId {
+        let name = class_identity::primitive_name(descriptor).expect("a primitive field descriptor");
+        let component = self.primitive_class(name);
+        self.array_class_of(component)
+    }
+
+    /// Load the direct supertypes of a class (JVMS 5.3.5 steps 3 and 4)
+    /// with its defining loader. A class that is its own supertype, directly
+    /// or not, is a ClassCircularityError; a class extending an interface,
+    /// or implementing a class, is an IncompatibleClassChangeError. A class
+    /// is linked once and a redefinition keeps its supertypes, so the
+    /// hierarchy every lookup walks has no cycles.
+    fn link_class(&mut self, class_id: ClassId) -> Result<Rc<ClassLinks>, String> {
+        if let Some(links) = self.class_links.get(&class_id) {
+            return Ok(Rc::clone(links));
+        }
+        let kind = self
             .class_record(class_id)
-            .map(|record| record.internal_name.clone())
+            .map(|record| record.kind)
+            .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid class".to_owned())?;
+        let links = match kind {
+            ClassKind::Primitive => ClassLinks::default(),
+            // JLS 10.8: an array class extends Object and implements
+            // Cloneable and Serializable.
+            ClassKind::Array { .. } => ClassLinks {
+                superclass: Some(self.core_class_id("java/lang/Object")?),
+                interfaces: Rc::from([self.core_class_id("java/lang/Cloneable")?, self.core_class_id("java/io/Serializable")?]),
+            },
+            ClassKind::Class => {
+                if !self.linking.insert(class_id) {
+                    return Err(self.class_circularity_error(class_id));
+                }
+                let links = self.resolve_direct_supertypes(class_id);
+                self.linking.remove(&class_id);
+                links?
+            }
+        };
+        let links = Rc::new(links);
+        self.class_links.insert(class_id, Rc::clone(&links));
+        Ok(links)
+    }
+
+    /// Load the supertype `name` of the class `class_id`, which is being
+    /// linked. A supertype that is being linked itself, or that the same
+    /// loader is to load while it links a class of that name, makes the
+    /// hierarchy circular, as HotSpot's placeholder table detects.
+    fn resolve_supertype(&mut self, class_id: ClassId, name: &str) -> Result<ClassId, String> {
+        let loader = self.class_record(class_id).map(|record| record.defining_loader);
+        let pending = self.linking.iter().copied().find(|&linking| {
+            self.class_record(linking)
+                .is_some_and(|record| Some(record.defining_loader) == loader && record.internal_name == name)
+        });
+        if let Some(pending) = pending {
+            return Err(self.class_circularity_error(pending));
+        }
+        let supertype = self.resolve_symbolic_class_name(class_id, name)?;
+        if self.linking.contains(&supertype) {
+            return Err(self.class_circularity_error(supertype));
+        }
+        Ok(supertype)
+    }
+
+    /// HotSpot names the supertype that closes the cycle, by its internal name.
+    fn class_circularity_error(&mut self, class_id: ClassId) -> String {
+        let name = self.class_record(class_id).map(|r| r.internal_name.clone()).unwrap_or_default();
+        self.vm_error("java/lang/ClassCircularityError", name)
+    }
+
+    fn resolve_direct_supertypes(&mut self, class_id: ClassId) -> Result<ClassLinks, String> {
+        self.ensure_class_ready_by_id(class_id);
+        let Some(class) = self.get_class_by_id(class_id) else {
+            let name = self.class_record(class_id).map(|r| r.binary_name.clone()).unwrap_or_default();
+            return Err(self.vm_error("java/lang/NoClassDefFoundError", name));
+        };
+        let cp = Rc::clone(&class.constant_pool.entries);
+        let super_index = class.super_class;
+        let interface_indices = class.interfaces.clone();
+        let class_name = cp_class_display_name(&cp, class.this_class);
+        let superclass = if super_index == 0 {
+            None
+        } else {
+            let superclass = self.resolve_supertype(class_id, cp.class_name(super_index))?;
+            if self.class_is_interface_by_id(superclass) {
+                let detail = format!("class {class_name} has interface {} as super class", cp_class_display_name(&cp, super_index));
+                return Err(self.vm_error("java/lang/IncompatibleClassChangeError", detail));
+            }
+            Some(superclass)
+        };
+        let mut interfaces = Vec::with_capacity(interface_indices.len());
+        for index in interface_indices {
+            let interface = self.resolve_supertype(class_id, cp.class_name(index))?;
+            if !self.class_is_interface_by_id(interface) {
+                let detail = format!("class {class_name} can not implement {}, because it is not an interface", cp_class_display_name(&cp, index));
+                return Err(self.vm_error("java/lang/IncompatibleClassChangeError", detail));
+            }
+            interfaces.push(interface);
+        }
+        Ok(ClassLinks { superclass, interfaces: interfaces.into() })
+    }
+
+    /// The direct supertypes of a class. A class is linked before any code
+    /// gets its ClassId, so only an array or primitive class can be without
+    /// them yet; those are linked here.
+    fn links(&mut self, class_id: ClassId) -> Rc<ClassLinks> {
+        if let Some(links) = self.class_links.get(&class_id) {
+            return Rc::clone(links);
+        }
+        self.link_class(class_id)
+            .unwrap_or_else(|e| panic!("class {class_id:?} was used before it was linked: {e}"))
+    }
+
+    /// Define a hidden class (JDK 25 `Lookup.defineHiddenClass`) from the
+    /// class file `bytes`: it gets its own identity, its name is only for
+    /// display, and no loader finds it by that name.
+    pub(in crate::interpreter) fn define_hidden_class(
+        &mut self,
+        defining_loader: LoaderId,
+        bytes: &[u8],
+    ) -> Result<ClassId, String> {
+        let class_file = class_file::parse(bytes)
+            .map_err(|e| self.vm_error("java/lang/ClassFormatError", e.to_string()))?;
+        let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
+        let class_id = self.class_identities.register_hidden_class(defining_loader, name);
+        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
+        self.link_class(class_id)?;
+        Ok(class_id)
+    }
+
+    /// Define a class from `class_file` for `ClassLoader.defineClass`: a
+    /// second definition of the same name is a LinkageError, and the class
+    /// is loaded before it is returned, so a missing supertype throws here.
+    pub(in crate::interpreter) fn define_class(
+        &mut self,
+        defining_loader: LoaderId,
+        class_file: ClassFile,
+    ) -> Result<ClassId, String> {
+        let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
+        let class_id = match self.try_register_defined_class(defining_loader, name.clone()) {
+            Ok(class_id) => class_id,
+            Err(DefineClassError::Duplicate(_)) => {
+                let detail = format!("duplicate class definition: {name}");
+                return Err(self.vm_error("java/lang/LinkageError", detail));
+            }
+        };
+        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
+        if let Err(e) = self.link_class(class_id) {
+            self.classes_by_id.remove(&class_id);
+            self.class_identities.forget_defined_class(class_id);
+            return Err(e);
+        }
+        self.record_initiating_loader(defining_loader, name, class_id);
+        Ok(class_id)
+    }
+
+    /// A new instance of `class_id` (JVMS 6.5 `new`): the class is
+    /// initialized first, and an interface or abstract class has no
+    /// instances. Every object of a loaded class is made here.
+    pub(in crate::interpreter) fn instantiate(&mut self, class_id: ClassId) -> Result<JRef, String> {
+        let kind = self
+            .class_record(class_id)
+            .map(|record| record.kind)
             .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid resolved class".to_owned())?;
-        let obj = JObject::new(class_name);
+        let flags = self.resolve_class_by_id(class_id).map(|class| class.access_flags);
+        if kind != ClassKind::Class || flags.is_none_or(|flags| flags & (ACC_INTERFACE | ACC_ABSTRACT) != 0) {
+            let binary_name = self.class_record(class_id).map(|record| record.binary_name.clone()).unwrap_or_default();
+            return Err(self.vm_error("java/lang/InstantiationError", binary_name));
+        }
+        self.ensure_class_init(class_id)?;
+        let field_count = self.instance_field_count(class_id);
+        let internal_name = self.class_record(class_id).map(|record| record.internal_name.clone()).unwrap_or_default();
+        let obj = JObject::with_field_capacity(internal_name, field_count);
         obj.borrow_mut().class_id = Some(class_id);
         Ok(obj)
+    }
+
+    /// Where an object holds the instance field `name` that `owner`
+    /// declares. An object holds every instance field of its class and
+    /// superclasses, and a field that hides a superclass's field of the same
+    /// name is another field (JLS 8.3), so such a field is held under its
+    /// declaring class's name too; every other field under its own name,
+    /// which is how the VM reads the fields of platform classes.
+    pub(in crate::interpreter) fn instance_field_key(&mut self, owner: ClassId, name: &str) -> String {
+        let mut current = self.superclass_id(owner);
+        while let Some(id) = current {
+            let declares = self.get_class_by_id(id).is_some_and(|class| {
+                class.fields.iter().any(|field| {
+                    field.access_flags & ACC_STATIC == 0 && class.constant_pool.utf8(field.name_index) == name
+                })
+            });
+            if declares {
+                let owner_name = self.class_record(owner).map(|record| record.internal_name.as_str()).unwrap_or_default();
+                return format!("{owner_name}.{name}");
+            }
+            current = self.superclass_id(id);
+        }
+        name.to_owned()
+    }
+
+    fn instance_field_count(&mut self, class_id: ClassId) -> usize {
+        if let Some(count) = self.class_runtime.get(&class_id).and_then(|state| state.instance_field_count) {
+            return count;
+        }
+        let mut count = 0;
+        let mut current = Some(class_id);
+        while let Some(id) = current {
+            count += self
+                .get_class_by_id(id)
+                .map_or(0, |class| class.fields.iter().filter(|field| field.access_flags & ACC_STATIC == 0).count());
+            current = self.superclass_id(id);
+        }
+        self.class_runtime.entry(class_id).or_default().instance_field_count = Some(count);
+        count
     }
 
     pub(in crate::interpreter) fn new_array_for_class_id(
@@ -1913,18 +2136,13 @@ impl Vm {
         Ok(obj)
     }
 
-    pub(in crate::interpreter) fn primitive_array_class_id(
-        &mut self,
-        descriptor: &str,
-    ) -> ClassId {
-        let class_id = self.register_defined_class(LoaderId::BOOTSTRAP, descriptor.to_owned());
-        self.record_initiating_loader(LoaderId::BOOTSTRAP, descriptor.to_owned(), class_id);
-        class_id
-    }
-
-    /// Look up a loaded class by internal name (triggers lazy parse if needed).
-    pub fn class(&mut self, name: &str) -> Option<&ClassFile> {
-        self.resolve_class(name)
+    /// The class file of the class the system loader finds as `name`:
+    /// `None` when there is no such class, `Err` when it fails to load.
+    pub fn class(&mut self, name: &str) -> Result<Option<&ClassFile>, String> {
+        match self.load_system_class(name)? {
+            Some(class_id) => Ok(self.get_class_by_id(class_id)),
+            None => Ok(None),
+        }
     }
 
     fn class_is_interface_by_id(&mut self, class_id: ClassId) -> bool {
@@ -1934,42 +2152,30 @@ impl Vm {
             .unwrap_or(false)
     }
 
-    fn member_name_and_descriptor(
-        cp: &[ConstantPoolEntry],
-        name_and_type_index: u16,
-    ) -> Option<(String, String)> {
-        let ConstantPoolEntry::NameAndType { name_index, descriptor_index } =
-            cp.get(name_and_type_index as usize)?
-        else {
-            return None;
-        };
-        let name = match cp.get(*name_index as usize)? {
-            ConstantPoolEntry::Utf8(name) => name.clone(),
-            _ => return None,
-        };
-        let descriptor = match cp.get(*descriptor_index as usize)? {
-            ConstantPoolEntry::Utf8(descriptor) => descriptor.clone(),
-            _ => return None,
-        };
-        Some((name, descriptor))
-    }
-
+    /// The field the Fieldref at `idx` of `cp` resolves to (JVMS 5.4.3.2).
     pub(super) fn resolve_field_reference(
         &mut self,
         caller_class_id: ClassId,
-        cp: &[ConstantPoolEntry],
+        cp: &ConstantPool,
         idx: u16,
-    ) -> Result<ResolvedFieldTarget, String> {
+    ) -> Result<ResolvedFieldEntry, String> {
+        let resolved = self.resolve_cached(&cp.cache, idx, |vm| {
+            vm.resolve_field(caller_class_id, cp, idx).map(|field| Resolved::Field(Rc::new(field)))
+        })?;
+        let Resolved::Field(field) = resolved else { unreachable!("a Fieldref resolves to a field") };
+        Ok(field)
+    }
+
+    fn resolve_field(&mut self, caller_class_id: ClassId, cp: &ConstantPool, idx: u16) -> Result<ResolvedFieldTarget, String> {
         let (class_index, name_and_type_index) = match cp.get(idx as usize) {
             Some(ConstantPoolEntry::Fieldref { class_index, name_and_type_index }) => {
                 (*class_index, *name_and_type_index)
             }
             _ => return Err(format!("java/lang/NoSuchFieldError: invalid field reference #{idx}")),
         };
-        let (name, descriptor) = Self::member_name_and_descriptor(cp, name_and_type_index)
-            .ok_or_else(|| format!("java/lang/NoSuchFieldError: invalid field reference #{idx}"))?;
+        let (name, descriptor) = cp.name_and_type(name_and_type_index);
         let referenced_class_id = self.resolve_symbolic_class(caller_class_id, cp, class_index)?;
-        self.find_field_owner_by_class_id(referenced_class_id, &name, &descriptor)
+        self.find_field_owner_by_class_id(referenced_class_id, name, descriptor)
             .ok_or_else(|| {
                 let referenced_class = self
                     .class_record(referenced_class_id)
@@ -1981,12 +2187,22 @@ impl Vm {
             })
     }
 
+    /// The method the Methodref or InterfaceMethodref at `idx` of `cp`
+    /// resolves to (JVMS 5.4.3.3, 5.4.3.4).
     pub(super) fn resolve_method_reference(
         &mut self,
         caller_class_id: ClassId,
-        cp: &[ConstantPoolEntry],
+        cp: &ConstantPool,
         idx: u16,
     ) -> Result<Rc<Method>, String> {
+        let resolved = self.resolve_cached(&cp.cache, idx, |vm| {
+            vm.resolve_method(caller_class_id, cp, idx).map(Resolved::Method)
+        })?;
+        let Resolved::Method(method) = resolved else { unreachable!("a Methodref resolves to a method") };
+        Ok(method)
+    }
+
+    fn resolve_method(&mut self, caller_class_id: ClassId, cp: &ConstantPool, idx: u16) -> Result<Rc<Method>, String> {
         let (class_index, name_and_type_index, is_interface_ref) = match cp.get(idx as usize) {
             Some(ConstantPoolEntry::Methodref { class_index, name_and_type_index }) => {
                 (*class_index, *name_and_type_index, false)
@@ -1996,8 +2212,7 @@ impl Vm {
             }
             _ => return Err(format!("java/lang/NoSuchMethodError: invalid method reference #{idx}")),
         };
-        let (name, descriptor) = Self::member_name_and_descriptor(cp, name_and_type_index)
-            .ok_or_else(|| format!("java/lang/NoSuchMethodError: invalid method reference #{idx}"))?;
+        let (name, descriptor) = cp.name_and_type(name_and_type_index);
         let referenced_class_id = self.resolve_symbolic_class(caller_class_id, cp, class_index)?;
         let is_interface = self.class_is_interface_by_id(referenced_class_id);
         if is_interface_ref != is_interface {
@@ -2015,10 +2230,10 @@ impl Vm {
         }
 
         let target = if is_interface_ref {
-            self.find_interface_method_owner_by_class_id(referenced_class_id, &name, &descriptor)
+            self.find_interface_method_owner_by_class_id(referenced_class_id, name, descriptor)
         } else {
-            self.signature_polymorphic_method(referenced_class_id, &name, &descriptor)
-                .or_else(|| self.find_method_owner_by_class_id(referenced_class_id, &name, &descriptor))
+            self.signature_polymorphic_method(referenced_class_id, name, descriptor)
+                .or_else(|| self.find_method_owner_by_class_id(referenced_class_id, name, descriptor))
         };
         target.ok_or_else(|| {
             let referenced_class = self
@@ -2044,35 +2259,26 @@ impl Vm {
             let desc = class.constant_pool.utf8(field.descriptor_index);
             if name == field_name && desc == descriptor {
                 let owner_class = class.constant_pool.class_name(class.this_class).to_owned();
+                let (name, descriptor, access_flags) = (name.to_owned(), desc.to_owned(), field.access_flags);
+                let key = self.instance_field_key(class_id, &name);
                 return Some(ResolvedFieldTarget {
                     owner_class_id: class_id,
                     owner_class,
-                    name: name.to_owned(),
-                    descriptor: desc.to_owned(),
-                    access_flags: field.access_flags,
+                    name,
+                    key,
+                    descriptor,
+                    access_flags,
                     owner_initialized: std::cell::Cell::new(false),
                 });
             }
         }
-        let cp = Rc::clone(&class.constant_pool.entries);
-        let super_class = class.super_class;
-        let interfaces = class.interfaces.clone();
-
-        for interface_index in interfaces {
-            if let Some(interface_id) = self.resolve_supertype_quietly(class_id, &cp, interface_index) {
-                if let Some(target) = self.find_field_owner_by_class_id(interface_id, field_name, descriptor) {
-                    return Some(target);
-                }
-            }
-        }
-        if super_class != 0 {
-            if let Some(super_id) = self.resolve_supertype_quietly(class_id, &cp, super_class) {
-                if let Some(target) = self.find_field_owner_by_class_id(super_id, field_name, descriptor) {
-                    return Some(target);
-                }
-            }
-        }
-        None
+        // JVMS 5.4.3.2: the direct superinterfaces, then the superclass.
+        let links = self.links(class_id);
+        links
+            .interfaces
+            .iter()
+            .chain(links.superclass.as_ref())
+            .find_map(|&supertype| self.find_field_owner_by_class_id(supertype, field_name, descriptor))
     }
 
     /// Method resolution for a `Methodref` whose symbolic class is a class
@@ -2114,21 +2320,16 @@ impl Vm {
         {
             return Rc::clone(cached);
         }
-        let failures_before = self.supertype_resolution_failures;
         let result = Rc::new(self.lookup_method_uncached(class_id, method_name, descriptor, mode));
-        // Negative results, and results computed while a superclass or
-        // superinterface failed to resolve, are not cached: that type may be
-        // defined later and change the answer.
-        let complete = self.supertype_resolution_failures == failures_before;
-        if complete && !matches!(*result, MethodLookup::NotFound) {
-            self.method_lookup_cache
-                .entry(class_id)
-                .or_default()
-                .entry(method_name.to_owned())
-                .or_default()
-                .entry(descriptor.to_owned())
-                .or_default()[mode.cache_slot()] = Some(Rc::clone(&result));
-        }
+        // The class and its supertypes are linked, so the answer stays the
+        // same until a redefinition drops the cache.
+        self.method_lookup_cache
+            .entry(class_id)
+            .or_default()
+            .entry(method_name.to_owned())
+            .or_default()
+            .entry(descriptor.to_owned())
+            .or_default()[mode.cache_slot()] = Some(Rc::clone(&result));
         result
     }
 
@@ -2160,7 +2361,7 @@ impl Vm {
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
         for id in chain {
-            for interface_id in self.direct_interface_ids(id) {
+            for &interface_id in self.direct_interface_ids(id).iter() {
                 self.collect_interface_method_candidates(
                     interface_id,
                     method_name,
@@ -2212,18 +2413,7 @@ impl Vm {
     }
 
     fn superclass_id(&mut self, class_id: ClassId) -> Option<ClassId> {
-        // An array class has no class file; its superclass is Object (JLS 10.8).
-        if self.class_record(class_id).is_some_and(|record| record.internal_name.starts_with('[')) {
-            return self.loaded_class_id_by_name("java/lang/Object");
-        }
-        self.ensure_class_ready_by_id(class_id);
-        let class = self.get_class_by_id(class_id)?;
-        if class.super_class == 0 {
-            return None;
-        }
-        let super_class = class.super_class;
-        let cp = Rc::clone(&class.constant_pool.entries);
-        self.resolve_supertype_quietly(class_id, &cp, super_class)
+        self.links(class_id).superclass
     }
 
     /// Interface method resolution for an `InterfaceMethodref` (JVMS 5.4.3.4).
@@ -2301,25 +2491,13 @@ impl Vm {
         method_name: &str,
         descriptor: &str,
     ) -> Option<Rc<Method>> {
-        let object_id = self.loaded_class_id_by_name("java/lang/Object")?;
+        let object_id = self.core_class_id("java/lang/Object").ok()?;
         let target = self.declared_method(object_id, method_name, descriptor)?;
         if Self::is_public_instance_method(target.access_flags) {
             Some(target)
         } else {
             None
         }
-    }
-
-    fn loaded_class_id_by_name(&mut self, internal_name: &str) -> Option<ClassId> {
-        let existing = self
-            .class_id_for_defined(LoaderId::SYSTEM, internal_name)
-            .or_else(|| self.class_id_for_defined(LoaderId::BOOTSTRAP, internal_name));
-        if existing.is_some() {
-            return existing;
-        }
-        self.resolve_class(internal_name)?;
-        self.class_id_for_defined(LoaderId::SYSTEM, internal_name)
-            .or_else(|| self.class_id_for_defined(LoaderId::BOOTSTRAP, internal_name))
     }
 
     fn superinterface_method_candidates(
@@ -2330,7 +2508,7 @@ impl Vm {
     ) -> Vec<Rc<Method>> {
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
-        for direct_interface_id in self.direct_interface_ids(class_or_interface_id) {
+        for &direct_interface_id in self.direct_interface_ids(class_or_interface_id).iter() {
             self.collect_interface_method_candidates(
                 direct_interface_id,
                 method_name,
@@ -2358,7 +2536,7 @@ impl Vm {
                 candidates.push(target);
             }
         }
-        for superinterface_id in self.direct_interface_ids(interface_id) {
+        for &superinterface_id in self.direct_interface_ids(interface_id).iter() {
             self.collect_interface_method_candidates(
                 superinterface_id,
                 method_name,
@@ -2387,7 +2565,7 @@ impl Vm {
         if !seen.insert(child_interface_id) {
             return false;
         }
-        for direct_interface_id in self.direct_interface_ids(child_interface_id) {
+        for &direct_interface_id in self.direct_interface_ids(child_interface_id).iter() {
             if direct_interface_id == ancestor_interface_id
                 || self.interface_extends_by_id_inner(
                     direct_interface_id,
@@ -2401,19 +2579,8 @@ impl Vm {
         false
     }
 
-    fn direct_interface_ids(&mut self, class_id: ClassId) -> Vec<ClassId> {
-        self.ensure_class_ready_by_id(class_id);
-        let Some(class) = self.get_class_by_id(class_id) else {
-            return Vec::new();
-        };
-        let cp = Rc::clone(&class.constant_pool.entries);
-        let interfaces = class.interfaces.clone();
-        interfaces
-            .into_iter()
-            .filter_map(|interface_index| {
-                self.resolve_supertype_quietly(class_id, &cp, interface_index)
-            })
-            .collect()
+    fn direct_interface_ids(&mut self, class_id: ClassId) -> Rc<[ClassId]> {
+        Rc::clone(&self.links(class_id).interfaces)
     }
 
     fn is_public_instance_method(access_flags: u16) -> bool {
@@ -2424,205 +2591,255 @@ impl Vm {
         access_flags & (ACC_PRIVATE | ACC_STATIC) == 0
     }
 
-    /// ClassId of the class stored under `name` in the name-keyed class table.
-    /// Name-based paths use it so that they search the hierarchy of the class
-    /// they actually found, whichever loader defined it.
-    pub(in crate::interpreter) fn class_id_for_name(&self, name: &str) -> Option<ClassId> {
-        self.class_ids_by_name.get(name).copied()
-    }
-
     // ------------------------------------------------------------------
 
-    /// Run `<clinit>` for a class if it hasn't been initialized yet.
-    /// Per JVMS §5.5: Before a class is initialized, its direct superclass must
-    /// be initialized first (recursively), and any superinterfaces that declare
-    /// default methods must also be initialized.
-    fn ensure_class_init(&mut self, class_name: &str) -> Result<(), String> {
-        if self.clinit_done.contains(class_name) {
-            return Ok(());
-        }
-        // JVMS §5.5: if <clinit> previously failed, the class is in an erroneous state;
-        // subsequent uses must throw NoClassDefFoundError.
-        if self.clinit_failed.contains(class_name) {
-            self.throw_no_class_def_found(class_name);
-            return Err(format!("java/lang/NoClassDefFoundError: {class_name}"));
-        }
-        // Mark as initialized before running to prevent recursion.
-        self.clinit_done.insert(class_name.to_owned());
+    /// Initialize `java.lang.System` before a program starts, as the JVM does
+    /// when it is created (HotSpot's `create_vm` runs `System.initPhase1`).
+    /// JDK classes such as `StaticProperty` and `Locale` read what System
+    /// sets up, so System must not first be initialized from inside one of
+    /// their initializers.
+    pub(in crate::interpreter) fn initialize_system(&mut self) -> Result<(), String> {
+        let system = self.core_class_id("java/lang/System")?;
+        self.ensure_class_init(system)
+    }
 
-        // Ensure the class is parsed first.
-        self.ensure_class_ready(class_name);
-
-        // Initialize super class first (JVMS §5.5 step 7).
-        let (super_name, iface_names) = if let Some(class) = self.get_class(class_name) {
-            let sup = if class.super_class != 0 {
-                let s = class.constant_pool.class_name(class.super_class).to_owned();
-                if s != "java/lang/Object" { Some(s) } else { None }
-            } else {
-                None
-            };
-            let ifaces: Vec<String> = class.interfaces.iter()
-                .map(|&idx| class.constant_pool.class_name(idx).to_owned())
-                .collect();
-            (sup, ifaces)
-        } else {
-            (None, vec![])
-        };
-        if let Some(s) = super_name {
-            self.ensure_class_init(&s)?;
+    /// Initialize a class or interface (JVMS §5.5). <clinit> runs to completion
+    /// on the current thread, so "being initialized" is only ever seen by a
+    /// recursive request from that same thread, which returns at once.
+    pub(in crate::interpreter) fn ensure_class_init(&mut self, class_id: ClassId) -> Result<(), String> {
+        match self.class_runtime.get(&class_id).and_then(|state| state.init) {
+            Some(ClassInit::InProgress | ClassInit::Done) => return Ok(()),
+            Some(ClassInit::Failed) => {
+                let class_name = self.class_record(class_id).map(|r| r.binary_name.clone()).unwrap_or_default();
+                let detail = format!("Could not initialize class {class_name}");
+                return Err(self.vm_error("java/lang/NoClassDefFoundError", detail));
+            }
+            None => {}
         }
-        for iface in iface_names {
-            self.ensure_class_init(&iface)?;
-        }
-
-        // Check if THIS class (not superclasses) has a <clinit> method.
-        // <clinit> is not inherited, so we must not walk the super-chain here —
-        // doing so would re-execute a superclass <clinit> that was already run.
-        self.ensure_class_ready(class_name);
-        let has_clinit = self.get_class(class_name).map(|cf| {
-            cf.methods.iter().any(|m| {
-                cf.constant_pool.utf8(m.name_index) == "<clinit>"
-                    && cf.constant_pool.utf8(m.descriptor_index) == "()V"
-            })
-        }).unwrap_or(false);
-        if has_clinit {
-            // JVMS §5.5: if <clinit> throws, wrap in ExceptionInInitializerError.
-            self.clinit_depth += 1;
-            let result = self.invoke_static(class_name, "<clinit>", "()V", vec![]);
-            self.clinit_depth -= 1;
-            if let Err(e) = result {
-                // Preserve the original exception object as the "cause" field.
-                let cause = self.pending_exception_mut().take();
-                let eiie = self.new_vm_exception_message("java/lang/ExceptionInInitializerError", e.clone());
-                if let Some(c) = cause {
-                    eiie.borrow_mut().fields.insert("cause".to_owned(), JValue::Ref(Some(c)));
-                }
-                *self.pending_exception_mut() = Some(eiie);
-                // Remove from clinit_done so subsequent uses hit the clinit_failed path.
-                self.clinit_done.remove(class_name);
-                self.clinit_failed.insert(class_name.to_owned());
-                // Return an error string that encodes the wrapped exception type so that
-                // find_exception_handler sees ExceptionInInitializerError, not the original cause.
-                #[cfg(target_arch = "wasm32")]
-                console_error(&format!("[clinit-fail] {class_name}: {e}"));
-                #[cfg(not(target_arch = "wasm32"))]
-                eprintln!("[clinit-fail] {class_name}: {e}");
-                return Err("java/lang/ExceptionInInitializerError".to_owned());
+        self.set_class_init(class_id, ClassInit::InProgress);
+        // Step 7: a class initializes its superclass, then the superinterfaces
+        // that declare default methods. An interface initializes neither.
+        for supertype in self.supertypes_initialized_first(class_id) {
+            if let Err(e) = self.ensure_class_init(supertype) {
+                self.set_class_init(class_id, ClassInit::Failed);
+                return Err(e);
             }
         }
+        // Steps 9-12. <clinit> is not inherited: only this class's own runs.
+        if let Some(clinit) = self.declared_method(class_id, "<clinit>", "()V") {
+            let result = self
+                .invoke_method(&clinit, None, vec![], true)
+                .and_then(|invoked| self.complete_invocation(invoked));
+            if let Err(e) = result {
+                self.set_class_init(class_id, ClassInit::Failed);
+                // An Error propagates as it is; any other exception is wrapped
+                // in an ExceptionInInitializerError.
+                let thrown = self.thrown_exception(&e);
+                let error_class = self.core_class_id("java/lang/Error")?;
+                let is_error = self.object_is_instance_of(&thrown, error_class);
+                let error = if is_error {
+                    thrown
+                } else {
+                    let eiie = self.new_vm_exception("java/lang/ExceptionInInitializerError", None);
+                    eiie.borrow_mut().fields.insert("cause".to_owned(), JValue::Ref(Some(thrown)));
+                    eiie
+                };
+                let err = self.format_exception_ref(&error);
+                *self.pending_exception_mut() = Some(error);
+                return Err(err);
+            }
+        }
+        self.set_class_init(class_id, ClassInit::Done);
         Ok(())
     }
 
-    /// Recursively create a multi-dimensional array for `multianewarray`.
-    pub(in crate::interpreter) fn create_multi_array_for_class_id(
+    fn set_class_init(&mut self, class_id: ClassId, init: ClassInit) {
+        self.class_runtime.entry(class_id).or_default().init = Some(init);
+    }
+
+    /// Whether the class has been initialized successfully.
+    pub(in crate::interpreter) fn is_initialized(&self, class_id: ClassId) -> bool {
+        matches!(self.class_runtime.get(&class_id).and_then(|state| state.init), Some(ClassInit::Done))
+    }
+
+    /// The value of the static field `name` of `class_id`, if it was set.
+    pub(in crate::interpreter) fn static_field(&self, class_id: ClassId, name: &str) -> Option<&JValue> {
+        self.class_runtime.get(&class_id)?.static_fields.get(name)
+    }
+
+    pub(in crate::interpreter) fn set_static_field(&mut self, class_id: ClassId, name: &str, value: JValue) {
+        let fields = &mut self.class_runtime.entry(class_id).or_default().static_fields;
+        // Update in place when the field exists, so a write copies no names.
+        match fields.get_mut(name) {
+            Some(slot) => *slot = value,
+            None => {
+                fields.insert(name.to_owned(), value);
+            }
+        }
+    }
+
+    /// The supertypes a class initializes before itself (JVMS §5.5 step 7):
+    /// its superclass, then every superinterface, direct or indirect, that
+    /// declares a non-abstract, non-static method, each interface after its
+    /// own superinterfaces. An interface, an array class and a primitive
+    /// type have none.
+    fn supertypes_initialized_first(&mut self, class_id: ClassId) -> Vec<ClassId> {
+        let is_class = self.class_record(class_id).is_some_and(|record| record.kind == ClassKind::Class);
+        if !is_class || self.class_is_interface_by_id(class_id) {
+            return Vec::new();
+        }
+        let mut supertypes: Vec<ClassId> = self.superclass_id(class_id).into_iter().collect();
+        let mut visited = HashSet::new();
+        for &interface in self.direct_interface_ids(class_id).iter() {
+            self.collect_interfaces_with_defaults(interface, &mut visited, &mut supertypes);
+        }
+        supertypes
+    }
+
+    fn collect_interfaces_with_defaults(
+        &mut self,
+        interface: ClassId,
+        visited: &mut HashSet<ClassId>,
+        out: &mut Vec<ClassId>,
+    ) {
+        if !visited.insert(interface) {
+            return;
+        }
+        for &super_interface in self.direct_interface_ids(interface).iter() {
+            self.collect_interfaces_with_defaults(super_interface, visited, out);
+        }
+        let declares_default = self.resolve_class_by_id(interface).is_some_and(|class| {
+            class.methods.iter().any(|m| m.access_flags & (ACC_ABSTRACT | ACC_STATIC) == 0)
+        });
+        if declares_default {
+            out.push(interface);
+        }
+    }
+
+    /// A multi-dimensional array of the array class `class_id`, with
+    /// `sizes[i]` elements at depth `i` (`multianewarray`,
+    /// `Array.newInstance`). Dimensions past `sizes` are left null.
+    pub(in crate::interpreter) fn create_multi_array(
         &mut self,
         class_id: ClassId,
         sizes: &[usize],
     ) -> Result<JRef, String> {
-        let record = self
-            .class_record(class_id)
-            .cloned()
-            .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid array class".to_owned())?;
-        Ok(self.create_multi_array(&record.internal_name, record.defining_loader, sizes, 0))
-    }
-
-    pub(in crate::interpreter) fn create_multi_array_for_descriptor(
-        &mut self,
-        descriptor: &str,
-        defining_loader: LoaderId,
-        sizes: &[usize],
-    ) -> JRef {
-        self.create_multi_array(descriptor, defining_loader, sizes, 0)
-    }
-
-    fn create_multi_array(
-        &mut self,
-        desc: &str,
-        defining_loader: LoaderId,
-        sizes: &[usize],
-        depth: usize,
-    ) -> JRef {
-        let count = sizes[depth];
-        if depth + 1 >= sizes.len() {
-            let elem = if desc.ends_with("[I") || desc.ends_with("[B") || desc.ends_with("[C") || desc.ends_with("[S") || desc.ends_with("[Z") {
-                JValue::Int(0)
-            } else if desc.ends_with("[J") {
-                JValue::Long(0)
-            } else if desc.ends_with("[F") {
-                JValue::Float(0.0)
-            } else if desc.ends_with("[D") {
-                JValue::Double(0.0)
-            } else {
-                JValue::Ref(None)
-            };
-            let obj = JObject::new_array(desc, vec![elem; count]);
-            let class_id = self.register_defined_class(defining_loader, desc.to_owned());
-            obj.borrow_mut().class_id = Some(class_id);
-            obj
-        } else {
-            let sub_desc = &desc[1..];
-            let elements: Vec<JValue> = (0..count)
-                .map(|_| {
-                    JValue::Ref(Some(self.create_multi_array(
-                        sub_desc,
-                        defining_loader,
-                        sizes,
-                        depth + 1,
-                    )))
-                })
-                .collect();
-            let obj = JObject::new_array(desc, elements);
-            let class_id = self.register_defined_class(defining_loader, desc.to_owned());
-            obj.borrow_mut().class_id = Some(class_id);
-            obj
-        }
-    }
-
-    /// Check if `runtime_class` is an instance of `target_class` (by name).
-    /// Handles array types per JVMS §6.5.instanceof / §6.5.checkcast.
-    fn is_instance_of(&mut self, runtime_class: &str, target_class: &str) -> bool {
-        if runtime_class == target_class { return true; }
-        if target_class == "java/lang/Object" { return true; }
-
-        if runtime_class.starts_with('[') {
-            if target_class == "java/lang/Cloneable" || target_class == "java/io/Serializable" {
-                return true;
-            }
-            if target_class.starts_with('[') {
-                let rc = &runtime_class[1..];
-                let tc = &target_class[1..];
-                let rc_class = descriptor_to_class_name(rc);
-                let tc_class = descriptor_to_class_name(tc);
-                if let (Some(r), Some(t)) = (rc_class, tc_class) {
-                    return self.is_instance_of(&r, &t);
-                }
-                return false;
-            }
-            return false;
-        }
-
-        self.ensure_class_ready(runtime_class);
-        let (iface_names, super_name) = if let Some(class) = self.get_class(runtime_class) {
-            let ifaces: Vec<String> = class.interfaces.iter()
-                .map(|&idx| class.constant_pool.class_name(idx).to_owned())
-                .collect();
-            let sup = if class.super_class != 0 {
-                Some(class.constant_pool.class_name(class.super_class).to_owned())
-            } else {
-                None
-            };
-            (ifaces, sup)
-        } else {
-            return false;
+        let Some(ClassKind::Array { component }) = self.class_record(class_id).map(|record| record.kind) else {
+            return Err("java/lang/NoClassDefFoundError: not an array class".to_owned());
         };
-        for iface_name in &iface_names {
-            if self.is_instance_of(iface_name, target_class) { return true; }
+        let count = sizes[0];
+        let elements = if sizes.len() > 1 {
+            let mut elements = Vec::with_capacity(count);
+            for _ in 0..count {
+                elements.push(JValue::Ref(Some(self.create_multi_array(component, &sizes[1..])?)));
+            }
+            elements
+        } else {
+            let descriptor = self.class_record(component).map(|record| record.internal_name.as_str());
+            let element = match descriptor.and_then(class_identity::primitive_descriptor) {
+                Some('J') => JValue::Long(0),
+                Some('F') => JValue::Float(0.0),
+                Some('D') => JValue::Double(0.0),
+                Some(_) => JValue::Int(0),
+                None => JValue::Ref(None),
+            };
+            vec![element; count]
+        };
+        self.new_array_for_class_id(class_id, elements)
+    }
+
+    /// Whether `obj` is an instance of the class `target` (JVMS 6.5 checkcast,
+    /// instanceof).
+    pub(super) fn object_is_instance_of(&mut self, obj: &JRef, target: ClassId) -> bool {
+        self.object_class_id(obj).is_some_and(|class_id| self.is_subtype_of(class_id, target))
+    }
+
+    /// Whether class `s` can be assigned to class `t` (JVMS 6.5 checkcast):
+    /// `t` is `s`, a superclass or a superinterface of `s`, or for arrays,
+    /// an array whose component type `s`'s component type can be assigned
+    /// to. A primitive type is assignable only to itself.
+    pub(super) fn is_subtype_of(&mut self, s: ClassId, t: ClassId) -> bool {
+        if s == t {
+            return true;
         }
-        if let Some(super_name) = super_name {
-            if self.is_instance_of(&super_name, target_class) {
-                return true;
+        let kinds = (
+            self.class_record(s).map(|record| record.kind),
+            self.class_record(t).map(|record| record.kind),
+        );
+        if let (Some(ClassKind::Array { component: sc }), Some(ClassKind::Array { component: tc })) = kinds {
+            let primitive = |vm: &Self, c: ClassId| vm.class_record(c).is_some_and(|r| r.kind == ClassKind::Primitive);
+            // Components of primitive type must be the same type: sc == tc
+            // would have made s == t.
+            return !primitive(self, sc) && !primitive(self, tc) && self.is_subtype_of(sc, tc);
+        }
+        self.supertypes_of(s).contains(&t)
+    }
+
+    /// The superclasses and superinterfaces of a class, direct or not.
+    fn supertypes_of(&mut self, class_id: ClassId) -> Rc<FxHashSet<ClassId>> {
+        if let Some(supertypes) = self.supertypes.get(&class_id) {
+            return Rc::clone(supertypes);
+        }
+        let mut supertypes = FxHashSet::default();
+        let mut pending = vec![class_id];
+        while let Some(id) = pending.pop() {
+            let links = self.links(id);
+            for &supertype in links.superclass.iter().chain(links.interfaces.iter()) {
+                if supertypes.insert(supertype) {
+                    pending.push(supertype);
+                }
             }
         }
-        false
+        let supertypes = Rc::new(supertypes);
+        self.supertypes.insert(class_id, Rc::clone(&supertypes));
+        supertypes
     }
+}
+
+/// What redefining `old` as `new` changes beyond method bodies, which
+/// JVMTI `RedefineClasses` refuses, in the words of its
+/// `UnsupportedOperationException`; `None` if it changes nothing else.
+/// As HotSpot allows, a private method that is static or final may be
+/// added or deleted.
+fn unsupported_redefinition(old: &ClassFile, new: &ClassFile) -> Option<&'static str> {
+    fn supertypes(class: &ClassFile) -> (Option<&str>, Vec<&str>) {
+        let cp = &class.constant_pool;
+        let superclass = (class.super_class != 0).then(|| cp.class_name(class.super_class));
+        (superclass, class.interfaces.iter().map(|&i| cp.class_name(i)).collect())
+    }
+    fn fields(class: &ClassFile) -> Vec<(&str, &str, u16)> {
+        let cp = &class.constant_pool;
+        class.fields.iter().map(|f| (cp.utf8(f.name_index), cp.utf8(f.descriptor_index), f.access_flags)).collect()
+    }
+    fn methods(class: &ClassFile) -> HashMap<(&str, &str), u16> {
+        let cp = &class.constant_pool;
+        class.methods.iter().map(|m| ((cp.utf8(m.name_index), cp.utf8(m.descriptor_index)), m.access_flags)).collect()
+    }
+    let may_come_and_go = |flags: u16| flags & ACC_PRIVATE != 0 && flags & (ACC_STATIC | ACC_FINAL) != 0;
+    if supertypes(old) != supertypes(new) {
+        return Some("change superclass or interfaces");
+    }
+    if old.access_flags != new.access_flags {
+        return Some("change the class modifiers");
+    }
+    if fields(old) != fields(new) {
+        return Some("change the schema (add/remove fields)");
+    }
+    let (old_methods, new_methods) = (methods(old), methods(new));
+    for (key, &flags) in &new_methods {
+        match old_methods.get(key) {
+            Some(&old_flags) if old_flags != flags => return Some("change method modifiers"),
+            None if !may_come_and_go(flags) => return Some("add a method"),
+            _ => {}
+        }
+    }
+    if old_methods.iter().any(|(key, &flags)| !new_methods.contains_key(key) && !may_come_and_go(flags)) {
+        return Some("delete a method");
+    }
+    None
+}
+
+/// The name a `CONSTANT_Class` entry names, as Java displays it.
+fn cp_class_display_name(cp: &[ConstantPoolEntry], idx: u16) -> String {
+    cp.class_name(idx).replace('/', ".")
 }

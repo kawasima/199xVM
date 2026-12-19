@@ -46,7 +46,7 @@ public class ClojureBootstrapShimsTest {
         if (enc == null) return "FAIL:getProperty-null";
         sb.append("|sysprop");
 
-        // 6. ThreadLocal (without lambda — withInitial has checkcast issue)
+        // 6. ThreadLocal
         ThreadLocal<String> tl = new ThreadLocal<>();
         tl.set("hello");
         if (!"hello".equals(tl.get())) return "FAIL:threadlocal-set:" + tl.get();

@@ -1,5 +1,5 @@
 // Re-export class-reader utilities for use from index.html
-export { parseClassMeta, parseBundleMeta, buildMethodRegistry, buildClassInfo, readJar, classFilesToBundle } from "./class-reader.js";
+export { parseClassMeta, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, readJar, classFilesToBundle } from "./class-reader.js";
 
 export { lex, TokenKind } from "./javac/lexer.js";
 export type { Token } from "./javac/lexer.js";

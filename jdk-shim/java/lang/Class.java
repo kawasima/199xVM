@@ -25,12 +25,14 @@
 
 package java.lang;
 
+import java.io.InputStream;
 import java.lang.reflect.Type;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.RecordComponent;
 import java.lang.annotation.Annotation;
+import java.net.URL;
 import java.util.ArrayList;
 
 public final class Class<T> implements Type {
@@ -43,12 +45,99 @@ public final class Class<T> implements Type {
 
     public native String getName();
 
-    static native Class<?> getPrimitiveClass(String name);
+    static native <T> Class<T> getPrimitiveClass(String name);
 
     public String getSimpleName() {
-        String n = getName();
-        int lastDot = n.lastIndexOf((int) '.');
-        return (lastDot >= 0) ? n.substring(lastDot + 1) : n;
+        if (isArray()) {
+            return getComponentType().getSimpleName().concat("[]");
+        }
+        String simpleName = getSimpleBinaryName();
+        if (simpleName == null) { // top level class
+            simpleName = getName();
+            simpleName = simpleName.substring(simpleName.lastIndexOf('.') + 1); // strip the package name
+        }
+        return simpleName;
+    }
+
+    public String getCanonicalName() {
+        if (isArray()) {
+            String canonicalName = getComponentType().getCanonicalName();
+            if (canonicalName != null)
+                return canonicalName.concat("[]");
+            else
+                return null;
+        }
+        if (isHidden() || isLocalOrAnonymousClass())
+            return null;
+        Class<?> enclosingClass = getEnclosingClass();
+        if (enclosingClass == null) { // top level class
+            return getName();
+        } else {
+            String enclosingName = enclosingClass.getCanonicalName();
+            if (enclosingName == null)
+                return null;
+            String simpleName = getSimpleName();
+            return new StringBuilder(enclosingName.length() + simpleName.length() + 1)
+                    .append(enclosingName)
+                    .append('.')
+                    .append(simpleName)
+                    .toString();
+        }
+    }
+
+    public boolean isAnonymousClass() {
+        return !isArray() && isLocalOrAnonymousClass() &&
+                getSimpleBinaryName0() == null;
+    }
+
+    public boolean isLocalClass() {
+        return isLocalOrAnonymousClass() &&
+                (isArray() || getSimpleBinaryName0() != null);
+    }
+
+    public boolean isMemberClass() {
+        return !isLocalOrAnonymousClass() && getDeclaringClass0() != null;
+    }
+
+    private String getSimpleBinaryName() {
+        if (isTopLevelClass())
+            return null;
+        String name = getSimpleBinaryName0();
+        if (name == null) // anonymous class
+            return "";
+        return name;
+    }
+
+    private native String getSimpleBinaryName0();
+
+    private boolean isTopLevelClass() {
+        return !isLocalOrAnonymousClass() && getDeclaringClass0() == null;
+    }
+
+    private boolean isLocalOrAnonymousClass() {
+        // JVM Spec 4.7.7: A class must have an EnclosingMethod
+        // attribute if and only if it is a local class or an
+        // anonymous class.
+        return hasEnclosingMethodInfo();
+    }
+
+    private boolean hasEnclosingMethodInfo() {
+        return getEnclosingMethod0() != null;
+    }
+
+    private native Object[] getEnclosingMethod0();
+
+    public String getPackageName() {
+        Class<?> c = this;
+        while (c.isArray()) {
+            c = c.getComponentType();
+        }
+        if (c.isPrimitive()) {
+            return "java.lang";
+        }
+        String cn = c.getName();
+        int dot = cn.lastIndexOf('.');
+        return (dot != -1) ? cn.substring(0, dot).intern() : "";
     }
 
     public native boolean isInstance(Object obj);
@@ -56,6 +145,8 @@ public final class Class<T> implements Type {
     public native boolean isAssignableFrom(Class<?> cls);
 
     public native boolean isInterface();
+
+    public native boolean isHidden();
 
     public native int getModifiers();
 
@@ -84,22 +175,79 @@ public final class Class<T> implements Type {
 
     public native Class<?>[] getInterfaces();
 
-    public native Object[] getEnumConstants();
+    public T[] getEnumConstants() {
+        T[] values = getEnumConstantsShared();
+        return (values != null) ? values.clone() : null;
+    }
+
+    T[] getEnumConstantsShared() {
+        T[] constants = enumConstants;
+        if (constants == null) {
+            if (!isEnum()) return null;
+            try {
+                final Method values = getMethod("values");
+                values.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                T[] temporaryConstants = (T[])values.invoke(null);
+                enumConstants = constants = temporaryConstants;
+            }
+            // These can happen when users concoct enum-like classes
+            // that don't comply with the enum spec.
+            catch (java.lang.reflect.InvocationTargetException | NoSuchMethodException |
+                   IllegalAccessException | NullPointerException |
+                   ClassCastException ex) { return null; }
+        }
+        return constants;
+    }
+    private transient volatile T[] enumConstants;
+
+    java.util.Map<String, T> enumConstantDirectory() {
+        java.util.Map<String, T> directory = enumConstantDirectory;
+        if (directory == null) {
+            T[] universe = getEnumConstantsShared();
+            if (universe == null)
+                throw new IllegalArgumentException(
+                    getName() + " is not an enum class");
+            directory = java.util.HashMap.newHashMap(universe.length);
+            for (T constant : universe) {
+                directory.put(((Enum<?>)constant).name(), constant);
+            }
+            enumConstantDirectory = directory;
+        }
+        return directory;
+    }
+    private transient volatile java.util.Map<String, T> enumConstantDirectory;
 
     public Class<?> getEnclosingClass() {
-        return null;
+        // A local or anonymous class has an EnclosingMethod attribute
+        // (JVMS 4.7.7) whose class is the enclosing class; any other class
+        // is enclosed by the class it is a member of, if any.
+        Object[] enclosingInfo = getEnclosingMethod0();
+        if (enclosingInfo == null) {
+            return getDeclaringClass0();
+        }
+        Class<?> enclosingClass = (Class<?>) enclosingInfo[0];
+        if (enclosingClass == this || enclosingClass == null)
+            throw new InternalError("Malformed enclosing method information");
+        return enclosingClass;
     }
 
     public Class<?> getDeclaringClass() {
-        return null;
+        return getDeclaringClass0();
     }
+
+    private native Class<?> getDeclaringClass0();
 
     public native boolean isRecord();
 
     public native RecordComponent[] getRecordComponents();
 
     public boolean isEnum() {
-        return (getModifiers() & 0x4000) != 0;
+        // An enum must both directly extend java.lang.Enum and have
+        // the ENUM bit set; classes for specialized enum constants
+        // don't do the former.
+        return (this.getModifiers() & 0x4000) != 0 &&
+        this.getSuperclass() == java.lang.Enum.class;
     }
 
     public boolean isAnnotation() {
@@ -111,6 +259,126 @@ public final class Class<T> implements Type {
     }
 
     public native ClassLoader getClassLoader();
+
+    /**
+     * Finds a resource with a given name.
+     *
+     * <p> The rules for searching resources associated with a given class
+     * are implemented by the defining {@linkplain ClassLoader class loader}
+     * of the class.  This method delegates to this {@code Class} object's
+     * class loader.
+     * If this {@code Class} object was loaded by the bootstrap class loader,
+     * the method delegates to {@link ClassLoader#getSystemResourceAsStream}.
+     *
+     * <p> Before delegation, an absolute resource name is constructed from the
+     * given resource name using this algorithm:
+     *
+     * <ul>
+     *
+     * <li> If the {@code name} begins with a {@code '/'}
+     * (<code>'&#92;u002f'</code>), then the absolute name of the resource is the
+     * portion of the {@code name} following the {@code '/'}.
+     *
+     * <li> Otherwise, the absolute name is of the following form:
+     *
+     * <blockquote>
+     *   {@code modified_package_name/name}
+     * </blockquote>
+     *
+     * <p> Where the {@code modified_package_name} is the package name of this
+     * object with {@code '/'} substituted for {@code '.'}
+     * (<code>'&#92;u002e'</code>).
+     *
+     * </ul>
+     *
+     * @param  name name of the desired resource
+     * @return  A {@link java.io.InputStream} object; {@code null} if no
+     *          resource with this name is found
+     * @throws  NullPointerException If {@code name} is {@code null}
+     *
+     * @since  1.1
+     */
+    public InputStream getResourceAsStream(String name) {
+        name = resolveName(name);
+
+        // unnamed module
+        ClassLoader cl = getClassLoader();
+        if (cl == null) {
+            return ClassLoader.getSystemResourceAsStream(name);
+        } else {
+            return cl.getResourceAsStream(name);
+        }
+    }
+
+    /**
+     * Finds a resource with a given name.
+     *
+     * <p> The rules for searching resources associated with a given class
+     * are implemented by the defining {@linkplain ClassLoader class loader}
+     * of the class.  This method delegates to this {@code Class} object's
+     * class loader.
+     * If this {@code Class} object was loaded by the bootstrap class loader,
+     * the method delegates to {@link ClassLoader#getSystemResource}.
+     *
+     * <p> Before delegation, an absolute resource name is constructed from the
+     * given resource name using this algorithm:
+     *
+     * <ul>
+     *
+     * <li> If the {@code name} begins with a {@code '/'}
+     * (<code>'&#92;u002f'</code>), then the absolute name of the resource is the
+     * portion of the {@code name} following the {@code '/'}.
+     *
+     * <li> Otherwise, the absolute name is of the following form:
+     *
+     * <blockquote>
+     *   {@code modified_package_name/name}
+     * </blockquote>
+     *
+     * <p> Where the {@code modified_package_name} is the package name of this
+     * object with {@code '/'} substituted for {@code '.'}
+     * (<code>'&#92;u002e'</code>).
+     *
+     * </ul>
+     *
+     * @param  name name of the desired resource
+     * @return A {@link java.net.URL} object; {@code null} if no resource with
+     *         this name is found or the resource cannot be located by a URL
+     * @throws NullPointerException If {@code name} is {@code null}
+     * @since  1.1
+     */
+    public URL getResource(String name) {
+        name = resolveName(name);
+
+        // unnamed module
+        ClassLoader cl = getClassLoader();
+        if (cl == null) {
+            return ClassLoader.getSystemResource(name);
+        } else {
+            return cl.getResource(name);
+        }
+    }
+
+    /**
+     * Add a package name prefix if the name is not absolute. Remove leading "/"
+     * if name is absolute
+     */
+    private String resolveName(String name) {
+        if (!name.startsWith("/")) {
+            String baseName = getPackageName();
+            if (!baseName.isEmpty()) {
+                int len = baseName.length() + 1 + name.length();
+                StringBuilder sb = new StringBuilder(len);
+                name = sb.append(baseName.replace('.', '/'))
+                    .append('/')
+                    .append(name)
+                    .toString();
+            }
+        } else {
+            name = name.substring(1);
+        }
+        return name;
+    }
 
     public <A extends Annotation> A getAnnotation(Class<A> annotationClass) {
         Annotation[] annotations = getDeclaredAnnotations();
@@ -133,6 +401,16 @@ public final class Class<T> implements Type {
 
     public native Annotation[] getDeclaredAnnotations();
 
+    public <A extends Annotation> A getDeclaredAnnotation(Class<A> annotationClass) {
+        java.util.Objects.requireNonNull(annotationClass);
+        for (Annotation a : getDeclaredAnnotations()) {
+            if (annotationClass.isInstance(a)) {
+                return annotationClass.cast(a);
+            }
+        }
+        return null;
+    }
+
     @SuppressWarnings("unchecked")
     public <A extends Annotation> A[] getAnnotationsByType(Class<A> annotationClass) {
         return (A[]) new Annotation[0];
@@ -143,14 +421,10 @@ public final class Class<T> implements Type {
         return (A[]) new Annotation[0];
     }
 
-    private static native Class<?> forName0(String className);
-
+    // JDK 25 loads with the caller's class loader (Reflection.getCallerClass);
+    // 199xVM has no caller-sensitive methods, so the system class loader loads.
     public static Class<?> forName(String className) throws ClassNotFoundException {
-        Class<?> c = forName0(className);
-        if (c == null) {
-            throw new ClassNotFoundException(className);
-        }
-        return c;
+        return forName(className, true, ClassLoader.getSystemClassLoader());
     }
 
     private static native Class<?> forName1(String className, boolean initialize, ClassLoader loader);
@@ -217,6 +491,99 @@ public final class Class<T> implements Type {
             }
         }
         throw new NoSuchMethodException(name);
+    }
+
+    /**
+     * Creates a new instance of the class represented by this {@code Class}
+     * object.  The class is instantiated as if by a {@code new}
+     * expression with an empty argument list.  The class is initialized if it
+     * has not already been initialized.
+     *
+     * @deprecated This method propagates any exception thrown by the
+     * nullary constructor, including a checked exception.  Use of
+     * this method effectively bypasses the compile-time exception
+     * checking that would otherwise be performed by the compiler.
+     * The {@link
+     * java.lang.reflect.Constructor#newInstance(java.lang.Object...)
+     * Constructor.newInstance} method avoids this problem by wrapping
+     * any exception thrown by the constructor in a (checked) {@link
+     * java.lang.reflect.InvocationTargetException}.
+     *
+     * <p>The call
+     *
+     * {@snippet lang="java" :
+     * clazz.newInstance()
+     * }
+     *
+     * can be replaced by
+     *
+     * {@snippet lang="java" :
+     * clazz.getDeclaredConstructor().newInstance()
+     * }
+     *
+     * The latter sequence of calls is inferred to be able to throw
+     * the additional exception types {@link
+     * InvocationTargetException} and {@link
+     * NoSuchMethodException}. Both of these exception types are
+     * subclasses of {@link ReflectiveOperationException}.
+     *
+     * @return  a newly allocated instance of the class represented by this
+     *          object.
+     * @throws  IllegalAccessException  if the class or its nullary
+     *          constructor is not accessible.
+     * @throws  InstantiationException
+     *          if this {@code Class} represents an abstract class,
+     *          an interface, an array class, a primitive type, or void;
+     *          or if the class has no nullary constructor;
+     *          or if the instantiation fails for some other reason.
+     * @throws  ExceptionInInitializerError if the initialization
+     *          provoked by this method fails.
+     */
+    @Deprecated(since="9")
+    public T newInstance()
+        throws InstantiationException, IllegalAccessException
+    {
+        // Constructor lookup
+        Constructor<T> tmpConstructor = cachedConstructor;
+        if (tmpConstructor == null) {
+            if (this == Class.class) {
+                throw new IllegalAccessException(
+                    "Can not call newInstance() on the Class for java.lang.Class"
+                );
+            }
+            try {
+                // 199xVM: the declared nullary constructor, in place of
+                // ReflectionFactory.copyConstructor(getConstructor0(...)).
+                final Constructor<T> c = getDeclaredConstructor();
+                // Disable accessibility checks on the constructor
+                // access check is done with the true caller
+                c.setAccessible(true);
+                cachedConstructor = tmpConstructor = c;
+            } catch (NoSuchMethodException e) {
+                throw (InstantiationException)
+                    new InstantiationException(getName()).initCause(e);
+            }
+        }
+
+        try {
+            // 199xVM: the VM does not report the caller's class, so the
+            // constructor is not checked for access by the caller.
+            return tmpConstructor.newInstance();
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            // 199xVM: in place of Unsafe.throwException.
+            Class.<RuntimeException>throwException(e.getTargetException());
+            // Not reached
+            return null;
+        }
+    }
+
+    private transient volatile Constructor<T> cachedConstructor;
+
+    // 199xVM: stands in for Unsafe.throwException, which throws any
+    // throwable, a checked exception included, without declaring it.
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void throwException(Throwable t) throws E {
+        throw (E) t;
     }
 
     @SuppressWarnings("unchecked")
@@ -387,6 +754,17 @@ public final class Class<T> implements Type {
     }
 
     public String getTypeName() {
+        if (isArray()) {
+            try {
+                Class<?> cl = this;
+                int dimensions = 0;
+                do {
+                    dimensions++;
+                    cl = cl.getComponentType();
+                } while (cl.isArray());
+                return cl.getName().concat("[]".repeat(dimensions));
+            } catch (Throwable e) { /*FALLTHRU*/ }
+        }
         return getName();
     }
 
@@ -396,6 +774,7 @@ public final class Class<T> implements Type {
 
     @Override
     public String toString() {
-        return "class " + getName();
+        String kind = isInterface() ? "interface " : isPrimitive() ? "" : "class ";
+        return kind.concat(getName());
     }
 }

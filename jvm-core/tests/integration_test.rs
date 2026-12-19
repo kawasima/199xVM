@@ -50,7 +50,7 @@ fn pump_process_to_exit(
 
 fn run_jar_test(class: &str, method: &str, descriptor: &str) -> String {
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_bundle(&mut vm, shim_bundle());
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
     vm.load_jar(test_jar()).expect("failed to load test JAR");
     let result = vm.invoke_static_threaded(class, method, descriptor, vec![]);
     vm.flush_printstreams();
@@ -284,6 +284,53 @@ fn access_controller_exception_wrapper_reaches_process_boundary() {
         .expect("expected uncaught PrivilegedActionException at process boundary");
     assert!(uncaught.contains("java/security/PrivilegedActionException"));
     assert!(uncaught.contains("java/io/IOException: boom"));
+}
+
+/// A JAR holding `phase9/Self.class`, a class that names itself as its
+/// superclass (see ClassCircularityTest).
+fn circular_main_jar() -> Vec<u8> {
+    use std::io::Write;
+    const SELF: [u8; 41] = [
+        0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x45, 0x00, 0x03, 0x01, 0x00, 0x0b, 0x70, 0x68, 0x61, 0x73, 0x65,
+        0x39, 0x2f, 0x53, 0x65, 0x6c, 0x66, 0x07, 0x00, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let mut jar = Vec::new();
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut jar));
+    writer.start_file("phase9/Self.class", zip::write::SimpleFileOptions::default()).unwrap();
+    writer.write_all(&SELF).unwrap();
+    writer.finish().unwrap();
+    jar
+}
+
+#[test]
+fn launcher_tells_a_main_class_that_fails_to_load_from_a_missing_main() {
+    let launch = |jars: &[&[u8]], main: &str| {
+        jvm_core::launch_classpath_main_native(
+            shim_bundle(),
+            &framed_jars(jars),
+            main,
+            &[],
+            jvm_core::StdioMode::Ignore,
+            jvm_core::StdioMode::Pipe,
+            jvm_core::StdioMode::Pipe,
+        )
+        .err()
+        .expect("launch fails")
+    };
+    assert_eq!(
+        launch(&[test_jar()], "NoSuchMain"),
+        "Error: Could not find or load main class NoSuchMain\nCaused by: java/lang/NoClassDefFoundError: NoSuchMain"
+    );
+    let circular = circular_main_jar();
+    assert_eq!(
+        launch(&[&circular], "phase9.Self"),
+        "Error: Could not find or load main class phase9.Self\nCaused by: java/lang/ClassCircularityError: phase9/Self"
+    );
+    assert_eq!(
+        launch(&[test_jar()], "ClassGetClassLoaderTest"),
+        "Method not found: ClassGetClassLoaderTest.main([Ljava/lang/String;)V"
+    );
 }
 
 #[test]
@@ -525,7 +572,6 @@ fn class_get_classloader_reflects_defining_loader_surface() {
 }
 
 #[test]
-#[ignore = "Phase 0 regression target for loader-scoped static and clinit state"]
 fn same_binary_name_under_distinct_loaders_isolates_static_state() {
     let result = run_jar_test(
         "LoaderDistinctStaticStateTest",
@@ -545,14 +591,17 @@ fn caller_loader_context_changes_symbolic_class_resolution() {
     assert_eq!(result, "left|right");
 }
 
+// ClassLoader.findLoadedClass never reports an array class (JDK 25
+// `ClassLoader.checkName` rejects the name), though the VM records the
+// loader that created it as an initiating loader (JVMS 5.3.3).
 #[test]
-fn anewarray_records_caller_as_array_initiating_loader() {
+fn find_loaded_class_does_not_report_array_classes() {
     let result = run_jar_test(
         "AnewArrayInitiatingLoaderTest",
         "run",
         "()Ljava/lang/String;",
     );
-    assert_eq!(result, "[Ljava.lang.String;|found");
+    assert_eq!(result, "[Ljava.lang.String;|missing");
 }
 
 #[test]
@@ -566,7 +615,6 @@ fn loader_linkage_error_survives_symbolic_resolution() {
 }
 
 #[test]
-#[ignore = "Phase 5 regression target for ClassId-scoped static field storage"]
 fn cp_cache_keeps_loader_distinct_member_owners_isolated() {
     let result = run_jar_test(
         "CpCacheOwnerIsolationTest",
@@ -622,10 +670,12 @@ fn invokespecial_on_static_method_throws_icce() {
     assert_eq!(result, "java.lang.IncompatibleClassChangeError");
 }
 
+// JVMS 5.3.5: loading a class loads its superinterfaces; HotSpot (JDK 25)
+// reports the missing one by its internal name.
 #[test]
-fn missing_superinterface_does_not_leave_exception_pending() {
+fn missing_superinterface_fails_class_loading() {
     let result = run_jar_test("MemberSelectionTest", "missingSuperinterface", "()Ljava/lang/String;");
-    assert_eq!(result, "okok4");
+    assert_eq!(result, "NoClassDefFoundError:phase4/MissingI");
 }
 
 #[test]
@@ -778,6 +828,19 @@ fn clinit_erroneous_state_throws_ncdfe_on_second_access() {
 }
 
 #[test]
+fn class_initialization_follows_jvms_5_5() {
+    let result = run_jar_test("ClassInitSpecTest", "run", "()Ljava/lang/String;");
+    // Same output as JDK 25 on the host.
+    assert_eq!(
+        result,
+        "AssertionError,NoClassDefFoundError;\
+         ExceptionInInitializerError(IllegalStateException),\
+         NoClassDefFoundError:Could not initialize class ClassInitSpecTest$Sub;\
+         WithDefault Impl"
+    );
+}
+
+#[test]
 fn clinit_failure_after_static_read_during_init_throws_ncdfe() {
     // A getstatic that ran while <clinit> was in progress must not remember
     // the owner as initialized once that <clinit> fails.
@@ -835,6 +898,234 @@ fn thread_start_join_basic() {
         "()Ljava/lang/String;",
     );
     assert_eq!(result, "ABC");
+}
+
+#[test]
+fn lambda_is_an_instance_of_a_class_implementing_its_interface() {
+    let result = run_jar_test("LambdaClassTest", "run", "()Ljava/lang/String;");
+    // Same output as JDK 25 on the host.
+    assert_eq!(
+        result,
+        "true,false,s,true;50;6,8,10,12,7;1099511627776/1.5/x;hi a,hi b,yo c,0;true,false"
+    );
+}
+
+#[test]
+fn custom_loader_class_is_known_by_class_id() {
+    let result = run_jar_test("CustomLoaderClassIdentityTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "true,clinit,true,true,true,true:true:true:true:true:true,true:true:true:CNFE:CNFE"
+    );
+}
+
+// JLS 12.4.2: reflection throws what initialization throws as it is; only the
+// target's own exception is wrapped in InvocationTargetException.
+#[test]
+fn reflection_propagates_class_initialization_errors() {
+    let result = run_jar_test("ReflectionInitFailureTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "ExceptionInInitializerError;NoClassDefFoundError;\
+         ExceptionInInitializerError;NoClassDefFoundError;\
+         ITE(UnsupportedOperationException);ITE(UnsupportedOperationException);\
+         InstantiationException"
+    );
+}
+
+#[test]
+fn class_objects_model_primitive_and_array_kinds() {
+    let result = run_jar_test("ClassKindReflectionTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "false,false,true,false,false,true,false,true,true,true,false,true,true,true,2,0,\
+         true,true,true,true,true,[I,[[Ljava.lang.String;,void,CNFE,[I,[[Ljava.lang.String;,CNFE"
+    );
+}
+
+#[test]
+fn new_threads_inherit_the_context_class_loader() {
+    let result = run_jar_test("ThreadContextClassLoaderTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "true,true,true,true,null,null");
+}
+
+#[test]
+fn lambda_sites_link_to_their_own_hidden_classes() {
+    let result = run_jar_test("LambdaLinkageTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "abother,true,true,true,true,CNFE,BootstrapMethodError");
+}
+
+// Expected values from JDK 25.
+#[test]
+fn each_invokedynamic_instruction_is_its_own_call_site() {
+    let result = run_jar_test("CallSiteLinkageTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "14:Pair[a=1, b=q]:truetruefalsefalse:144:Mixed[f=NaN, d=-0.0, l=5, c=c, z=true, o=null]:truefalse:-666612081:Empty[]0:falsetruetrue3:2,55296:hit,long:f=1.0,d=1.0E10,n=null:java.lang.IndexOutOfBoundsException: Index 2 out of bounds for length 2:true"
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn a_class_that_is_its_own_supertype_fails_with_class_circularity_error() {
+    let result = run_jar_test("ClassCircularityTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "java.lang.ClassCircularityError: phase9/Self;java.lang.ClassCircularityError: phase9/SelfI;java.lang.ClassCircularityError: phase9/P;"
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn null_passes_type_checks_without_resolving_the_class() {
+    let result = run_jar_test("NullTypeCheckTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "false,null;java.lang.NoClassDefFoundError: phase11/Gone;false,null;");
+}
+
+// Expected values from JDK 25.
+#[test]
+fn a_field_that_hides_another_is_its_own() {
+    let result = run_jar_test("HiddenFieldTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "11,2,base,derived,base,derived,base2,derived;1:a 2:b 3:c 4:d [k][1]true");
+}
+
+// Expected values from JDK 25.
+#[test]
+fn a_failed_resolution_keeps_failing() {
+    let result = run_jar_test("ResolutionErrorTest", "run", "()Ljava/lang/String;");
+    let ncdfe = "java.lang.NoClassDefFoundError: phase0/MissingDependency <- java.lang.ClassNotFoundException: phase0.MissingDependency";
+    assert_eq!(result.lines().collect::<Vec<_>>(), [ncdfe, ncdfe, "phase0.MissingDependency", ncdfe, "found"]);
+}
+
+// Expected values from JDK 25.
+#[test]
+fn builtin_loaders_run_class_loader_delegation() {
+    let result = run_jar_test("LoaderContractTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "jdk.internal.loader.ClassLoaders$AppClassLoader,jdk.internal.loader.ClassLoaders$PlatformClassLoader,null,true,true,\
+         LoaderContractUnreferencedToo,CNFE NoSuchClassAnywhere,CNFE LoaderContractTest;main,main,5,false,true;\
+         java.lang.LinkageError: loader failure <- java.lang.ClassNotFoundException: phase0.MissingDependency"
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn bootstrap_method_failures_follow_jvms_5_4_3_6() {
+    let result = run_jar_test("BootstrapFailureTest", "run", "()Ljava/lang/String;");
+    let bme = "java.lang.BootstrapMethodError: bootstrap method initialization exception";
+    let expected = [
+        format!("{bme} <- java.lang.invoke.StringConcatException: Mismatched number of concat constants: recipe wants 0 constants, but only 1 are passed"),
+        format!("{bme} <- null"),
+        format!("{bme} <- java.lang.invoke.StringConcatException: The return type should be compatible with String, but it is int"),
+        format!("{bme} <- null"),
+        format!("{bme} <- java.lang.IllegalArgumentException: clone"),
+        format!("{bme} <- null"),
+        format!("{bme} <- java.lang.IllegalArgumentException: Illegal invocation type (Object)int"),
+        format!("{bme} <- null"),
+        "java.lang.NoClassDefFoundError: phase10/Missing <- java.lang.ClassNotFoundException: phase10.Missing".to_owned(),
+        "java.lang.NoClassDefFoundError: phase10/Missing <- null".to_owned(),
+    ];
+    assert_eq!(result.lines().collect::<Vec<_>>(), expected);
+}
+
+// Expected values from JDK 25.
+#[test]
+fn platform_classes_are_the_bootstrap_loaders() {
+    let result = run_jar_test("LoaderHierarchyTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "null,null,true,true,true,CNFE,CNFE,java.lang.Integer,LoaderHierarchyTest");
+}
+
+// Expected values from JDK 25.
+#[test]
+fn floating_point_text_follows_jdk_conversions() {
+    let result = run_jar_test("FloatingPointTextTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "0.0 0 -0.0 -2147483648 1.0 1072693248 1.0E10 1644339295 1.0E-5 -1241018300 0.1 -1507852285 0.3333333333333333 1786773504 1.23456789125E8 354250548 1.0E7 1097011920 0.001 -308163663 4.9E-324 1 1.7976931348623157E308 -2146435072 NaN 2146959360 -Infinity -1048576 2.0E-323 4 9.007199254740992E15 1128267776 1.0 1065353216 1.0E-5 925353388 0.1 1036831949 3.4028235E38 2139095039 1.4E-45 1 1.6777216E7 1266679808 1.1754944E-38 8388608 1.5,1.5 -0.0,-0.0 Infinity,Infinity 3.0,3.0 2.5,2.5 NaN,NaN 0.0,0.0 4.9E-324,0.0 1.2345678901234568E29,1.2345679E29 For input string: \"abc\" 0x1.999999999999ap-4 1true 3.142|1.234568e+04|0.000123400"
+    );
+}
+
+// Expected values from JDK 25 (Unicode 16.0).
+#[test]
+fn character_properties_follow_unicode_data() {
+    let result = run_jar_test("UnicodeCharacterDataTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "24:-----33/33/-1/13 2:L--J-65/97/10/0 1:L--J-90/122/-1/0 9:-D--E53/53/5/3 12:--W--32/32/-1/12 2:L--J-201/233/-1/0 1:L--J-304/105/-1/0 3:L--J-452/454/-1/0 9:-D---1635/1635/3/6 13:--W--8232/8232/-1/12 5:L--J-12354/12354/-1/0 5:L--J-19968/19968/-1/0 1:L--J-65313/65345/10/0 1:L--J-119808/119808/-1/0 28:----E128512/128512/-1/13 5:L--J-131072/131072/-1/0 16:-----917505/917505/-1/9 18:-----983040/983040/-1/0 |true,true,false,true,true,true,true,2"
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn nio_buffers_and_charset_coders_work_as_in_the_jdk() {
+    let result = run_jar_test("NioCodingTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "16909060,true,134678021,8,807060504030201|16,-2,233,1.5,-0.25|4,c,2,2,6,X|3,5,llolo|true,false,ROBE,BUE,-1,2|[1, 2, 3, 4, -1, -1, -1, -1],ffffffff04030201,LITTLE_ENDIAN,[7, 8, 9],true,[1, 2, 1, 2, 3, 4, 7, 8],12,hi,false|world,5,o,true,or,abcde,495|6,3.0,1.1,REPORT=java.nio.charset.MalformedInputException: Input length = 1,REPLACE=61 fffd 62 fffd 63,IGNORE=61 62 63,false,true,java.nio.charset.UnmappableCharacterException: Input length = 1,é*!|true,2,UNDERFLOW,3042,OVERFLOW|3,63,61 fffd 62 fffd 63,41,[65, 0, -23, 0],[0, 0, 0, 65],[-23, 0, 0, 0],5a|UTF-8,ISO-8859-1,x-UTF-16LE-BOM,true,true,true,UTF-8,UCE,ICNE,true|UTF-8:11,61 e9 3042 d83d de00 7a|UTF-16:14,61 e9 3042 d83d de00 7a|UTF-16LE:12,61 e9 3042 d83d de00 7a|UTF-32:20,61 e9 3042 d83d de00 7a|CESU-8:13,61 e9 3042 d83d de00 7a|ISO-8859-1:5,61 e9 3f 3f 7a|3,xyz,java.nio.charset.UnmappableCharacterException");
+}
+
+// Expected values from JDK 25.
+#[test]
+fn strings_readers_and_writers_code_with_their_charset() {
+    let result = run_jar_test("CharsetCodingTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "UTF-8=[97, -61, -87, -29, -127, -126, -16, -97, -104, -128]>61,e9,3042,d83d,de00 ISO-8859-1=[97, -23, 63, 63]>61,e9,3f,3f US-ASCII=[97, 63, 63, 63]>61,3f,3f,3f UTF-16=[-2, -1, 0, 97, 0, -23, 48, 66, -40, 61, -34, 0]>61,e9,3042,d83d,de00 UTF-16BE=[0, 97, 0, -23, 48, 66, -40, 61, -34, 0]>61,e9,3042,d83d,de00 UTF-16LE=[97, 0, -23, 0, 66, 48, 61, -40, 0, -34]>61,e9,3042,d83d,de00 |78,fffd,79,fffd|fffd,fffd|[63, 120]|4|sbsbuf|12353|true|SIOOBE|UEE|[-16, -97, -104, -128, -61, -87]|true|UTF8|UTF-16[-2, -1, 0, 97, 0, 98],aUTF-16b|true|e9,20,3042");
+}
+
+// Expected values from JDK 25.
+#[test]
+fn class_names_and_nesting_follow_inner_classes_attributes() {
+    let result = run_jar_test("ClassNestingTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "ClassNestingTest;ClassNestingTest;ClassNestingTest;class ClassNestingTest;-;-;---- | Member;ClassNestingTest.Member;ClassNestingTest$Member;class ClassNestingTest$Member;ClassNestingTest;ClassNestingTest;M--- | Shape;ClassNestingTest.Shape;ClassNestingTest$Shape;interface ClassNestingTest$Shape;ClassNestingTest;ClassNestingTest;M--- | Local;null;ClassNestingTest$1Local;class ClassNestingTest$1Local;ClassNestingTest;-;-L-- | ;null;ClassNestingTest$1;class ClassNestingTest$1;ClassNestingTest;-;--A- | Member[][];ClassNestingTest.Member[][];ClassNestingTest$Member[][];class [[LClassNestingTest$Member;;-;-;---- | int;int;int;int;-;-;---- | int[];int[];int[];class [I;-;-;---- | ;null;ClassNestingTest$Color$1;class ClassNestingTest$Color$1;Color;-;--A- | null,g,RED,2,null,No enum constant ClassNestingTest.Color.BLUE,Name is null");
+}
+
+#[test]
+fn pattern_switch_constant_and_enum_labels() {
+    let result = run_jar_test("PatternSwitchLabelsTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "A,long,other,one,big,other,red,color,box,r,g");
+}
+
+#[test]
+fn unresolvable_catch_type_fails_instead_of_skipping_the_handler() {
+    let result = run_jar_test("CatchTypeResolutionTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "NoClassDefFoundError:phase6/MissingEx");
+}
+
+#[test]
+fn pattern_switch_guard_resumes_after_its_case() {
+    let result = run_jar_test("PatternSwitchGuardTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "long,short,big,int,null,other");
+}
+
+#[test]
+fn clojure_default_imports_are_in_the_shim() {
+    let result = run_jar_test("ClojureDefaultImportsTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "95");
+}
+
+#[test]
+fn thread_lifecycle_dispatches_uncaught_exceptions() {
+    let result = run_jar_test("ThreadLifecycleTest", "run", "()Ljava/lang/String;");
+    // Same output as JDK 25 on the host.
+    assert_eq!(
+        result,
+        "main<system;NEW,true,failing:own,TERMINATED,null;default:plain:group;true,false"
+    );
+}
+
+#[test]
+fn inheritable_thread_local_values_follow_the_creating_thread() {
+    let result = run_jar_test(
+        "InheritableThreadLocalTest",
+        "run",
+        "()Ljava/lang/String;",
+    );
+    // Same output as JDK 25 on the host.
+    assert_eq!(
+        result,
+        "childValue@parent;child:A,null,init,null,2;\
+         childValue@child;grandchild:C,3;\
+         parent:B,P;\
+         childValue@parent;childValue@parent;built:D;"
+    );
 }
 
 #[test]
@@ -951,6 +1242,16 @@ fn net_test() {
         "()Ljava/lang/String;",
     );
     assert_eq!(result, "hello+world|hello world|example.com");
+}
+
+// Expected values from JDK 25.
+#[test]
+fn class_new_instance() {
+    let result = run_jar_test("ClassNewInstanceTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "java.util.ArrayList|java.io.IOException: boom|java.lang.InstantiationException|java.lang.InstantiationException"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,7 +1495,7 @@ fn string_replace_char() {
 #[test]
 fn load_jar_and_run() {
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_bundle(&mut vm, shim_bundle());
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
     let count = vm.load_jar(jar_loader_test_jar()).expect("load_jar failed");
     assert!(count > 0, "expected at least one class from JAR");
     let result = match vm.invoke_static_threaded(
@@ -1213,19 +1514,94 @@ fn load_jar_and_run() {
 
 #[test]
 fn load_jar_resource() {
+    use jvm_core::interpreter::LoaderId;
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_bundle(&mut vm, shim_bundle());
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
     vm.load_jar(jar_loader_test_jar()).expect("load_jar failed");
-    assert!(vm.has_resource("resource.txt"), "resource.txt not found");
-    assert!(!vm.resources.contains_key("resource.txt"),
-        "resource.txt should remain compressed until first access");
-    let data = vm.read_resource("resource.txt")
+    // The class path's resources are the system loader's, not the bootstrap loader's.
+    assert_eq!(vm.find_resources(LoaderId::SYSTEM, "resource.txt"), vec![0]);
+    assert!(vm.find_resources(LoaderId::BOOTSTRAP, "resource.txt").is_empty());
+    let data = vm.read_resource(LoaderId::SYSTEM, 0, "resource.txt")
         .expect("read_resource failed")
         .expect("resource.txt missing");
-    assert!(vm.resources.contains_key("resource.txt"),
-        "resource.txt should be cached after first access");
     let text = std::str::from_utf8(&data).unwrap().trim();
     assert_eq!(text, "hello from jar resource");
+}
+
+#[test]
+fn shim_bundle_resources_are_the_bootstrap_loaders() {
+    use jvm_core::interpreter::LoaderId;
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    let name = "jdk/internal/icu/impl/data/icudt76b/nfc.nrm";
+    assert_eq!(vm.find_resources(LoaderId::BOOTSTRAP, name), vec![0]);
+    assert!(vm.find_resources(LoaderId::SYSTEM, name).is_empty());
+    let data = vm.read_resource(LoaderId::BOOTSTRAP, 0, name)
+        .expect("read_resource failed")
+        .expect("resource missing");
+    // An ICU data file names its data format at offset 12.
+    assert_eq!(&data[12..16], b"Nrm2");
+}
+
+/// The JARs of resources that ResourceLookupTest reads after the test JAR
+/// on the class path: both hold `resourcetest/greeting.txt` ("first",
+/// "second"), the second also `resourcetest/second-only.txt`. Their entries
+/// were last modified on 2024-09-05 at 19:03:32.
+fn resource_lookup_class_path() -> [Vec<u8>; 2] {
+    use std::io::Write;
+    let jar = |entries: &[(&str, &str)]| {
+        let mut jar = Vec::new();
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut jar));
+        let time = zip::DateTime::from_date_and_time(2024, 9, 5, 19, 3, 32).unwrap();
+        for (name, text) in entries {
+            writer.start_file(*name, zip::write::SimpleFileOptions::default().last_modified_time(time)).unwrap();
+            writer.write_all(text.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        jar
+    };
+    [
+        jar(&[("resourcetest/greeting.txt", "first\n")]),
+        jar(&[("resourcetest/greeting.txt", "second\n"), ("resourcetest/second-only.txt", "second only\n")]),
+    ]
+}
+
+fn run_resource_lookup_test(method: &str) -> String {
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("load the test JAR");
+    for jar in resource_lookup_class_path() {
+        vm.load_jar(&jar).expect("load a resource JAR");
+    }
+    match vm.invoke_static_threaded("ResourceLookupTest", method, "()Ljava/lang/String;", vec![]) {
+        Ok(v) => jvalue_to_string(&v),
+        Err(e) => format!("ERROR: {e}"),
+    }
+}
+
+// Expected values from JDK 25, with the two resource JARs after the test
+// classes on the class path.
+#[test]
+fn resource_lookup_through_class_loaders() {
+    assert_eq!(
+        run_resource_lookup_test("run"),
+        "first|first|cafebabe|cafebabe|second only|first|first|[first, second]|1|2|null|0|true|\
+         second only|first|1|12|12|second only|true|false|null|null|null|null|false|text/plain|image/png|2"
+    );
+}
+
+// The JDK's URLs are jar: URLs of the JAR files and jrt: URLs of the
+// runtime image, and its jar: connection reports the JAR file's time; the
+// VM's are resource: URLs of the JARs it loaded, whose connection reports
+// the entry's time. The other values are the JDK's.
+#[test]
+fn resource_urls_name_the_loader_and_the_jar() {
+    assert_eq!(
+        run_resource_lookup_test("urls"),
+        "resource:/app/1/resourcetest/greeting.txt|resource:/app/2/resourcetest/greeting.txt|resource||\
+         /app/1/resourcetest/greeting.txt|false|true|true|resource:/app/1/resourcetest/greeting.txt|true|\
+         second only|FileNotFoundException|resource:/boot/0/java/lang/Object.class|1725563012000"
+    );
 }
 
 #[test]
@@ -1233,7 +1609,8 @@ fn jar_to_bundle_roundtrip() {
     let bundle = jvm_core::jar_to_bundle_native(jar_loader_test_jar());
     assert!(!bundle.is_empty(), "jar_to_bundle returned empty");
     let result = jvm_core::run_static_native(
-        &[shim_bundle(), &bundle].concat(),
+        shim_bundle(),
+        &bundle,
         "JarTestEntry",
         "run",
         "()Ljava/lang/String;",
@@ -1498,4 +1875,174 @@ fn io_println() {
         "()Ljava/lang/String;",
     );
     assert_eq!(result, "ok");
+}
+
+// Expected values from JDK 25.
+#[test]
+fn string_builder_code_points_pair_surrogates() {
+    let result = run_jar_test("StringBuilderCodePointTest", "run", "()Ljava/lang/String;");
+    let line = "at0=61 before0!StringIndexOutOfBoundsException at1=1d15e before1=61 \
+                at2=dd5e before2=d834 at3=62 before3=1d15e at4!StringIndexOutOfBoundsException \
+                before4=62 count=3 offset+2=3 offset-1=1 offset5!IndexOutOfBoundsException";
+    assert_eq!(result, format!("builder: {line}\nbuffer: {line}\n"));
+}
+
+// ---------------------------------------------------------------------------
+// java.text.Normalizer — ICU normalization data read as bootstrap resources
+// ---------------------------------------------------------------------------
+
+// Expected values from JDK 25.
+#[test]
+fn normalizer_composes_and_decomposes() {
+    let result = run_jar_test("NormalizerTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "65 301: NFD=65 301+ NFC=e9- NFKD=65 301+ NFKC=e9-\n\
+         e9: NFD=65 301- NFC=e9+ NFKD=65 301- NFKC=e9+\n\
+         1e9b 323: NFD=17f 323 307- NFC=1e9b 323+ NFKD=73 323 307- NFKC=1e69-\n\
+         ac00: NFD=1100 1161- NFC=ac00+ NFKD=1100 1161- NFKC=ac00+\n\
+         1100 1161 11a8: NFD=1100 1161 11a8+ NFC=ac01- NFKD=1100 1161 11a8+ NFKC=ac01-\n\
+         d55c ae00: NFD=1112 1161 11ab 1100 1173 11af- NFC=d55c ae00+ NFKD=1112 1161 11ab 1100 1173 11af- NFKC=d55c ae00+\n\
+         fb01: NFD=fb01+ NFC=fb01+ NFKD=66 69- NFKC=66 69-\n\
+         ff21 ff11: NFD=ff21 ff11+ NFC=ff21 ff11+ NFKD=41 31- NFKC=41 31-\n\
+         2460: NFD=2460+ NFC=2460+ NFKD=31- NFKC=31-\n\
+         1d15e: NFD=1d157 1d165- NFC=1d157 1d165- NFKD=1d157 1d165- NFKC=1d157 1d165-\n"
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn object_clone_copies_only_cloneable_instances() {
+    let result = run_jar_test("ObjectCloneTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "1,5,2,true {a=b}{a=b, c=d} 19 java.lang.CloneNotSupportedException: ObjectCloneTest$Plain"
+    );
+}
+
+// Expected values from JDK 25 (java --limit-modules java.base, en_US, UTC).
+#[test]
+fn text_formats_and_calendar_use_locale_data() {
+    let result = run_jar_test("TextFormatTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "1,234,567.891|-0|2,4,-2|26%|1234.5|-42\n",
+            "1,234.50|0.12|0.13|1.235E5|(03.14)|12,345,678,901,234,567,890.123|#,##0.00|1M,25 thousand\n",
+            "no files,one file,{0,number,integer} files|Cart has 1,234 items, 50% done on September 9, 2001 at 1:46\u{202f}AM|There are 3 files.\n",
+            "Sun, 9 Sep 2001 01:46:40 +0000|1000000000000|2001-09-09T01:46:40.000Z AD Sunday September AM 01 1 1|946598400000|September 9, 2001|Sep 9, 2001, 1:46\u{202f}AM\n",
+            "Mon,June,AM/PM,BC/AD\n",
+            "7,51,353,1,1797717930000 2027-2-19 6 29 2027-12-31 1,1 UTC\n",
+            "2026-12-19 22:05:30|December 19, 2026|Saturday Sat Dec|10:05 PM|UTC|Sun Sep 09 01:46:40 UTC 2001|1,234,567.89 -003.142 1.230000e-04 +42",
+        )
+    );
+}
+
+// Expected values from JDK 25 (java --limit-modules java.base, en_US, UTC).
+#[test]
+fn date_time_formatter_formats_and_parses_with_locale_data() {
+    let result = run_jar_test("DateTimeFormatTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "2026-12-19|2026-12-19T22:05:30.123|2026-12-19T22:05:30.123+09:00|2026-12-19T13:05:30.123Z|2026-W51-6|2026-353|20261219\n",
+            "2026-12-19T10:15:30|2026-12-19T01:15:30Z|1797642930500\n",
+            "Saturday, December 19, 2026 10:05 PM|Sat, 19 Dec 2026|AD 2026 Q4 4th quarter December|Anno Domini 2026-12-19T22:05:30.123 +09:00\n",
+            "2026-12-19T22:05|2026-12-19|07:45|2026-03-01\n",
+            "Text 'Funday, December 19, 2026 10:05 PM' could not be parsed at index 0|0\n",
+            "Sat, 19 Dec 2026 22:05:30 GMT|Sat, 19 Dec 2026 22:05:30 +0900|2008-06-03T11:05:30Z\n",
+            "Saturday, December 19, 2026|December 19, 2026|Dec 19, 2026|12/19/26|10:05\u{202f}PM|Dec 19, 2026, 10:05:30\u{202f}PM\n",
+            "May,Wednesday May,Wed M,W September\n",
+            "MONDAY,4,51,51,53,2026,6 SUNDAY,1,51,51,1,2027,7 2027-W01-6\n",
+            "2026-12-31 2026-12-07 2026-12-25 2026-12-19 2026-12-08 2026-12-27 2027-01-01 12\n",
+            "Japanese Reiwa 8-12-19|Reiwa 8-12-19|December 19, 8 Reiwa\n",
+            "2026-12-19T22:05:30Z|1797717930000|2001-09-09T01:46:40Z|2026-12-19 353 Saturday|22:05:30.123 pm",
+        )
+    );
+}
+
+// Expected values from JDK 25 (java --limit-modules java.base, en_US, UTC).
+#[test]
+fn region_zones_read_the_time_zone_database() {
+    let result = run_jar_test("ZoneRulesTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "Europe/Paris +01:00 +02:00 true +01:00 Transition[Gap at 2026-03-29T02:00+01:00 to +02:00] Transition[Overlap at 2026-10-25T03:00+02:00 to +01:00]\n",
+            "America/New_York -05:00 -04:00 true -05:00 Transition[Gap at 2026-03-08T02:00-05:00 to -04:00] Transition[Overlap at 2026-11-01T02:00-04:00 to -05:00]\n",
+            "2026-03-08T03:30-04:00[America/New_York]|2026-11-01T01:30-04:00[America/New_York]|2026-11-01T01:30-05:00[America/New_York]|2026-11-01T01:30-05:00[America/New_York]|2026-07-15T21:00+09:00[Asia/Tokyo]|2026-12-19T21:00+11:00[Australia/Sydney]\n",
+            "604 true true false 28 America/Panama Asia/Tokyo US/Pacific UTC\n",
+            "ZoneRulesException: Unknown time-zone ID: Mars/Olympus\n",
+            "2026-07-04 09:30 EDT|Eastern Daylight Time|America/New_York|GMT-4|GMT-04:00|2026-01-04 09:30 CET|Central European Standard Time|Europe/Paris|GMT+1|GMT+01:00\n",
+            "2026-07-04T09:30-07:00[America/Los_Angeles]|2026-07-04T09:30+02:00[Europe/Paris]|2026-07-04T09:30+05:30[Asia/Kolkata]|2026-07-04T09:30+05:45|Sat, 4 Jul 2026 09:30:00 -0400\n",
+            "America/Los_Angeles -28800000 -25200000 -28800000 true false true 3600000 America/Los_Angeles Pacific Standard Time PDT\n",
+            "632 true 13 GMT GMT+05:30 GMT-03:00 Europe/Berlin UTC true -1487087254\n",
+            "21 32400000|2026-07-15 14:00 CEST Central European Summer Time +0200|2026-01-15 13:00 CET Central European Standard Time +0100",
+        )
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn data_streams_round_trip_every_type_and_modified_utf8() {
+    let result = run_jar_test("DataStreamTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "65 65\n",
+            "01fecfc7304289abcdef0123456789abcdef4050000081a56e1fc2f8f3597fc00000000000054153434949000e61c080c3a9e38182eda0bdedb880414200e9007a\n",
+            "fe1b7015 true\n",
+            "true -2 -12345 12354 89abcdef 123456789abcdef 3.25 -1.0E-300 NaN\n",
+            "[] ASCII 6 true 128512 AB \u{e9}z 0\n",
+            "EOFException\n",
+            "255 65277 1 23 hi\n",
+            "UTFDataFormatException: malformed input around byte 2\n",
+            "EOFException\n",
+            "UTFDataFormatException: encoded string (\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}...\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}\u{3042}) too long: 65538 bytes",
+        )
+    );
+}
+
+// Expected values from JDK 25.
+#[test]
+fn copy_on_write_list_and_reversed_views() {
+    let result = run_jar_test("CopyOnWriteTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "[a, c, d, e] abc [z, c, d, e] [e, d, c, a] [e, d, c, a] [c, d] 2\n",
+            "[0, 1, 2, 3, 4, 8, 9] [9, 8, 4, 3, 2, 1, 0] [9, 8, 4, 3, 2, 1, 0] [3, 2, 1] [3, 2, 1] {2=y, 1=x}\n",
+            "true false true 2",
+        )
+    );
+}
+
+// Expected values from JDK 25 (java --limit-modules java.base, en_US, UTC).
+#[test]
+fn hijrah_chronology_reads_its_configuration_resource() {
+    let result = run_jar_test("HijrahDateTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "Hijrah-umalqura AH 1448-07-10|30|355|187|2026-02-18|Hijrah-umalqura islamic-umalqura|1300 - 1600|Hijrah-umalqura AH 1448-10-10|AH 1448 Rajab 10"
+    );
+}
+
+// Expected values from JDK 25 (java --limit-modules java.base, en_US, UTC).
+#[test]
+fn currency_reads_the_iso_4217_table_and_formats() {
+    let result = run_jar_test("CurrencyTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "USD $ 2 840 840 US Dollar\n",
+            "JPY \u{a5} 0 392 392 Japanese Yen\n",
+            "EUR \u{20ac} 2 978 978 Euro\n",
+            "BHD BHD 3 48 048 Bahraini Dinar\n",
+            "XAU XAU -1 959 959 Gold\n",
+            "USD JPY EUR \u{a3} JP\u{a5} true 233 true\n",
+            "IllegalArgumentException: The input currency code: \"ABC\" is not a valid ISO 4217 code\n",
+            "$1,234.50|-$0.12|JP\u{a5}\u{a0}1,234|\u{20ac}\u{a0}1,234.50|USD 2\n",
+            "USD $ USD .",
+        )
+    );
 }

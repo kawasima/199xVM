@@ -64,8 +64,14 @@ public abstract class Enum<E extends Enum<E>> implements Comparable<E>, Serializ
         return super.hashCode();
     }
 
-    public static <T extends Enum<T>> T valueOf(Class<T> enumClass, String name) {
-        // The VM handles enum constant resolution natively.
-        throw new IllegalArgumentException("No enum constant " + name);
+    public static <T extends Enum<T>> T valueOf(Class<T> enumClass,
+                                                String name) {
+        T result = enumClass.enumConstantDirectory().get(name);
+        if (result != null)
+            return result;
+        if (name == null)
+            throw new NullPointerException("Name is null");
+        throw new IllegalArgumentException(
+            "No enum constant " + enumClass.getCanonicalName() + "." + name);
     }
 }

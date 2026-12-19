@@ -25,6 +25,7 @@
 
 package java.io;
 
+import jdk.internal.util.ArraysSupport;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -308,8 +309,7 @@ public abstract class InputStream implements Closeable {
     /**
      * The maximum size of array to allocate
      */
-    // Keep in sync with JDK behavior without depending on jdk.internal.util.ArraysSupport.
-    private static final int MAX_BUFFER_SIZE = Integer.MAX_VALUE - 8;
+    private static final int MAX_BUFFER_SIZE = ArraysSupport.SOFT_MAX_ARRAY_LENGTH;
 
     /**
      * Reads all remaining bytes from the input stream. This method blocks until

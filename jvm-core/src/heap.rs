@@ -5,7 +5,6 @@
 //! decoder invocations like Raoh.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -180,12 +179,16 @@ impl JValue {
 pub type JRef = Rc<RefCell<JObject>>;
 
 /// A heap-allocated Java object.
+/// The instance fields of an object. Field names come from class files the
+/// VM runs, so a fast hash serves better than one resistant to collisions.
+pub type Fields = rustc_hash::FxHashMap<String, JValue>;
+
 #[derive(Debug)]
 pub struct JObject {
     /// The fully-qualified internal class name (e.g. `"java/lang/String"`).
     pub class_name: String,
-    /// Instance fields keyed by field name.
-    pub fields: HashMap<String, JValue>,
+    /// Instance fields keyed by field name (see `Vm::instance_field_key`).
+    pub fields: Fields,
     /// Underlying native payload for special types (String content, arrays, etc.).
     pub native: NativePayload,
     /// Loader-scoped identity of the object's class when the VM created the
@@ -204,42 +207,6 @@ pub enum NativePayload {
     ByteArray(Vec<u8>),
     IntArray(Vec<i32>),
     LongArray(Vec<i64>),
-    /// `java.io.PrintStream` marker (`false` => stdout, `true` => stderr).
-    PrintStream(bool),
-    /// `java.io.ProcessPipeInputStream` marker for launcher stdin.
-    ProcessPipeInputStream,
-    /// A Rust closure captured as a lambda stand-in.
-    Lambda(Rc<dyn Fn(Vec<JValue>) -> JValue>),
-    /// A lambda backed by a bytecode method handle.
-    ///
-    /// When the functional interface method is invoked, the VM looks up
-    /// `impl_class::impl_method(impl_desc)` and prepends `captured` to the arguments.
-    BytecodeLambda {
-        /// Functional interface method name (SAM), e.g. "apply", "decode".
-        sam_method: String,
-        /// Functional interface method descriptor for the SAM.
-        sam_desc: String,
-        impl_class: String,
-        impl_method: String,
-        impl_desc: String,
-        /// JVM reference_kind: 5=invokeVirtual, 6=invokeStatic, 7=invokeSpecial, etc.
-        ref_kind: u8,
-        captured: Vec<JValue>,
-    },
-    /// A record method handle created by `java/lang/runtime/ObjectMethods` bootstrap.
-    ///
-    /// Implements `toString`, `equals`, or `hashCode` for a record class by
-    /// calling each component's getter (invokeVirtual ref_kind=5).
-    RecordMethod {
-        /// The method being implemented: "toString", "equals", or "hashCode".
-        method: String,
-        /// Simple class name used in toString output (e.g. "Present").
-        class_simple_name: String,
-        /// Component names in declaration order (used for toString).
-        component_names: Vec<String>,
-        /// Getter method handles: (class_name, method_name, descriptor).
-        getters: Vec<(String, String, String)>,
-    },
 }
 
 impl std::fmt::Debug for NativePayload {
@@ -251,23 +218,6 @@ impl std::fmt::Debug for NativePayload {
             NativePayload::ByteArray(v) => write!(f, "ByteArray(len={})", v.len()),
             NativePayload::IntArray(v) => write!(f, "IntArray(len={})", v.len()),
             NativePayload::LongArray(v) => write!(f, "LongArray(len={})", v.len()),
-            NativePayload::PrintStream(is_err) => write!(f, "PrintStream(err={is_err})"),
-            NativePayload::ProcessPipeInputStream => write!(f, "ProcessPipeInputStream"),
-            NativePayload::Lambda(_) => write!(f, "Lambda(...)"),
-            NativePayload::BytecodeLambda {
-                impl_class,
-                impl_method,
-                ..
-            } => {
-                write!(f, "BytecodeLambda({impl_class}::{impl_method})")
-            }
-            NativePayload::RecordMethod {
-                method,
-                class_simple_name,
-                ..
-            } => {
-                write!(f, "RecordMethod({class_simple_name}::{method})")
-            }
         }
     }
 }
@@ -275,9 +225,14 @@ impl std::fmt::Debug for NativePayload {
 impl JObject {
     /// Create a plain Java object with the given class name.
     pub fn new(class_name: impl Into<String>) -> JRef {
+        Self::with_field_capacity(class_name, 0)
+    }
+
+    /// An object whose field map has room for `field_count` fields.
+    pub fn with_field_capacity(class_name: impl Into<String>, field_count: usize) -> JRef {
         Rc::new(RefCell::new(JObject {
             class_name: class_name.into(),
-            fields: HashMap::new(),
+            fields: Fields::with_capacity_and_hasher(field_count, Default::default()),
             native: NativePayload::None,
             class_id: None,
         }))
@@ -287,7 +242,7 @@ impl JObject {
     pub fn new_string(s: impl Into<String>) -> JRef {
         Rc::new(RefCell::new(JObject {
             class_name: "java/lang/String".to_owned(),
-            fields: HashMap::new(),
+            fields: Fields::default(),
             native: NativePayload::JavaString(JavaStringValue::new(s)),
             class_id: None,
         }))
@@ -302,7 +257,7 @@ impl JObject {
     pub fn new_string_value(value: JavaStringValue) -> JRef {
         Rc::new(RefCell::new(JObject {
             class_name: "java/lang/String".to_owned(),
-            fields: HashMap::new(),
+            fields: Fields::default(),
             native: NativePayload::JavaString(value),
             class_id: None,
         }))
@@ -312,38 +267,8 @@ impl JObject {
     pub fn new_array(class_name: impl Into<String>, elements: Vec<JValue>) -> JRef {
         Rc::new(RefCell::new(JObject {
             class_name: class_name.into(),
-            fields: HashMap::new(),
+            fields: Fields::default(),
             native: NativePayload::Array(elements),
-            class_id: None,
-        }))
-    }
-
-    /// Create a lambda/closure object.
-    pub fn new_lambda(f: impl Fn(Vec<JValue>) -> JValue + 'static) -> JRef {
-        Rc::new(RefCell::new(JObject {
-            class_name: "$$Lambda".to_owned(),
-            fields: HashMap::new(),
-            native: NativePayload::Lambda(Rc::new(f)),
-            class_id: None,
-        }))
-    }
-
-    /// Create a `java.io.PrintStream` marker object.
-    pub fn new_print_stream(is_err: bool) -> JRef {
-        Rc::new(RefCell::new(JObject {
-            class_name: "java/io/PrintStream".to_owned(),
-            fields: HashMap::new(),
-            native: NativePayload::PrintStream(is_err),
-            class_id: None,
-        }))
-    }
-
-    /// Create a `java.io.ProcessPipeInputStream` marker object.
-    pub fn new_process_pipe_input_stream() -> JRef {
-        Rc::new(RefCell::new(JObject {
-            class_name: "java/io/ProcessPipeInputStream".to_owned(),
-            fields: HashMap::new(),
-            native: NativePayload::ProcessPipeInputStream,
             class_id: None,
         }))
     }

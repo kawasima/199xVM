@@ -10,23 +10,9 @@ use crate::interpreter::cp_cache::{self, CpCache};
 /// Magic number that starts every `.class` file.
 const MAGIC: u32 = 0xCAFE_BABE;
 
-fn utf16_units_to_string(utf16: &[u16]) -> Result<String, String> {
-    let mut out = String::new();
-    for decoded in std::char::decode_utf16(utf16.iter().copied()) {
-        match decoded {
-            Ok(ch) => out.push(ch),
-            Err(err) => {
-                return Err(format!(
-                    "Modified UTF-8 contains unpaired surrogate: 0x{:04X}",
-                    err.unpaired_surrogate()
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn decode_modified_utf8(bytes: &[u8]) -> Result<String, String> {
+/// The UTF-16 code units of a Modified UTF-8 byte sequence (JVMS 4.4.7),
+/// which may hold unpaired surrogates.
+fn decode_modified_utf8(bytes: &[u8]) -> Result<Vec<u16>, String> {
     let mut utf16 = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
@@ -70,7 +56,7 @@ fn decode_modified_utf8(bytes: &[u8]) -> Result<String, String> {
         }
         return Err(format!("Unsupported Modified UTF-8 leading byte: 0x{b0:02X}"));
     }
-    utf16_units_to_string(&utf16)
+    Ok(utf16)
 }
 
 /// A parsed Java class file.
@@ -117,6 +103,14 @@ impl Clone for ConstantPool {
     }
 }
 
+impl std::ops::Deref for ConstantPool {
+    type Target = [ConstantPoolEntry];
+
+    fn deref(&self) -> &[ConstantPoolEntry] {
+        &self.entries
+    }
+}
+
 impl ConstantPool {
     fn new(entries: Vec<ConstantPoolEntry>) -> Self {
         let len = entries.len();
@@ -126,36 +120,257 @@ impl ConstantPool {
         }
     }
 
-    /// Get entry at 1-based index.
-    pub fn get(&self, index: u16) -> &ConstantPoolEntry {
-        &self.entries[index as usize]
-    }
-
-    /// Resolve a Utf8 entry to a `&str`.
+    /// The name or descriptor at `index`.
     pub fn utf8(&self, index: u16) -> &str {
-        match self.get(index) {
-            ConstantPoolEntry::Utf8(s) => s,
-            other => panic!("Expected Utf8 at cp[{index}], got {other:?}"),
-        }
+        self.entries.utf8(index)
     }
 
-    /// Resolve a Class entry to its name string.
+    /// The name of the class at `index`.
     pub fn class_name(&self, index: u16) -> &str {
-        match self.get(index) {
-            ConstantPoolEntry::Class { name_index } => self.utf8(*name_index),
-            other => panic!("Expected Class at cp[{index}], got {other:?}"),
+        self.entries.class_name(index)
+    }
+
+    /// The name and descriptor of the NameAndType at `index`.
+    pub fn name_and_type(&self, index: u16) -> (&str, &str) {
+        self.entries.name_and_type(index)
+    }
+}
+
+/// Reading a constant pool that `parse` checked. Every index the class file
+/// uses as a reference of some kind (a class name, a NameAndType, the member
+/// of a method handle, ...) refers to an entry of that kind, and every name
+/// and descriptor is a `Utf8`, so these accessors find what they look for.
+/// Only the operands of instructions and the static arguments of bootstrap
+/// methods may be any loadable constant; their users match on the entry.
+pub(crate) trait ConstantPoolRefs {
+    fn entry(&self, index: u16) -> &ConstantPoolEntry;
+
+    /// The name or descriptor at `index`.
+    fn utf8(&self, index: u16) -> &str {
+        match self.entry(index) {
+            ConstantPoolEntry::Utf8(s) => s,
+            other => unreachable!("checked: cp[{index}] is a name, not {other:?}"),
         }
     }
 
-    /// Resolve a NameAndType entry.
-    pub fn name_and_type(&self, index: u16) -> (&str, &str) {
-        match self.get(index) {
+    /// The name of the class at `index`.
+    fn class_name(&self, index: u16) -> &str {
+        match self.entry(index) {
+            ConstantPoolEntry::Class { name_index } => self.utf8(*name_index),
+            other => unreachable!("checked: cp[{index}] is a class, not {other:?}"),
+        }
+    }
+
+    /// The name and descriptor of the NameAndType at `index`.
+    fn name_and_type(&self, index: u16) -> (&str, &str) {
+        match self.entry(index) {
             ConstantPoolEntry::NameAndType { name_index, descriptor_index } => {
                 (self.utf8(*name_index), self.utf8(*descriptor_index))
             }
-            other => panic!("Expected NameAndType at cp[{index}], got {other:?}"),
+            other => unreachable!("checked: cp[{index}] is a NameAndType, not {other:?}"),
         }
     }
+
+    /// The class, name and descriptor of the Fieldref, Methodref or
+    /// InterfaceMethodref at `index`.
+    fn member_ref(&self, index: u16) -> (&str, &str, &str) {
+        match self.entry(index) {
+            ConstantPoolEntry::Fieldref { class_index, name_and_type_index }
+            | ConstantPoolEntry::Methodref { class_index, name_and_type_index }
+            | ConstantPoolEntry::InterfaceMethodref { class_index, name_and_type_index } => {
+                let (name, descriptor) = self.name_and_type(*name_and_type_index);
+                (self.class_name(*class_index), name, descriptor)
+            }
+            other => unreachable!("checked: cp[{index}] is a member reference, not {other:?}"),
+        }
+    }
+
+    /// The kind and the member of the MethodHandle at `index`.
+    fn method_handle(&self, index: u16) -> (u8, &str, &str, &str) {
+        match self.entry(index) {
+            ConstantPoolEntry::MethodHandle { reference_kind, reference_index } => {
+                let (class, name, descriptor) = self.member_ref(*reference_index);
+                (*reference_kind, class, name, descriptor)
+            }
+            other => unreachable!("checked: cp[{index}] is a MethodHandle, not {other:?}"),
+        }
+    }
+
+    /// The characters of the `Utf8` at `index`, as a Java string: the
+    /// contents of a CONSTANT_String or of a string in an annotation, which
+    /// may hold unpaired surrogates.
+    fn string_value(&self, index: u16) -> crate::heap::JavaStringValue {
+        match self.entry(index) {
+            ConstantPoolEntry::Utf8(s) => crate::heap::JavaStringValue::new(s.as_str()),
+            ConstantPoolEntry::Utf16(units) => crate::heap::JavaStringValue::from_utf16(units.to_vec()),
+            other => unreachable!("checked: cp[{index}] is a string, not {other:?}"),
+        }
+    }
+}
+
+impl ConstantPoolRefs for [ConstantPoolEntry] {
+    fn entry(&self, index: u16) -> &ConstantPoolEntry {
+        &self[index as usize]
+    }
+}
+
+fn is_name(entry: &ConstantPoolEntry) -> bool {
+    matches!(entry, ConstantPoolEntry::Utf8(_))
+}
+
+fn is_string(entry: &ConstantPoolEntry) -> bool {
+    matches!(entry, ConstantPoolEntry::Utf8(_) | ConstantPoolEntry::Utf16(_))
+}
+
+fn is_class(entry: &ConstantPoolEntry) -> bool {
+    matches!(entry, ConstantPoolEntry::Class { .. })
+}
+
+fn is_name_and_type(entry: &ConstantPoolEntry) -> bool {
+    matches!(entry, ConstantPoolEntry::NameAndType { .. })
+}
+
+/// An entry `ldc`, `ConstantValue` or a bootstrap argument may load (JVMS 4.4).
+fn is_loadable(entry: &ConstantPoolEntry) -> bool {
+    use ConstantPoolEntry::*;
+    matches!(
+        entry,
+        Integer(_) | Float(_) | Long(_) | Double(_) | Class { .. } | String { .. } | MethodHandle { .. } | MethodType { .. } | Dynamic { .. }
+    )
+}
+
+/// `cp[index]` exists and is what `what` must refer to. A `Utf8` with
+/// unpaired surrogates is a string, never a name: names are kept as Rust
+/// strings, so a class naming something with one is rejected here.
+fn check_ref(cp: &[ConstantPoolEntry], index: u16, what: &str, kind: fn(&ConstantPoolEntry) -> bool) -> Result<(), String> {
+    match cp.get(index as usize) {
+        Some(entry) if index != 0 && kind(entry) => Ok(()),
+        Some(ConstantPoolEntry::Utf16(_)) => Err(format!("Illegal {what} at constant pool index {index}: unpaired surrogate")),
+        entry => Err(format!("Invalid {what} reference to constant pool index {index}: {entry:?}")),
+    }
+}
+
+/// The references between constant pool entries (JVMS 4.4).
+fn check_constant_pool(cp: &[ConstantPoolEntry]) -> Result<(), String> {
+    use ConstantPoolEntry::*;
+    for entry in cp {
+        match entry {
+            Class { name_index } => check_ref(cp, *name_index, "class name", is_name)?,
+            String { string_index } => check_ref(cp, *string_index, "string", is_string)?,
+            Fieldref { class_index, name_and_type_index }
+            | Methodref { class_index, name_and_type_index }
+            | InterfaceMethodref { class_index, name_and_type_index } => {
+                check_ref(cp, *class_index, "member class", is_class)?;
+                check_ref(cp, *name_and_type_index, "member NameAndType", is_name_and_type)?;
+            }
+            NameAndType { name_index, descriptor_index } => {
+                check_ref(cp, *name_index, "name", is_name)?;
+                check_ref(cp, *descriptor_index, "descriptor", is_name)?;
+            }
+            MethodHandle { reference_kind, reference_index } => {
+                let kind: fn(&ConstantPoolEntry) -> bool = match reference_kind {
+                    1..=4 => |e| matches!(e, Fieldref { .. }),
+                    5 | 8 => |e| matches!(e, Methodref { .. }),
+                    6 | 7 => |e| matches!(e, Methodref { .. } | InterfaceMethodref { .. }),
+                    9 => |e| matches!(e, InterfaceMethodref { .. }),
+                    _ => return Err(format!("Invalid method handle kind {reference_kind}")),
+                };
+                check_ref(cp, *reference_index, "method handle member", kind)?;
+            }
+            MethodType { descriptor_index } => check_ref(cp, *descriptor_index, "method type", is_name)?,
+            Dynamic { name_and_type_index, .. } | InvokeDynamic { name_and_type_index, .. } => {
+                check_ref(cp, *name_and_type_index, "dynamic NameAndType", is_name_and_type)?;
+            }
+            Module { name_index } | Package { name_index } => check_ref(cp, *name_index, "module or package name", is_name)?,
+            Placeholder | Utf8(_) | Utf16(_) | Integer(_) | Float(_) | Long(_) | Double(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// What the attributes `parse` reads refer to. Optional references are 0.
+fn check_attribute_references(cp: &[ConstantPoolEntry], attribute: &Attribute) -> Result<(), String> {
+    let optional = |index: u16, what: &str, kind: fn(&ConstantPoolEntry) -> bool| {
+        if index == 0 { Ok(()) } else { check_ref(cp, index, what, kind) }
+    };
+    match attribute {
+        Attribute::Code(code) => {
+            for entry in &code.exception_table {
+                optional(entry.catch_type, "catch type", is_class)?;
+            }
+        }
+        Attribute::ConstantValue { constantvalue_index } => {
+            check_ref(cp, *constantvalue_index, "constant value", |e| {
+                matches!(e, ConstantPoolEntry::Integer(_) | ConstantPoolEntry::Float(_) | ConstantPoolEntry::Long(_) | ConstantPoolEntry::Double(_) | ConstantPoolEntry::String { .. })
+            })?;
+        }
+        Attribute::BootstrapMethods(methods) => {
+            for method in methods {
+                check_ref(cp, method.bootstrap_method_ref, "bootstrap method", |e| matches!(e, ConstantPoolEntry::MethodHandle { .. }))?;
+                for &argument in &method.bootstrap_arguments {
+                    check_ref(cp, argument, "bootstrap argument", is_loadable)?;
+                }
+            }
+        }
+        Attribute::Exceptions { exception_index_table } => {
+            for &index in exception_index_table {
+                check_ref(cp, index, "exception", is_class)?;
+            }
+        }
+        Attribute::LocalVariableTable(entries) => {
+            for entry in entries {
+                check_ref(cp, entry.name_index, "local variable name", is_name)?;
+                check_ref(cp, entry.descriptor_index, "local variable descriptor", is_name)?;
+            }
+        }
+        Attribute::SourceFile { sourcefile_index: index } | Attribute::Signature { signature_index: index } => {
+            check_ref(cp, *index, "attribute name", is_name)?;
+        }
+        Attribute::InnerClasses(entries) => {
+            for entry in entries {
+                check_ref(cp, entry.inner_class_info_index, "inner class", is_class)?;
+                optional(entry.outer_class_info_index, "outer class", is_class)?;
+                optional(entry.inner_name_index, "inner class name", is_name)?;
+            }
+        }
+        Attribute::EnclosingMethod { class_index, method_index } => {
+            check_ref(cp, *class_index, "enclosing class", is_class)?;
+            optional(*method_index, "enclosing method", is_name_and_type)?;
+        }
+        Attribute::NestHost { host_class_index } => check_ref(cp, *host_class_index, "nest host", is_class)?,
+        Attribute::NestMembers { classes } | Attribute::PermittedSubclasses { classes } => {
+            for &index in classes {
+                check_ref(cp, index, "class", is_class)?;
+            }
+        }
+        Attribute::Record { components } => {
+            for component in components {
+                check_ref(cp, component.name_index, "record component name", is_name)?;
+                check_ref(cp, component.descriptor_index, "record component descriptor", is_name)?;
+            }
+        }
+        Attribute::LineNumberTable(_) | Attribute::Unknown { .. } => {}
+    }
+    Ok(())
+}
+
+/// Each `CONSTANT_Dynamic` and `CONSTANT_InvokeDynamic` names a bootstrap
+/// method of the class's `BootstrapMethods` attribute (JVMS 4.4.10).
+fn check_bootstrap_references(cp: &[ConstantPoolEntry], attributes: &[Attribute]) -> Result<(), String> {
+    let count = attributes
+        .iter()
+        .find_map(|a| if let Attribute::BootstrapMethods(methods) = a { Some(methods.len()) } else { None })
+        .unwrap_or(0);
+    for (index, entry) in cp.iter().enumerate() {
+        if let ConstantPoolEntry::Dynamic { bootstrap_method_attr_index, .. }
+        | ConstantPoolEntry::InvokeDynamic { bootstrap_method_attr_index, .. } = entry
+        {
+            if *bootstrap_method_attr_index as usize >= count {
+                return Err(format!("Constant pool index {index} names bootstrap method {bootstrap_method_attr_index}, of {count}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A single constant pool entry (JVMS §4.4).
@@ -164,6 +379,9 @@ pub enum ConstantPoolEntry {
     /// Placeholder for the second slot of Long/Double (spec §4.4.5).
     Placeholder,
     Utf8(String),
+    /// A CONSTANT_Utf8 whose characters are not valid UTF-16: a string
+    /// constant with an unpaired surrogate. It names no class or member.
+    Utf16(Rc<[u16]>),
     Integer(i32),
     Float(f32),
     Long(i64),
@@ -293,20 +511,30 @@ pub struct RecordComponentInfo {
 // Parser
 // ---------------------------------------------------------------------------
 
+/// Reads the class file. A read past the end yields zeros and marks the
+/// class file truncated, which `parse` reports once it has read everything.
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    truncated: bool,
 }
 
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self { data, pos: 0, truncated: false }
     }
 
     fn u8(&mut self) -> u8 {
-        let b = self.data[self.pos];
-        self.pos += 1;
-        b
+        match self.data.get(self.pos) {
+            Some(&b) => {
+                self.pos += 1;
+                b
+            }
+            None => {
+                self.truncated = true;
+                0
+            }
+        }
     }
 
     fn u16(&mut self) -> u16 {
@@ -340,9 +568,17 @@ impl<'a> Reader<'a> {
     }
 
     fn bytes(&mut self, n: usize) -> Vec<u8> {
-        let slice = &self.data[self.pos..self.pos + n];
-        self.pos += n;
-        slice.to_vec()
+        match self.pos.checked_add(n).and_then(|end| self.data.get(self.pos..end)) {
+            Some(slice) => {
+                self.pos += n;
+                slice.to_vec()
+            }
+            None => {
+                self.truncated = true;
+                self.pos = self.data.len();
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -462,7 +698,7 @@ pub fn parse_class_name(data: &[u8]) -> Option<String> {
 
     // Decode only the single target Utf8 entry.
     let (start, len) = utf8_spans[name_index]?;
-    decode_modified_utf8(&data[start..start + len]).ok()
+    decode_modified_utf8(&data[start..start + len]).ok().and_then(|units| String::from_utf16(&units).ok())
 }
 
 /// Parse a `.class` file from raw bytes.
@@ -480,13 +716,25 @@ pub fn parse(data: &[u8]) -> Result<ClassFile, String> {
     // Constant pool: count includes index 0 which is unused.
     let cp_count = r.u16();
     let constant_pool = parse_constant_pool(&mut r, cp_count)?;
+    if r.truncated {
+        return Err("Truncated class file".to_owned());
+    }
+    check_constant_pool(&constant_pool.entries)?;
+    let cp: &[ConstantPoolEntry] = &constant_pool.entries;
 
     let access_flags = r.u16();
     let this_class = r.u16();
     let super_class = r.u16();
 
     let interfaces_count = r.u16();
-    let interfaces = (0..interfaces_count).map(|_| r.u16()).collect();
+    let interfaces: Vec<u16> = (0..interfaces_count).map(|_| r.u16()).collect();
+    check_ref(cp, this_class, "this_class", is_class)?;
+    if super_class != 0 {
+        check_ref(cp, super_class, "super_class", is_class)?;
+    }
+    for &interface in &interfaces {
+        check_ref(cp, interface, "interface", is_class)?;
+    }
 
     let fields_count = r.u16();
     let fields = (0..fields_count)
@@ -502,28 +750,13 @@ pub fn parse(data: &[u8]) -> Result<ClassFile, String> {
     let attributes = (0..attributes_count)
         .map(|_| parse_attribute(&mut r, &constant_pool))
         .collect::<Result<Vec<_>, _>>()?;
-
-    // Lightweight post-parse validation (JVMS §4.1 / §5.4.1):
-    // this_class must be a non-zero valid Class entry in the constant pool.
-    let cp_len = constant_pool.entries.len();
-    if this_class == 0 {
-        return Err("this_class index is 0 (must be a valid CONSTANT_Class_info index)".to_owned());
+    if r.truncated {
+        return Err("Truncated class file".to_owned());
     }
-    if this_class as usize >= cp_len {
-        return Err(format!("this_class index {this_class} out of CP bounds ({cp_len})"));
+    if r.pos != data.len() {
+        return Err("Extra bytes at the end of the class file".to_owned());
     }
-    if !matches!(constant_pool.entries[this_class as usize], ConstantPoolEntry::Class { .. }) {
-        return Err(format!("this_class index {this_class} is not a Class entry"));
-    }
-    // super_class must be 0 (java/lang/Object) or a valid Class entry.
-    if super_class != 0 {
-        if super_class as usize >= cp_len {
-            return Err(format!("super_class index {super_class} out of CP bounds ({cp_len})"));
-        }
-        if !matches!(constant_pool.entries[super_class as usize], ConstantPoolEntry::Class { .. }) {
-            return Err(format!("super_class index {super_class} is not a Class entry"));
-        }
-    }
+    check_bootstrap_references(cp, &attributes)?;
 
     Ok(ClassFile {
         minor_version,
@@ -549,9 +782,17 @@ fn parse_constant_pool(r: &mut Reader, count: u16) -> Result<ConstantPool, Strin
             1 => {
                 let length = r.u16() as usize;
                 let bytes = r.bytes(length);
-                // Modified UTF-8 — for ASCII-heavy Java class names this is fine.
-                let s = decode_modified_utf8(&bytes)?;
-                ConstantPoolEntry::Utf8(s)
+                if bytes.iter().all(|&b| b != 0 && b < 0x80) {
+                    // ASCII without NUL is the same in modified UTF-8 and
+                    // in UTF-8.
+                    ConstantPoolEntry::Utf8(String::from_utf8(bytes).expect("ASCII"))
+                } else {
+                    let units = decode_modified_utf8(&bytes)?;
+                    match String::from_utf16(&units) {
+                        Ok(s) => ConstantPoolEntry::Utf8(s),
+                        Err(_) => ConstantPoolEntry::Utf16(units.into()),
+                    }
+                }
             }
             3 => ConstantPoolEntry::Integer(r.i32()),
             4 => ConstantPoolEntry::Float(r.f32()),
@@ -614,6 +855,8 @@ fn parse_field(r: &mut Reader, cp: &ConstantPool) -> Result<FieldInfo, String> {
     let access_flags = r.u16();
     let name_index = r.u16();
     let descriptor_index = r.u16();
+    check_ref(&cp.entries, name_index, "field name", is_name)?;
+    check_ref(&cp.entries, descriptor_index, "field descriptor", is_name)?;
     let attr_count = r.u16();
     let attributes = (0..attr_count)
         .map(|_| parse_attribute(r, cp))
@@ -625,6 +868,8 @@ fn parse_method(r: &mut Reader, cp: &ConstantPool) -> Result<MethodInfo, String>
     let access_flags = r.u16();
     let name_index = r.u16();
     let descriptor_index = r.u16();
+    check_ref(&cp.entries, name_index, "method name", is_name)?;
+    check_ref(&cp.entries, descriptor_index, "method descriptor", is_name)?;
     let attr_count = r.u16();
     let attributes = (0..attr_count)
         .map(|_| parse_attribute(r, cp))
@@ -632,11 +877,26 @@ fn parse_method(r: &mut Reader, cp: &ConstantPool) -> Result<MethodInfo, String>
     Ok(MethodInfo { access_flags, name_index, descriptor_index, attributes })
 }
 
+/// One attribute (JVMS 4.7). Its body is read from exactly the `attribute_length`
+/// bytes it declares, and the constant pool entries it refers to are checked.
 fn parse_attribute(r: &mut Reader, cp: &ConstantPool) -> Result<Attribute, String> {
     let name_index = r.u16();
     let length = r.u32() as usize;
-    let name = cp.utf8(name_index);
+    check_ref(&cp.entries, name_index, "attribute name", is_name)?;
+    let body = r.bytes(length);
+    if r.truncated {
+        return Err("Truncated class file".to_owned());
+    }
+    let mut body_reader = Reader::new(&body);
+    let attribute = parse_attribute_body(&mut body_reader, cp, cp.utf8(name_index), length)?;
+    if body_reader.truncated || body_reader.pos != body.len() {
+        return Err(format!("Attribute {} has length {length}, not the length of its contents", cp.utf8(name_index)));
+    }
+    check_attribute_references(&cp.entries, &attribute)?;
+    Ok(attribute)
+}
 
+fn parse_attribute_body(r: &mut Reader, cp: &ConstantPool, name: &str, length: usize) -> Result<Attribute, String> {
     match name {
         "Code" => {
             let max_stack = r.u16();
@@ -861,13 +1121,13 @@ mod tests {
     #[test]
     fn test_decode_modified_utf8_supplementary_scalar() {
         let bytes = [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80];
-        assert_eq!(decode_modified_utf8(&bytes).as_deref(), Ok("😀"));
+        assert_eq!(decode_modified_utf8(&bytes), Ok("😀".encode_utf16().collect()));
     }
 
+    // JVMS 4.4.7: a string constant may hold an unpaired surrogate.
     #[test]
-    fn test_decode_modified_utf8_rejects_unpaired_surrogate() {
-        let bytes = [0xED, 0xA0, 0xBD];
-        let err = decode_modified_utf8(&bytes).expect_err("must reject lone surrogate");
-        assert!(err.contains("unpaired surrogate"), "unexpected error: {err}");
+    fn test_decode_modified_utf8_keeps_unpaired_surrogate() {
+        let bytes = [0xED, 0xA0, 0xBD, b'x'];
+        assert_eq!(decode_modified_utf8(&bytes), Ok(vec![0xD83D, u16::from(b'x')]));
     }
 }

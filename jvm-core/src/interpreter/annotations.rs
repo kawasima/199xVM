@@ -2,6 +2,7 @@ use crate::class_file::{Attribute, ConstantPoolEntry};
 use crate::heap::{JObject, JRef, JValue};
 
 use super::Vm;
+use super::class_identity::ClassId;
 
 impl Vm {
     fn read_u8(data: &[u8], p: &mut usize) -> Option<u8> {
@@ -17,98 +18,14 @@ impl Vm {
         Some((hi << 8) | lo)
     }
 
-    fn skip_annotation_element_value(data: &[u8], p: &mut usize) -> Option<()> {
-        let tag = Self::read_u8(data, p)?;
-        match tag as char {
-            'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' | 's' => {
-                let _ = Self::read_u16_checked(data, p)?;
-            }
-            'e' => {
-                let _ = Self::read_u16_checked(data, p)?;
-                let _ = Self::read_u16_checked(data, p)?;
-            }
-            'c' => {
-                let _ = Self::read_u16_checked(data, p)?;
-            }
-            '@' => {
-                Self::skip_annotation(data, p)?;
-            }
-            '[' => {
-                let n = Self::read_u16_checked(data, p)? as usize;
-                for _ in 0..n {
-                    Self::skip_annotation_element_value(data, p)?;
-                }
-            }
-            _ => return None,
-        }
-        Some(())
-    }
-
-    fn skip_annotation(data: &[u8], p: &mut usize) -> Option<()> {
-        let _type_index = Self::read_u16_checked(data, p)?;
-        let pairs = Self::read_u16_checked(data, p)? as usize;
-        for _ in 0..pairs {
-            let _name_index = Self::read_u16_checked(data, p)?;
-            Self::skip_annotation_element_value(data, p)?;
-        }
-        Some(())
-    }
-
-    pub(super) fn parse_runtime_visible_annotation_types(
-        attrs: &[Attribute],
-        cp: &crate::class_file::ConstantPool,
-    ) -> Vec<String> {
-        let mut types = Vec::new();
-        for attr in attrs {
-            let (name, data) = match attr {
-                Attribute::Unknown { name, data } => (name, data),
-                _ => continue,
-            };
-            if name != "RuntimeVisibleAnnotations" {
-                continue;
-            }
-            let mut p = 0usize;
-            let n = match Self::read_u16_checked(data, &mut p) {
-                Some(v) => v as usize,
-                None => continue,
-            };
-            for _ in 0..n {
-                let type_index = match Self::read_u16_checked(data, &mut p) {
-                    Some(v) => v,
-                    None => break,
-                };
-                let desc = cp.utf8(type_index).to_owned();
-                if let Some(inner) = desc.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
-                    types.push(inner.to_owned());
-                }
-                let pairs = match Self::read_u16_checked(data, &mut p) {
-                    Some(v) => v as usize,
-                    None => break,
-                };
-                for _ in 0..pairs {
-                    if Self::read_u16_checked(data, &mut p).is_none() {
-                        break;
-                    }
-                    if Self::skip_annotation_element_value(data, &mut p).is_none() {
-                        break;
-                    }
-                }
-            }
-        }
-        types
-    }
-
     pub(super) fn cp_const_to_jvalue(&mut self, cp: &crate::class_file::ConstantPool, idx: u16) -> Option<JValue> {
-        match cp.get(idx) {
+        match &cp[idx as usize] {
             ConstantPoolEntry::Integer(v) => Some(JValue::Int(*v)),
             ConstantPoolEntry::Long(v) => Some(JValue::Long(*v)),
             ConstantPoolEntry::Float(v) => Some(JValue::Float(*v)),
             ConstantPoolEntry::Double(v) => Some(JValue::Double(*v)),
-            ConstantPoolEntry::String { string_index } => {
-                let s = cp.utf8(*string_index).to_owned();
-                Some(JValue::Ref(Some(self.intern_string(s))))
-            }
-            ConstantPoolEntry::Utf8(s) => Some(JValue::Ref(Some(self.intern_string(s.clone())))),
+            ConstantPoolEntry::String { string_index } => Some(JValue::Ref(Some(self.string_constant(cp, *string_index)))),
+            ConstantPoolEntry::Utf8(_) | ConstantPoolEntry::Utf16(_) => Some(JValue::Ref(Some(self.string_constant(&cp.entries, idx)))),
             _ => None,
         }
     }
@@ -118,6 +35,7 @@ impl Vm {
         data: &[u8],
         p: &mut usize,
         cp: &crate::class_file::ConstantPool,
+        context: ClassId,
     ) -> Option<JValue> {
         let tag = Self::read_u8(data, p)? as char;
         match tag {
@@ -134,18 +52,21 @@ impl Vm {
             }
             'c' => {
                 let class_info_index = Self::read_u16_checked(data, p)?;
-                let desc = cp.utf8(class_info_index);
-                Some(JValue::Ref(Some(self.class_object(Self::descriptor_to_runtime_class_name(desc)))))
+                let desc = cp.utf8(class_info_index).to_owned();
+                // A class that cannot be found reads as null (JDK 25 throws
+                // TypeNotPresentException when the element is read).
+                let class = self.resolve_descriptor_class_quietly(context, &desc);
+                Some(JValue::Ref(class.map(|class_id| self.mirror(class_id))))
             }
             '@' => {
-                let ann = self.parse_one_runtime_visible_annotation(data, p, cp)?;
-                Some(JValue::Ref(Some(ann)))
+                let ann = self.parse_one_runtime_visible_annotation(data, p, cp, context)?;
+                Some(JValue::Ref(ann))
             }
             '[' => {
                 let n = Self::read_u16_checked(data, p)? as usize;
                 let mut vals = Vec::with_capacity(n);
                 for _ in 0..n {
-                    vals.push(self.parse_annotation_element_value(data, p, cp).unwrap_or(JValue::Ref(None)));
+                    vals.push(self.parse_annotation_element_value(data, p, cp, context).unwrap_or(JValue::Ref(None)));
                 }
                 Some(JValue::Ref(Some(JObject::new_array("[Ljava/lang/Object;", vals))))
             }
@@ -153,42 +74,60 @@ impl Vm {
         }
     }
 
+    /// One annotation, of an annotation interface that `context` names. An
+    /// annotation whose interface cannot be found is read and dropped, as
+    /// JDK 25 drops it (`AnnotationParser`); `None` only for malformed data.
     pub(super) fn parse_one_runtime_visible_annotation(
         &mut self,
         data: &[u8],
         p: &mut usize,
         cp: &crate::class_file::ConstantPool,
-    ) -> Option<JRef> {
+        context: ClassId,
+    ) -> Option<Option<JRef>> {
         let type_index = Self::read_u16_checked(data, p)?;
         let desc = cp.utf8(type_index).to_owned();
-        let ann_class = desc.strip_prefix('L')?.strip_suffix(';')?.to_owned();
+        let ann_type = self.resolve_descriptor_class_quietly(context, &desc);
         let pairs = Self::read_u16_checked(data, p)? as usize;
-        let ann_obj = JObject::new(ann_class.clone());
-        {
-            let mut o = ann_obj.borrow_mut();
-            o.fields.insert(
-                "__ann_type".to_owned(),
-                JValue::Ref(Some(self.class_object(ann_class))),
-            );
-        }
+        let mut values = Vec::with_capacity(pairs);
         for _ in 0..pairs {
             let name_index = Self::read_u16_checked(data, p)?;
             let name = cp.utf8(name_index).to_owned();
             let value = self
-                .parse_annotation_element_value(data, p, cp)
+                .parse_annotation_element_value(data, p, cp, context)
                 .unwrap_or(JValue::Ref(None));
-            ann_obj
-                .borrow_mut()
-                .fields
-                .insert(format!("__ann_{name}"), value);
+            values.push((name, value));
         }
-        Some(ann_obj)
+        let Some(ann_type) = ann_type else {
+            return Some(None);
+        };
+        let ann_class = self.class_record(ann_type)?.internal_name.clone();
+        let ann_obj = JObject::new(ann_class);
+        let type_mirror = self.mirror(ann_type);
+        {
+            let mut o = ann_obj.borrow_mut();
+            o.class_id = Some(ann_type);
+            o.fields.insert("__ann_type".to_owned(), JValue::Ref(Some(type_mirror)));
+            for (name, value) in values {
+                o.fields.insert(format!("__ann_{name}"), value);
+            }
+        }
+        Some(Some(ann_obj))
+    }
+
+    /// The class of `descriptor` named from `context`, or `None`, leaving no
+    /// exception pending, when it cannot be loaded.
+    fn resolve_descriptor_class_quietly(&mut self, context: ClassId, descriptor: &str) -> Option<ClassId> {
+        let saved = self.pending_exception_mut().take();
+        let class_id = self.resolve_descriptor_class(context, descriptor).ok();
+        *self.pending_exception_mut() = saved;
+        class_id
     }
 
     pub(super) fn parse_runtime_visible_annotations(
         &mut self,
         attrs: &[Attribute],
         cp: &crate::class_file::ConstantPool,
+        context: ClassId,
     ) -> Vec<JRef> {
         let mut anns = Vec::new();
         for attr in attrs {
@@ -205,69 +144,13 @@ impl Vm {
                 None => continue,
             };
             for _ in 0..n {
-                if let Some(ann) = self.parse_one_runtime_visible_annotation(data, &mut p, cp) {
-                    anns.push(ann);
-                } else {
-                    break;
+                match self.parse_one_runtime_visible_annotation(data, &mut p, cp, context) {
+                    Some(ann) => anns.extend(ann),
+                    None => break,
                 }
             }
         }
         anns
-    }
-
-    pub(super) fn parse_runtime_visible_parameter_annotation_types(
-        attrs: &[Attribute],
-        cp: &crate::class_file::ConstantPool,
-        param_count: usize,
-    ) -> Vec<Vec<String>> {
-        let mut out = vec![Vec::new(); param_count];
-        for attr in attrs {
-            let (name, data) = match attr {
-                Attribute::Unknown { name, data } => (name, data),
-                _ => continue,
-            };
-            if name != "RuntimeVisibleParameterAnnotations" {
-                continue;
-            }
-            let mut p = 0usize;
-            let declared = match Self::read_u8(data, &mut p) {
-                Some(v) => v as usize,
-                None => continue,
-            };
-            for i in 0..declared {
-                let n = match Self::read_u16_checked(data, &mut p) {
-                    Some(v) => v as usize,
-                    None => break,
-                };
-                let mut ann_types = Vec::new();
-                for _ in 0..n {
-                    let type_index = match Self::read_u16_checked(data, &mut p) {
-                        Some(v) => v,
-                        None => break,
-                    };
-                    let desc = cp.utf8(type_index).to_owned();
-                    if let Some(inner) = desc.strip_prefix('L').and_then(|s| s.strip_suffix(';')) {
-                        ann_types.push(inner.to_owned());
-                    }
-                    let pairs = match Self::read_u16_checked(data, &mut p) {
-                        Some(v) => v as usize,
-                        None => break,
-                    };
-                    for _ in 0..pairs {
-                        if Self::read_u16_checked(data, &mut p).is_none() {
-                            break;
-                        }
-                        if Self::skip_annotation_element_value(data, &mut p).is_none() {
-                            break;
-                        }
-                    }
-                }
-                if i < out.len() {
-                    out[i] = ann_types;
-                }
-            }
-        }
-        out
     }
 
     pub(super) fn parse_runtime_visible_parameter_annotations(
@@ -275,6 +158,7 @@ impl Vm {
         attrs: &[Attribute],
         cp: &crate::class_file::ConstantPool,
         param_count: usize,
+        context: ClassId,
     ) -> Vec<Vec<JRef>> {
         let mut out = vec![Vec::new(); param_count];
         for attr in attrs {
@@ -297,10 +181,9 @@ impl Vm {
                 };
                 let mut anns = Vec::new();
                 for _ in 0..n {
-                    if let Some(ann) = self.parse_one_runtime_visible_annotation(data, &mut p, cp) {
-                        anns.push(ann);
-                    } else {
-                        break;
+                    match self.parse_one_runtime_visible_annotation(data, &mut p, cp, context) {
+                        Some(ann) => anns.extend(ann),
+                        None => break,
                     }
                 }
                 if i < out.len() {
@@ -309,17 +192,6 @@ impl Vm {
             }
         }
         out
-    }
-
-    pub(super) fn build_annotation_array(&self, annotation_types: Vec<String>) -> JValue {
-        let vals = annotation_types
-            .into_iter()
-            .map(|ann| JValue::Ref(Some(JObject::new(ann))))
-            .collect();
-        JValue::Ref(Some(JObject::new_array(
-            "[Ljava/lang/annotation/Annotation;",
-            vals,
-        )))
     }
 
     pub(super) fn build_annotation_ref_array(&self, annotation_refs: Vec<JRef>) -> JValue {

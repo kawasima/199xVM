@@ -70,6 +70,11 @@ import static java.time.temporal.ChronoUnit.ERAS;
 import static java.time.temporal.ChronoUnit.MILLENNIA;
 import static java.time.temporal.ChronoUnit.YEARS;
 
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.time.chrono.Chronology;
 import java.time.chrono.IsoChronology;
@@ -142,6 +147,8 @@ public final class Year
     /**
      * Serialization version.
      */
+    @java.io.Serial
+    private static final long serialVersionUID = -23038383694477807L;
     /**
      * Parser.
      */
@@ -712,7 +719,7 @@ public final class Year
                 default -> throw new UnsupportedTemporalTypeException("Unsupported unit: " + unit);
             };
         }
-        return (Year) unit.addTo(this, amountToAdd);
+        return unit.addTo(this, amountToAdd);
     }
 
     /**
@@ -1085,5 +1092,39 @@ public final class Year
     }
 
     //-----------------------------------------------------------------------
+    /**
+     * Writes the object using a
+     * <a href="{@docRoot}/serialized-form.html#java.time.Ser">dedicated serialized form</a>.
+     * @serialData
+     * <pre>
+     *  out.writeByte(11);  // identifies a Year
+     *  out.writeInt(year);
+     * </pre>
+     *
+     * @return the instance of {@code Ser}, not null
+     */
+    @java.io.Serial
+    private Object writeReplace() {
+        return new Ser(Ser.YEAR_TYPE, this);
+    }
+
+    /**
+     * Defend against malicious streams.
+     *
+     * @param s the stream to read
+     * @throws InvalidObjectException always
+     */
+    @java.io.Serial
+    private void readObject(ObjectInputStream s) throws InvalidObjectException {
+        throw new InvalidObjectException("Deserialization via serialization delegate");
+    }
+
+    void writeExternal(DataOutput out) throws IOException {
+        out.writeInt(year);
+    }
+
+    static Year readExternal(DataInput in) throws IOException {
+        return Year.of(in.readInt());
+    }
 
 }

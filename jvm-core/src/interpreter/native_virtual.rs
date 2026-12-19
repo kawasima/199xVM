@@ -1,14 +1,10 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::class_file::Attribute;
 use crate::heap::{JavaStringValue, JObject, JRef, JValue, NativePayload};
 
-use super::class_identity::DefineClassError;
-use super::LazyClass;
 use super::descriptors::*;
-use super::native_static::{regex_encode_java_string, regex_full_match_source};
 
 #[cfg(target_arch = "wasm32")]
 use super::{console_error, console_log};
@@ -152,97 +148,21 @@ fn string_index_of_value(haystack: &JavaStringValue, needle: &JavaStringValue, f
 }
 
 impl super::Vm {
-    /// Extract UTF-16-backed string content from `java/lang/String` constructor arguments.
-    pub(super) fn string_from_init_args(&self, descriptor: &str, args: &[JValue], _this: &JRef) -> JavaStringValue {
-        match descriptor {
-            "()V" => JavaStringValue::from_utf16(Vec::new()),
-            "([C)V" => {
-                // String(char[])
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    if let NativePayload::Array(chars) = &r.borrow().native {
-                        JavaStringValue::from_utf16(
-                            chars.iter().map(|v| v.as_int() as u16).collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "([CII)V" => {
-                // String(char[], offset, count)
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    let offset = args.get(1).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    let count = args.get(2).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    if let NativePayload::Array(chars) = &r.borrow().native {
-                        let end = offset.saturating_add(count).min(chars.len());
-                        JavaStringValue::from_utf16(
-                            chars[offset.min(chars.len())..end]
-                                .iter()
-                                .map(|v| v.as_int() as u16)
-                                .collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "([B)V" => {
-                // String(byte[])
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    if let NativePayload::Array(bytes) = &r.borrow().native {
-                        JavaStringValue::from_utf16(
-                            bytes.iter().map(|v| v.as_int() as u8 as u16).collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "([BII)V" | "([BIILjava/lang/String;)V" | "([BIILjava/nio/charset/Charset;)V" => {
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    let offset = args.get(1).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    let count = args.get(2).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    if let NativePayload::Array(bytes) = &r.borrow().native {
-                        let end = offset.saturating_add(count).min(bytes.len());
-                        JavaStringValue::from_utf16(
-                            bytes[offset.min(bytes.len())..end]
-                                .iter()
-                                .map(|v| v.as_int() as u8 as u16)
-                                .collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "([BLjava/lang/String;)V" | "([BLjava/nio/charset/Charset;)V" => {
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    if let NativePayload::Array(bytes) = &r.borrow().native {
-                        JavaStringValue::from_utf16(
-                            bytes.iter().map(|v| v.as_int() as u8 as u16).collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "([BIII)V" => {
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    let _hibyte = args.get(1).map(|a| a.as_int()).unwrap_or(0);
-                    let offset = args.get(2).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    let count = args.get(3).map(|a| a.as_int().max(0) as usize).unwrap_or(0);
-                    if let NativePayload::Array(bytes) = &r.borrow().native {
-                        let end = offset.saturating_add(count).min(bytes.len());
-                        JavaStringValue::from_utf16(
-                            bytes[offset.min(bytes.len())..end]
-                                .iter()
-                                .map(|v| v.as_int() as u8 as u16)
-                                .collect(),
-                        )
-                    } else { JavaStringValue::from_utf16(Vec::new()) }
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            "(Ljava/lang/String;)V" => {
-                // String(String) — copy constructor
-                if let Some(r) = args.first().and_then(|a| a.as_ref()) {
-                    r.borrow()
-                        .as_java_string_value()
-                        .cloned()
-                        .unwrap_or_else(|| JavaStringValue::from_utf16(Vec::new()))
-                } else { JavaStringValue::from_utf16(Vec::new()) }
-            }
-            _ => JavaStringValue::from_utf16(Vec::new()),
-        }
+    /// The characters of `String(char[] value, int off, int len, Void sig)`,
+    /// the one String constructor the VM implements: the shim's other
+    /// constructors compute the characters, check the bounds, and call it.
+    pub(super) fn string_from_chars(args: &[JValue]) -> JavaStringValue {
+        let off = args.get(1).map_or(0, |a| a.as_int().max(0) as usize);
+        let len = args.get(2).map_or(0, |a| a.as_int().max(0) as usize);
+        let chars = args
+            .first()
+            .and_then(|a| a.as_ref())
+            .map(|r| match &r.borrow().native {
+                NativePayload::Array(chars) => chars.iter().skip(off).take(len).map(|v| v.as_int() as u16).collect(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        JavaStringValue::from_utf16(chars)
     }
 
     pub(super) fn emit_host_line(is_err: bool, line: &str) {
@@ -302,35 +222,21 @@ impl super::Vm {
         }
     }
 
-    /// Returns true if `class_name` is `java/lang/ClassLoader` or a subclass of it
-    /// (i.e., the resolved owner declared the method as a ClassLoader method).
-    fn is_classloader_subtype(&mut self, class_name: &str) -> bool {
-        let mut visited = std::collections::HashSet::new();
-        self.is_classloader_subtype_inner(class_name, &mut visited)
+    /// Whether the class of `this` implements Cloneable.
+    fn is_cloneable(&mut self, this: &JRef) -> bool {
+        let cloneable = self.core_class_id("java/lang/Cloneable").ok();
+        match (self.object_class_id(this), cloneable) {
+            (Some(class_id), Some(cloneable)) => self.is_subtype_of(class_id, cloneable),
+            _ => false,
+        }
     }
 
-    fn is_classloader_subtype_inner(
-        &mut self,
-        class_name: &str,
-        visited: &mut std::collections::HashSet<String>,
-    ) -> bool {
-        if class_name == "java/lang/ClassLoader" {
-            return true;
-        }
-        if !visited.insert(class_name.to_owned()) {
-            return false; // cycle guard
-        }
-        self.ensure_class_ready(class_name);
-        let super_name = self.get_class(class_name).and_then(|cf| {
-            if cf.super_class != 0 {
-                Some(cf.constant_pool.class_name(cf.super_class).to_owned())
-            } else {
-                None
-            }
-        });
-        match super_name {
-            Some(s) => self.is_classloader_subtype_inner(&s, visited),
-            None => false,
+    /// Whether `this` is a class loader: its class is ClassLoader or extends it.
+    fn is_classloader(&mut self, this: &JRef) -> bool {
+        let classloader = self.core_class_id("java/lang/ClassLoader").ok();
+        match (self.object_class_id(this), classloader) {
+            (Some(class_id), Some(classloader)) => self.is_subtype_of(class_id, classloader),
+            _ => false,
         }
     }
 
@@ -357,43 +263,19 @@ impl super::Vm {
                         return Some(JValue::Void);
                     }
                 };
+                // The class path a native `findClass` (the application
+                // loader's, URLClassLoader's) reads is the VM's own: it finds
+                // the class the system loader defines. Asking this loader
+                // again would only come back here.
                 let internal = Self::class_internal_name_from_runtime_name(&name_str);
-                self.ensure_class_ready(&internal);
-                match self.classes.get(&internal) {
-                    Some(LazyClass::Ready(_)) => {}
-                    Some(LazyClass::ParseError(msg)) => {
-                        let msg = msg.clone();
-                        self.throw_class_format_error(&msg);
-                        return Some(JValue::Void);
-                    }
-                    _ => {
+                match self.load_system_class(&internal) {
+                    Ok(Some(class_id)) => Some(JValue::Ref(Some(self.mirror(class_id)))),
+                    Ok(None) => {
                         self.throw_class_not_found(&name_str);
-                        return Some(JValue::Void);
+                        Some(JValue::Void)
                     }
+                    Err(_) => Some(JValue::Void),
                 }
-                let initiating_loader = self.loader_id_for_classloader(this);
-                let class_id = self
-                    .class_id_for_defined(initiating_loader, &internal)
-                    .or_else(|| {
-                        self.class_id_for_defined(
-                            super::class_identity::LoaderId::SYSTEM,
-                            &internal,
-                        )
-                    })
-                    .or_else(|| {
-                        self.class_id_for_defined(
-                            super::class_identity::LoaderId::BOOTSTRAP,
-                            &internal,
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        self.register_defined_class(
-                            super::class_identity::LoaderId::SYSTEM,
-                            internal.clone(),
-                        )
-                    });
-                self.record_initiating_loader(initiating_loader, internal.clone(), class_id);
-                Some(JValue::Ref(self.class_object_for_id(class_id)))
             }
             "findLoadedClass" => {
                 let name_str = args
@@ -401,6 +283,11 @@ impl super::Vm {
                     .and_then(|v| v.as_ref())
                     .and_then(|r| r.borrow().as_java_string().map(|s| s.to_owned()))
                     .unwrap_or_default();
+                // JDK 25 `ClassLoader.checkName`: no binary name contains '/'
+                // or starts with '[', so an array class is never found.
+                if name_str.contains('/') || name_str.starts_with('[') {
+                    return Some(JValue::Ref(None));
+                }
                 let internal = Self::class_internal_name_from_runtime_name(&name_str);
                 let initiating_loader = self.loader_id_for_classloader(this);
                 if let Some(class_id) = self.class_id_for_initiating(initiating_loader, &internal) {
@@ -458,19 +345,10 @@ impl super::Vm {
                                 return Some(JValue::Void);
                             }
                         };
-                        let class_id = match self.try_register_defined_class(
-                            defining_loader,
-                            class_name.clone(),
-                        ) {
-                            Ok(class_id) => class_id,
-                            Err(DefineClassError::Duplicate(_)) => {
-                                self.throw_linkage_error(&format!("duplicate class definition: {class_name}"));
-                                return Some(JValue::Void);
-                            }
-                        };
-                        self.record_initiating_loader(defining_loader, class_name.clone(), class_id);
-                        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
-                        Some(JValue::Ref(self.class_object_for_id(class_id)))
+                        match self.define_class(defining_loader, class_file) {
+                            Ok(class_id) => Some(JValue::Ref(Some(self.mirror(class_id)))),
+                            Err(_) => Some(JValue::Void),
+                        }
                     } else {
                         self.throw_class_format_error("defineClass: cannot parse class");
                         Some(JValue::Void)
@@ -478,71 +356,6 @@ impl super::Vm {
                 } else {
                     self.throw_null_pointer("defineClass: byte array is null");
                     Some(JValue::Void)
-                }
-            }
-            "getResource" => {
-                let name = args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| r.borrow().as_java_string().map(|s| s.to_owned()))
-                    .unwrap_or_default();
-                let normalized = name.strip_prefix('/').unwrap_or(&name);
-                if self.has_resource(normalized) {
-                    let url = JObject::new("java/net/URL");
-                    url.borrow_mut().fields.insert("protocol".to_owned(),
-                        JValue::Ref(Some(self.intern_string("bundle"))));
-                    url.borrow_mut().fields.insert("host".to_owned(),
-                        JValue::Ref(Some(self.intern_string(""))));
-                    url.borrow_mut().fields.insert("port".to_owned(), JValue::Int(-1));
-                    url.borrow_mut().fields.insert("file".to_owned(),
-                        JValue::Ref(Some(self.intern_string(format!("/{normalized}")))));
-                    url.borrow_mut().fields.insert("ref".to_owned(), JValue::Ref(None));
-                    Some(JValue::Ref(Some(url)))
-                } else {
-                    Some(JValue::Ref(None))
-                }
-            }
-            "getResourceAsStream" => {
-                let name = args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| r.borrow().as_java_string().map(|s| s.to_owned()))
-                    .unwrap_or_default();
-                let normalized = name.strip_prefix('/').unwrap_or(&name);
-                match self.read_resource(normalized) {
-                    Ok(Some(data)) => {
-                        // Create a [B array with the resource bytes
-                        let elems: Vec<JValue> = data.iter().map(|&b| JValue::Int(b as i8 as i32)).collect();
-                        let byte_array = JObject::new_array("[B", elems);
-                        // Create ByteArrayInputStream via its constructor logic
-                        let bais = JObject::new("java/io/ByteArrayInputStream");
-                        bais.borrow_mut().fields.insert("buf".to_owned(), JValue::Ref(Some(byte_array)));
-                        bais.borrow_mut().fields.insert("pos".to_owned(), JValue::Int(0));
-                        bais.borrow_mut().fields.insert("count".to_owned(), JValue::Int(data.len() as i32));
-                        bais.borrow_mut().fields.insert("mark".to_owned(), JValue::Int(0));
-                        Some(JValue::Ref(Some(bais)))
-                    }
-                    Ok(None) => Some(JValue::Ref(None)),
-                    Err(err) => {
-                        self.throw_runtime_exception(&format!(
-                            "getResourceAsStream({normalized}): {err}"
-                        ));
-                        Some(JValue::Void)
-                    }
-                }
-            }
-            "findResource" => {
-                // Return null — resources are accessed via getResourceAsStream
-                Some(JValue::Ref(None))
-            }
-            "findResources" => {
-                // Return empty Enumeration via Collections.emptyEnumeration()
-                match self.invoke_static(
-                    "java/util/Collections", "emptyEnumeration",
-                    "()Ljava/util/Enumeration;", vec![],
-                ) {
-                    Ok(v) => Some(v),
-                    Err(_) => Some(JValue::Ref(None)),
                 }
             }
             _ => None,
@@ -571,8 +384,8 @@ impl super::Vm {
                 return Some(JValue::Ref(self.intern_existing_string_ref(this)));
             }
             "getClass" if _descriptor == "()Ljava/lang/Class;" => {
-                let runtime_class = this.borrow().class_name.clone();
-                return Some(JValue::Ref(Some(self.class_object(runtime_class))));
+                let class_id = self.object_class_id(this)?;
+                return Some(JValue::Ref(Some(self.mirror(class_id))));
             }
             _ => {}
         }
@@ -591,71 +404,10 @@ impl super::Vm {
                 return Some(JValue::Void);
             }
         }
-        if matches!(this.borrow().native, NativePayload::PrintStream(_)) {
-            let is_err = matches!(this.borrow().native, NativePayload::PrintStream(true));
-            match (method_name, _descriptor) {
-                ("nativeBridgeEnabled", "()Z") => return Some(JValue::Int(1)),
-                ("nativeFlush", "()V") => {
-                    if matches!(
-                        if is_err { self.stderr_mode } else { self.stdout_mode },
-                        super::StdioMode::Inherit
-                    ) {
-                        self.flush_printstreams();
-                    }
-                    return Some(JValue::Void);
-                }
-                ("nativeWriteByte", "(I)V") => {
-                    let byte = _args.first().map(JValue::as_int).unwrap_or(0) as u8;
-                    self.write_printstream_bytes(is_err, &[byte]);
-                    return Some(JValue::Void);
-                }
-                ("nativeWriteBytes", "([BII)V") => {
-                    let array_ref = match _args.first().and_then(JValue::as_ref) {
-                        Some(array_ref) => array_ref,
-                        None => {
-                            self.throw_null_pointer("PrintStream.write: buf is null");
-                            return Some(JValue::Void);
-                        }
-                    };
-                    let bytes = {
-                        let array = array_ref.borrow();
-                        match &array.native {
-                            NativePayload::ByteArray(bytes) => bytes.clone(),
-                            NativePayload::Array(values) => {
-                                values.iter().map(|value| value.as_int() as u8).collect()
-                            }
-                            _ => {
-                                self.throw_null_pointer("PrintStream.write: buf is null");
-                                return Some(JValue::Void);
-                            }
-                        }
-                    };
-                    let off = _args.get(1).map(JValue::as_int).unwrap_or(0);
-                    let len = _args.get(2).map(JValue::as_int).unwrap_or(0);
-                    if off < 0 || len < 0 || (off as usize).saturating_add(len as usize) > bytes.len() {
-                        let exc = self.new_vm_exception_message("java/lang/IndexOutOfBoundsException", format!(
-                            "PrintStream.write: off={off}, len={len}, array length={}",
-                            bytes.len()
-                        ));
-                        *self.pending_exception_mut() = Some(exc);
-                        return Some(JValue::Void);
-                    }
-                    self.write_printstream_bytes(
-                        is_err,
-                        &bytes[off as usize..off as usize + len as usize],
-                    );
-                    return Some(JValue::Void);
-                }
-                _ => {}
-            }
-        }
-        if _class_name == "java/io/PrintStream" && method_name == "nativeBridgeEnabled" {
-            return Some(JValue::Int(0));
-        }
         // ----- java.lang.Thread native methods -----
-        if this.borrow().class_name == "java/lang/Thread"
-            || self.is_instance_of(&this.borrow().class_name.clone(), "java/lang/Thread")
-        {
+        // They are declared by Thread, which `_class_name` names for any
+        // receiver, so no subtype check is needed.
+        if _class_name == "java/lang/Thread" {
             match (method_name, _descriptor) {
                 ("start", "()V") => {
                     match self.thread_start(Rc::clone(this)) {
@@ -679,14 +431,17 @@ impl super::Vm {
                     let alive = self.thread_is_alive(this);
                     return Some(JValue::Int(if alive { 1 } else { 0 }));
                 }
+                ("threadStatus", "()I") => {
+                    return Some(JValue::Int(self.thread_status(this)));
+                }
                 _ => {}
             }
         }
         // ClassLoader methods must dispatch on the resolved owner (`_class_name`), not the
         // runtime class of `this`, so that subclasses of ClassLoader also hit these stubs.
         // Guard on method name first to avoid super-chain walks on unrelated calls.
-        if matches!(method_name, "loadClass" | "findClass" | "findLoadedClass" | "defineClass" | "getResource" | "getResourceAsStream" | "findResource" | "findResources")
-            && self.is_classloader_subtype(_class_name)
+        if matches!(method_name, "loadClass" | "findClass" | "findLoadedClass" | "defineClass")
+            && self.is_classloader(this)
         {
             if let Some(v) = self.native_classloader(this, method_name, _args) {
                 return Some(v);
@@ -711,256 +466,6 @@ impl super::Vm {
                 }
                 Some(JValue::Void)
             }
-            ("java/util/regex/Pattern", "matcher") => {
-                let input = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .cloned()
-                    .unwrap_or_else(|| self.intern_string(""));
-                let m = JObject::new("java/util/regex/Matcher");
-                m.borrow_mut().fields.insert("__pattern".to_owned(), JValue::Ref(Some(this.clone())));
-                m.borrow_mut().fields.insert("__input".to_owned(), JValue::Ref(Some(input)));
-                Some(JValue::Ref(Some(m)))
-            }
-            ("java/util/regex/Matcher", "matches") => {
-                let (regex, flags, input_value) = {
-                    let mb = this.borrow();
-                    // Try bytecode field names first, then native field names
-                    let pattern_ref = mb.fields.get("pattern")
-                        .or_else(|| mb.fields.get("__pattern"));
-                    let (regex, flags) = pattern_ref
-                        .and_then(|v| v.as_ref())
-                        .map(|p| {
-                            let pb = p.borrow();
-                            // Try bytecode field name "regex" first, then native "__regex"
-                            let regex = pb.fields.get("regex")
-                                .or_else(|| pb.fields.get("__regex"))
-                                .and_then(|v| v.as_ref().cloned())
-                                .and_then(|s| s.borrow().as_java_string_value().cloned())
-                                .map(|s| regex_encode_java_string(&s).into_owned())
-                                .unwrap_or_default();
-                            let flags = pb.fields.get("__flags").map(|v| v.as_int()).unwrap_or(0);
-                            (regex, flags)
-                        })
-                        .unwrap_or_else(|| (String::new(), 0));
-                    let input = mb.fields.get("input")
-                        .or_else(|| mb.fields.get("__input"))
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string_value().cloned())
-                        .unwrap_or_else(|| JavaStringValue::from_utf16(Vec::new()));
-                    (regex, flags, input)
-                };
-                let input_text = regex_encode_java_string(&input_value);
-                // Use captures to extract groups
-                let anchored = regex_full_match_source(&regex);
-                let re = self.compile_regex_cached(&anchored, flags);
-                let caps = re.as_ref().and_then(|r| r.captures(input_text.as_ref()));
-                let ok = caps.is_some();
-                // Store captured groups in __groups array field + matchStart/matchEnd
-                if let Some(caps) = &caps {
-                    let mut groups = Vec::new();
-                    for i in 0..caps.len() {
-                        if let Some(m) = caps.get(i) {
-                            let start = byte_offset_to_utf16_index(&input_text, m.start());
-                            let end = byte_offset_to_utf16_index(input_text.as_ref(), m.end());
-                            groups.push(JValue::Ref(Some(self.intern_string_value(
-                                string_slice_value(&input_value, start, end),
-                            ))));
-                        } else {
-                            groups.push(JValue::Ref(None));
-                        }
-                    }
-                    let groups_arr = JObject::new_array("[Ljava/lang/String;", groups);
-                    let (ms, me) = caps
-                        .get(0)
-                        .map(|m| {
-                            (
-                                byte_offset_to_utf16_index(input_text.as_ref(), m.start()) as i32,
-                                byte_offset_to_utf16_index(input_text.as_ref(), m.end()) as i32,
-                            )
-                        })
-                        .unwrap_or((-1, -1));
-                    this.borrow_mut().fields.insert("__groups".to_owned(), JValue::Ref(Some(groups_arr)));
-                    this.borrow_mut().fields.insert("matchStart".to_owned(), JValue::Int(ms));
-                    this.borrow_mut().fields.insert("matchEnd".to_owned(), JValue::Int(me));
-                } else {
-                    this.borrow_mut().fields.remove("__groups");
-                    this.borrow_mut().fields.insert("matchStart".to_owned(), JValue::Int(-1));
-                    this.borrow_mut().fields.insert("matchEnd".to_owned(), JValue::Int(-1));
-                }
-                Some(JValue::Int(if ok { 1 } else { 0 }))
-            }
-            ("java/util/regex/Matcher", "find") => {
-                let (regex, flags, input_value, search_index) = {
-                    let mb = this.borrow();
-                    let pattern_ref = mb
-                        .fields
-                        .get("pattern")
-                        .or_else(|| mb.fields.get("__pattern"));
-                    let (regex, flags) = pattern_ref
-                        .and_then(|v| v.as_ref())
-                        .map(|p| {
-                            let pb = p.borrow();
-                            let regex = pb.fields
-                                .get("regex")
-                                .or_else(|| pb.fields.get("__regex"))
-                                .and_then(|v| v.as_ref().cloned())
-                                .and_then(|s| s.borrow().as_java_string_value().cloned())
-                                .map(|s| regex_encode_java_string(&s).into_owned())
-                                .unwrap_or_default();
-                            let flags = pb.fields.get("__flags").map(|v| v.as_int()).unwrap_or(0);
-                            (regex, flags)
-                        })
-                        .unwrap_or_else(|| (String::new(), 0));
-                    let input = mb
-                        .fields
-                        .get("input")
-                        .or_else(|| mb.fields.get("__input"))
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string_value().cloned())
-                        .unwrap_or_else(|| JavaStringValue::from_utf16(Vec::new()));
-                    let search_index = mb
-                        .fields
-                        .get("searchIndex")
-                        .map(|v| v.as_int().max(0) as usize)
-                        .unwrap_or(0);
-                    (regex, flags, input, search_index)
-                };
-                let input_len = input_value.len_utf16();
-
-                if regex.is_empty() {
-                    if search_index > input_len {
-                        let mut mb = this.borrow_mut();
-                        mb.fields.remove("__groups");
-                        mb.fields.insert("matchStart".to_owned(), JValue::Int(-1));
-                        mb.fields.insert("matchEnd".to_owned(), JValue::Int(-1));
-                        mb.fields.insert(
-                            "searchIndex".to_owned(),
-                            JValue::Int(input_len.saturating_add(1) as i32),
-                        );
-                        return Some(JValue::Int(0));
-                    }
-                    let groups_arr = JObject::new_array(
-                        "[Ljava/lang/String;",
-                        vec![JValue::Ref(Some(self.intern_string("")))],
-                    );
-                    let next_search = search_index.saturating_add(1);
-                    let mut mb = this.borrow_mut();
-                    mb.fields
-                        .insert("__groups".to_owned(), JValue::Ref(Some(groups_arr)));
-                    mb.fields
-                        .insert("matchStart".to_owned(), JValue::Int(search_index as i32));
-                    mb.fields
-                        .insert("matchEnd".to_owned(), JValue::Int(search_index as i32));
-                    mb.fields.insert(
-                        "searchIndex".to_owned(),
-                        JValue::Int(next_search.min(input_len.saturating_add(1)) as i32),
-                    );
-                    return Some(JValue::Int(1));
-                }
-
-                if search_index > input_len {
-                    this.borrow_mut().fields.remove("__groups");
-                    this.borrow_mut()
-                        .fields
-                        .insert("matchStart".to_owned(), JValue::Int(-1));
-                    this.borrow_mut()
-                        .fields
-                        .insert("matchEnd".to_owned(), JValue::Int(-1));
-                    this.borrow_mut().fields.insert(
-                        "searchIndex".to_owned(),
-                        JValue::Int(input_len.saturating_add(1) as i32),
-                    );
-                    return Some(JValue::Int(0));
-                }
-
-                let input_text = regex_encode_java_string(&input_value);
-                let re = self.compile_regex_cached(&regex, flags);
-                let start_byte = utf16_index_to_byte_offset(input_text.as_ref(), search_index);
-                let hay = &input_text.as_ref()[start_byte..];
-                let caps = re.as_ref().and_then(|r| r.captures(hay));
-
-                if let Some(caps) = caps {
-                    let mut groups = Vec::new();
-                    for i in 0..caps.len() {
-                        if let Some(m) = caps.get(i) {
-                            let start = byte_offset_to_utf16_index(input_text.as_ref(), start_byte + m.start());
-                            let end = byte_offset_to_utf16_index(input_text.as_ref(), start_byte + m.end());
-                            groups.push(JValue::Ref(Some(self.intern_string_value(
-                                string_slice_value(&input_value, start, end),
-                            ))));
-                        } else {
-                            groups.push(JValue::Ref(None));
-                        }
-                    }
-                    let groups_arr = JObject::new_array("[Ljava/lang/String;", groups);
-                    let (ms, me) = caps
-                        .get(0)
-                        .map(|m| {
-                            (
-                                byte_offset_to_utf16_index(input_text.as_ref(), start_byte + m.start()) as i32,
-                                byte_offset_to_utf16_index(input_text.as_ref(), start_byte + m.end()) as i32,
-                            )
-                        })
-                        .unwrap_or((-1, -1));
-                    let next_search = if ms >= 0 && ms == me {
-                        (me as usize).saturating_add(1)
-                    } else {
-                        me.max(0) as usize
-                    };
-                    let mut mb = this.borrow_mut();
-                    mb.fields
-                        .insert("__groups".to_owned(), JValue::Ref(Some(groups_arr)));
-                    mb.fields.insert("matchStart".to_owned(), JValue::Int(ms));
-                    mb.fields.insert("matchEnd".to_owned(), JValue::Int(me));
-                    mb.fields.insert(
-                        "searchIndex".to_owned(),
-                        JValue::Int(next_search.min(input_len.saturating_add(1)) as i32),
-                    );
-                    return Some(JValue::Int(1));
-                }
-
-                let mut mb = this.borrow_mut();
-                mb.fields.remove("__groups");
-                mb.fields.insert("matchStart".to_owned(), JValue::Int(-1));
-                mb.fields.insert("matchEnd".to_owned(), JValue::Int(-1));
-                mb.fields.insert(
-                    "searchIndex".to_owned(),
-                    JValue::Int(input_len.saturating_add(1) as i32),
-                );
-                Some(JValue::Int(0))
-            }
-            ("java/util/regex/Matcher", "group") => {
-                // group(int) — return captured group from __groups array
-                let idx = _args.first().map(|v| v.as_int().max(0) as usize).unwrap_or(0);
-                let mb = this.borrow();
-                if let Some(JValue::Ref(Some(groups_ref))) = mb.fields.get("__groups") {
-                    if let NativePayload::Array(groups) = &groups_ref.borrow().native {
-                        if let Some(g) = groups.get(idx) {
-                            return Some(g.clone());
-                        }
-                    }
-                }
-                // Fallback: group 0 from __match fields
-                if idx == 0 {
-                    let start = mb.fields.get("matchStart").map(|v| v.as_int()).unwrap_or(-1);
-                    let end = mb.fields.get("matchEnd").map(|v| v.as_int()).unwrap_or(-1);
-                    let input = mb.fields.get("input")
-                        .or_else(|| mb.fields.get("__input"))
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string_value().cloned())
-                        .unwrap_or_else(|| JavaStringValue::from_utf16(Vec::new()));
-                    drop(mb);
-                    if start >= 0 && end >= 0 && (end as usize) <= input.len_utf16() {
-                        return Some(JValue::Ref(Some(JObject::new_string_value(
-                            string_slice_value(&input, start as usize, end as usize),
-                        ))));
-                    }
-                } else {
-                    drop(mb);
-                }
-                Some(JValue::Ref(None))
-            }
             ("java/lang/Class", "getName") => {
                 let internal = self
                     .class_internal_name_from_obj(this)
@@ -968,167 +473,105 @@ impl super::Vm {
                 Some(JValue::Ref(Some(self.intern_string(Self::class_display_name(&internal)))))
             }
             ("java/lang/Class", "getClassLoader") => {
-                let loader = this
-                    .borrow()
-                    .fields
-                    .get("__class_loader")
-                    .and_then(|v| v.as_ref().cloned());
-                Some(JValue::Ref(loader))
+                let class_id = self.class_id_from_class_object(this)?;
+                let defining_loader = self.class_record(class_id)?.defining_loader;
+                match self.class_loader_object(defining_loader) {
+                    Ok(loader) => Some(JValue::Ref(loader)),
+                    Err(_) => Some(JValue::Void),
+                }
             }
             ("java/lang/Class", "getModifiers") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let mods = self
-                    .resolve_class_for_class_object(this, &target)
-                    .map(|cf| i32::from(cf.access_flags))
-                    .unwrap_or(0);
-                Some(JValue::Int(mods))
+                let class_id = self.class_id_from_class_object(this)?;
+                Some(JValue::Int(self.class_modifiers(class_id)))
             }
             ("java/lang/Class", "isInstance") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let obj_class = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .map(|r| r.borrow().class_name.clone());
-                let result = match obj_class {
-                    Some(rc) => self.is_instance_of(&rc, &target),
-                    None => false,
+                let target = self.class_id_from_class_object(this);
+                let obj = _args.first().and_then(|v| v.as_ref()).cloned();
+                let result = match (obj, target) {
+                    (Some(obj), Some(target)) => self.object_is_instance_of(&obj, target),
+                    _ => false,
                 };
-                Some(JValue::Int(if result { 1 } else { 0 }))
+                Some(JValue::Int(result as i32))
             }
             ("java/lang/Class", "isAssignableFrom") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let other = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|c| self.class_internal_name_from_obj(c));
-                let result = other
-                    .as_ref()
-                    .map(|o| self.is_instance_of(o, &target))
-                    .unwrap_or(false);
-                Some(JValue::Int(if result { 1 } else { 0 }))
+                let target = self.class_id_from_class_object(this);
+                let Some(other) = _args.first().and_then(|v| v.as_ref()).cloned() else {
+                    self.throw_null_pointer("cls");
+                    return Some(JValue::Void);
+                };
+                let other = self.class_id_from_class_object(&other);
+                let result = match (other, target) {
+                    (Some(other), Some(target)) => self.is_subtype_of(other, target),
+                    _ => false,
+                };
+                Some(JValue::Int(result as i32))
             }
             ("java/lang/Class", "isInterface") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let is_iface = self
-                    .resolve_class_for_class_object(this, &target)
-                    .map(|cf| (cf.access_flags & 0x0200) != 0)
-                    .unwrap_or(false);
-                Some(JValue::Int(if is_iface { 1 } else { 0 }))
+                let class_id = self.class_id_from_class_object(this)?;
+                let is_class = self.class_record(class_id).is_some_and(|r| r.kind == super::ClassKind::Class);
+                Some(JValue::Int((is_class && self.class_is_interface_by_id(class_id)) as i32))
+            }
+            ("java/lang/Class", "isHidden") => {
+                let class_id = self.class_id_from_class_object(this)?;
+                Some(JValue::Int(self.class_identities.is_hidden(class_id) as i32))
             }
             ("java/lang/Class", "getComponentType") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                if !target.starts_with('[') {
-                    return Some(JValue::Ref(None));
+                let class_id = self.class_id_from_class_object(this)?;
+                match self.class_record(class_id).map(|r| r.kind) {
+                    Some(super::ClassKind::Array { component }) => Some(JValue::Ref(Some(self.mirror(component)))),
+                    _ => Some(JValue::Ref(None)),
                 }
-                let elem = &target[1..];
-                let comp = match elem.as_bytes().first().copied() {
-                    Some(b'B') => "byte".to_owned(),
-                    Some(b'C') => "char".to_owned(),
-                    Some(b'D') => "double".to_owned(),
-                    Some(b'F') => "float".to_owned(),
-                    Some(b'I') => "int".to_owned(),
-                    Some(b'J') => "long".to_owned(),
-                    Some(b'S') => "short".to_owned(),
-                    Some(b'Z') => "boolean".to_owned(),
-                    Some(b'[') => elem.to_owned(),
-                    Some(b'L') if elem.ends_with(';') => {
-                        elem[1..elem.len() - 1].to_owned()
-                    }
-                    _ => "java/lang/Object".to_owned(),
-                };
-                Some(JValue::Ref(Some(self.class_object(comp))))
             }
             ("java/lang/Class", "getSuperclass") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let super_name = if target.starts_with('[') {
-                    Some("java/lang/Object".to_owned())
-                } else if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    if cf.super_class == 0 {
-                        None
-                    } else {
-                        Some(cf.constant_pool.class_name(cf.super_class).to_owned())
-                    }
-                } else if matches!(target.as_str(), "byte" | "short" | "int" | "long" | "float" | "double" | "char" | "boolean" | "void") {
-                    None
-                } else {
-                    Some("java/lang/Object".to_owned())
-                };
-                Some(JValue::Ref(super_name.map(|s| self.class_object(s))))
+                // An interface and a primitive type have no superclass; an
+                // array class has Object, which is its linked superclass.
+                let class_id = self.class_id_from_class_object(this)?;
+                let is_class = self.class_record(class_id).is_some_and(|r| r.kind == super::ClassKind::Class);
+                if is_class && self.class_is_interface_by_id(class_id) {
+                    return Some(JValue::Ref(None));
+                }
+                let superclass = self.superclass_id(class_id);
+                Some(JValue::Ref(superclass.map(|s| self.mirror(s))))
             }
             ("java/lang/Class", "getInterfaces") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let iface_names: Vec<String> = if target.starts_with('[') {
-                    vec!["java/lang/Cloneable".to_owned(), "java/io/Serializable".to_owned()]
-                } else if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    cf.interfaces
-                        .iter()
-                        .map(|idx| cf.constant_pool.class_name(*idx).to_owned())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let vals = iface_names
-                    .into_iter()
-                    .map(|n| JValue::Ref(Some(self.class_object(n))))
-                    .collect();
-                Some(JValue::Ref(Some(JObject::new_array(
-                    "[Ljava/lang/Class;",
-                    vals,
-                ))))
+                let class_id = self.class_id_from_class_object(this)?;
+                let interfaces = self.direct_interface_ids(class_id);
+                let mirrors = interfaces.iter().map(|&i| self.mirror(i)).collect();
+                self.reflection_result(|vm| vm.reflect_array("java/lang/Class", mirrors))
             }
-            ("java/lang/Class", "getEnumConstants") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let _ = self.ensure_class_init(&target);
-                if let Some(JValue::Ref(Some(arr))) = self.static_fields.get(&target).and_then(|m| m.get("$VALUES")).cloned() {
-                    let cloned = match self.invoke_virtual(
-                        arr.clone(),
-                        "java/lang/Object",
-                        "clone",
-                        "()Ljava/lang/Object;",
-                        vec![],
-                    ) {
-                        Ok(v) => v,
-                        Err(_) => JValue::Ref(Some(arr)),
-                    };
-                    Some(cloned)
-                } else {
-                    Some(JValue::Ref(None))
-                }
+            ("java/lang/Class", "getDeclaringClass0") => {
+                let class_id = self.class_id_from_class_object(this)?;
+                Some(match self.declaring_class(class_id) {
+                    Ok(outer) => JValue::Ref(outer.map(|o| self.mirror(o))),
+                    Err(_) => JValue::Void,
+                })
+            }
+            ("java/lang/Class", "getSimpleBinaryName0") => {
+                let class_id = self.class_id_from_class_object(this)?;
+                Some(JValue::Ref(self.simple_binary_name(class_id).map(JObject::new_string)))
+            }
+            ("java/lang/Class", "getEnclosingMethod0") => {
+                let class_id = self.class_id_from_class_object(this)?;
+                Some(match self.enclosing_method_info(class_id) {
+                    Ok(info) => JValue::Ref(info),
+                    Err(_) => JValue::Void,
+                })
             }
             ("java/lang/Class", "isRecord") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
                 let is_record = self
-                    .resolve_class_for_class_object(this, &target)
+                    .class_file_of_mirror(this)
                     .map(|cf| cf.attributes.iter().any(|a| matches!(a, Attribute::Record { .. })))
                     .unwrap_or(false);
                 Some(JValue::Int(if is_record { 1 } else { 0 }))
             }
             ("java/lang/Class", "getRecordComponents") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
+                let class_id = self.class_id_from_class_object(this)?;
                 let mut comps_meta: Vec<(String, String)> = Vec::new();
-                if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
+                let mut is_record = false;
+                if let Some(cf) = self.resolve_class_by_id(class_id) {
                     for attr in &cf.attributes {
                         if let Attribute::Record { components } = attr {
+                            is_record = true;
                             for c in components {
                                 let name = cf.constant_pool.utf8(c.name_index).to_owned();
                                 let desc = cf.constant_pool.utf8(c.descriptor_index).to_owned();
@@ -1137,210 +580,84 @@ impl super::Vm {
                         }
                     }
                 }
-                if comps_meta.is_empty() {
+                if !is_record {
                     return Some(JValue::Ref(None));
                 }
-                let comps = comps_meta
-                    .into_iter()
-                    .map(|(n, d)| JValue::Ref(Some(self.build_reflect_record_component(&target, &n, &d))))
-                    .collect();
-                Some(JValue::Ref(Some(JObject::new_array(
-                    "[Ljava/lang/reflect/RecordComponent;",
-                    comps,
-                ))))
+                self.reflection_result(|vm| {
+                    let mut comps = Vec::with_capacity(comps_meta.len());
+                    for (name, desc) in &comps_meta {
+                        comps.push(vm.build_reflect_record_component(class_id, name, desc)?);
+                    }
+                    vm.reflect_array("java/lang/reflect/RecordComponent", comps)
+                })
             }
             ("java/lang/Class", "getDeclaredAnnotations") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let anns = if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    let attrs = cf.attributes.clone();
-                    let cp = cf.constant_pool.clone();
-                    self.parse_runtime_visible_annotations(&attrs, &cp)
-                } else {
-                    Vec::new()
-                };
+                let class_id = self.class_id_from_class_object(this)?;
+                let anns = self.declared_annotations(class_id, None);
                 Some(self.build_annotation_ref_array(anns))
             }
             ("java/lang/Class", "getDeclaredFields0") | ("java/lang/Class", "getDeclaredFields") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
+                let class_id = self.class_id_from_class_object(this)?;
                 let public_only = _args.first().map(|v| v.as_int() != 0).unwrap_or(false);
-                let mut out = Vec::new();
-                let mut members: Vec<(String, String, u16)> = Vec::new();
-                if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    for f in &cf.fields {
-                        if public_only && (f.access_flags & 0x0001) == 0 {
-                            continue;
-                        }
-                        let name = cf.constant_pool.utf8(f.name_index).to_owned();
-                        let desc = cf.constant_pool.utf8(f.descriptor_index).to_owned();
-                        members.push((name, desc, f.access_flags));
+                let members = self.declared_members(class_id, false);
+                self.reflection_result(|vm| {
+                    let mut out = Vec::new();
+                    for member in members.iter().filter(|m| !public_only || m.access_flags & 0x0001 != 0) {
+                        out.push(vm.build_reflect_field(class_id, member)?);
                     }
-                }
-                for (name, desc, flags) in members {
-                    let field = self.build_reflect_field(&target, &name, &desc, flags);
-                    field
-                        .borrow_mut()
-                        .fields
-                        .insert("clazz".to_owned(), JValue::Ref(Some(Rc::clone(this))));
-                    out.push(JValue::Ref(Some(field)));
-                }
-                Some(JValue::Ref(Some(JObject::new_array(
-                    "[Ljava/lang/reflect/Field;",
-                    out,
-                ))))
+                    vm.reflect_array("java/lang/reflect/Field", out)
+                })
             }
             ("java/lang/Class", "getDeclaredMethods0") | ("java/lang/Class", "getDeclaredMethods") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
+                let class_id = self.class_id_from_class_object(this)?;
                 let public_only = _args.first().map(|v| v.as_int() != 0).unwrap_or(false);
-                let mut out = Vec::new();
-                let mut members: Vec<(String, String, u16, Vec<String>)> = Vec::new();
-                if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    for m in &cf.methods {
-                        if public_only && (m.access_flags & 0x0001) == 0 {
-                            continue;
-                        }
-                        let name = cf.constant_pool.utf8(m.name_index).to_owned();
-                        if name == "<init>" || name == "<clinit>" {
-                            continue;
-                        }
-                        let desc = cf.constant_pool.utf8(m.descriptor_index).to_owned();
-                        let mut ex = Vec::new();
-                        for attr in &m.attributes {
-                            if let Attribute::Exceptions { exception_index_table } = attr {
-                                ex = exception_index_table
-                                    .iter()
-                                    .map(|idx| cf.constant_pool.class_name(*idx).to_owned())
-                                    .collect();
-                            }
-                        }
-                        members.push((name, desc, m.access_flags, ex));
+                let members = self.declared_members(class_id, true);
+                self.reflection_result(|vm| {
+                    let mut out = Vec::new();
+                    for member in members.iter().filter(|m| {
+                        (!public_only || m.access_flags & 0x0001 != 0) && m.name != "<init>" && m.name != "<clinit>"
+                    }) {
+                        out.push(vm.build_reflect_method(class_id, member)?);
                     }
-                }
-                for (name, desc, flags, ex) in members {
-                    let method = self.build_reflect_method(
-                        &target, &name, &desc, flags, ex,
-                    );
-                    method
-                        .borrow_mut()
-                        .fields
-                        .insert("clazz".to_owned(), JValue::Ref(Some(Rc::clone(this))));
-                    out.push(JValue::Ref(Some(method)));
-                }
-                Some(JValue::Ref(Some(JObject::new_array(
-                    "[Ljava/lang/reflect/Method;",
-                    out,
-                ))))
+                    vm.reflect_array("java/lang/reflect/Method", out)
+                })
             }
             ("java/lang/Class", "getDeclaredConstructors0")
             | ("java/lang/Class", "getDeclaredConstructors") => {
-                let target = self
-                    .class_internal_name_from_obj(this)
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
+                let class_id = self.class_id_from_class_object(this)?;
                 let public_only = _args.first().map(|v| v.as_int() != 0).unwrap_or(false);
-                let mut out = Vec::new();
-                let mut members: Vec<(String, u16, Vec<String>)> = Vec::new();
-                if let Some(cf) = self.resolve_class_for_class_object(this, &target) {
-                    for m in &cf.methods {
-                        if public_only && (m.access_flags & 0x0001) == 0 {
-                            continue;
-                        }
-                        let name = cf.constant_pool.utf8(m.name_index).to_owned();
-                        if name != "<init>" {
-                            continue;
-                        }
-                        let desc = cf.constant_pool.utf8(m.descriptor_index).to_owned();
-                        let mut ex = Vec::new();
-                        for attr in &m.attributes {
-                            if let Attribute::Exceptions { exception_index_table } = attr {
-                                ex = exception_index_table
-                                    .iter()
-                                    .map(|idx| cf.constant_pool.class_name(*idx).to_owned())
-                                    .collect();
-                            }
-                        }
-                        members.push((desc, m.access_flags, ex));
+                let members = self.declared_members(class_id, true);
+                self.reflection_result(|vm| {
+                    let mut out = Vec::new();
+                    for member in members.iter().filter(|m| (!public_only || m.access_flags & 0x0001 != 0) && m.name == "<init>") {
+                        out.push(vm.build_reflect_constructor(class_id, member)?);
                     }
-                }
-                for (desc, flags, ex) in members {
-                    let constructor = self.build_reflect_constructor(
-                        &target, &desc, flags, ex,
-                    );
-                    constructor
-                        .borrow_mut()
-                        .fields
-                        .insert("clazz".to_owned(), JValue::Ref(Some(Rc::clone(this))));
-                    out.push(JValue::Ref(Some(constructor)));
-                }
-                Some(JValue::Ref(Some(JObject::new_array(
-                    "[Ljava/lang/reflect/Constructor;",
-                    out,
-                ))))
+                    vm.reflect_array("java/lang/reflect/Constructor", out)
+                })
             }
             ("java/lang/reflect/Executable", "getParameterAnnotations")
             | ("java/lang/reflect/Method", "getParameterAnnotations")
             | ("java/lang/reflect/Constructor", "getParameterAnnotations") => {
-                let runtime_cn = this.borrow().class_name.clone();
-                let (owner, method_name, desc, param_count) = if runtime_cn == "java/lang/reflect/Method" {
-                    let m = this.borrow();
-                    let owner = m.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|c| self.class_internal_name_from_obj(c))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let method_name = m.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = m.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let param_count = m.fields.get("parameterTypes")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|arr| match &arr.borrow().native {
-                            NativePayload::Array(v) => Some(v.len()),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    (owner, method_name, desc, param_count)
-                } else {
-                    let c = this.borrow();
-                    let owner = c.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let desc = c.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let param_count = c.fields.get("parameterTypes")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|arr| match &arr.borrow().native {
-                            NativePayload::Array(v) => Some(v.len()),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    (owner, "<init>".to_owned(), desc, param_count)
-                };
-
-                self.ensure_class_ready(&owner);
-                let per_param = if let Some(cf) = self.get_class(&owner) {
-                    if let Some(mi) = cf.methods.iter().find(|m| {
-                        cf.constant_pool.utf8(m.name_index) == method_name
-                            && cf.constant_pool.utf8(m.descriptor_index) == desc
-                    }) {
-                        let attrs = mi.attributes.clone();
-                        let cp = cf.constant_pool.clone();
-                        self.parse_runtime_visible_parameter_annotations(&attrs, &cp, param_count)
-                    } else {
-                        vec![Vec::new(); param_count]
-                    }
-                } else {
-                    vec![Vec::new(); param_count]
+                let owner = self.member_owner(this)?;
+                let is_method = this.borrow().class_name == "java/lang/reflect/Method";
+                let method_name = if is_method { Self::member_string(this, "name") } else { "<init>".to_owned() };
+                let desc = Self::member_string(this, "__descriptor");
+                let param_count = this.borrow().fields.get("parameterTypes")
+                    .and_then(|v| v.as_ref())
+                    .and_then(|arr| match &arr.borrow().native {
+                        NativePayload::Array(v) => Some(v.len()),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let attrs = self.resolve_class_by_id(owner).and_then(|cf| {
+                    cf.methods
+                        .iter()
+                        .find(|m| cf.constant_pool.utf8(m.name_index) == method_name && cf.constant_pool.utf8(m.descriptor_index) == desc)
+                        .map(|m| (m.attributes.clone(), cf.constant_pool.clone()))
+                });
+                let per_param = match attrs {
+                    Some((attrs, cp)) => self.parse_runtime_visible_parameter_annotations(&attrs, &cp, param_count, owner),
+                    None => vec![Vec::new(); param_count],
                 };
                 let outer = per_param
                     .into_iter()
@@ -1352,64 +669,53 @@ impl super::Vm {
                 ))))
             }
             ("java/lang/reflect/Method", "invoke") => {
-                let (owner, owner_class_id, name, desc, modifiers) = {
-                    let m = this.borrow();
-                    let clazz = m.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .cloned();
-                    let owner = clazz.as_ref()
-                        .and_then(|c| self.class_internal_name_from_obj(c))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let owner_class_id = clazz.as_ref()
-                        .and_then(|c| self.class_id_from_class_object(c));
-                    let name = m.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = m.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_else(|| "()Ljava/lang/Object;".to_owned());
-                    let modifiers = m.fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
-                    (owner, owner_class_id, name, desc, modifiers)
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let modifiers = this.borrow().fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
+                let is_static = modifiers & 0x0008 != 0;
+                let Some(resolved) = self.declared_method(owner, &name, &desc) else {
+                    let _ = self.vm_error("java/lang/NoSuchMethodError", format!("{name}{desc}"));
+                    return Some(JValue::Void);
                 };
-
-                let recv = _args.first().cloned().unwrap_or(JValue::Ref(None));
-                let arg_array = _args.get(1).and_then(|v| v.as_ref());
-                let raw_args = self.collect_reflection_args(arg_array);
-                let (param_tokens, ret_token) = Self::parse_method_descriptor_tokens(&desc);
-                let mut call_args = Vec::with_capacity(param_tokens.len());
-                for (i, p) in param_tokens.iter().enumerate() {
-                    let src = raw_args.get(i).cloned().unwrap_or_else(|| default_value_for_descriptor(p));
-                    call_args.push(self.adapt_value_for_descriptor(p, src));
+                let receiver = _args.first().and_then(|v| v.as_ref()).cloned();
+                let receiver = match (is_static, receiver) {
+                    (true, _) => None,
+                    (false, Some(receiver)) => {
+                        if !self.object_is_instance_of(&receiver, owner) {
+                            let _ = self.vm_error("java/lang/IllegalArgumentException", "object is not an instance of declaring class".to_owned());
+                            return Some(JValue::Void);
+                        }
+                        Some(receiver)
+                    }
+                    (false, None) => {
+                        self.throw_null_pointer("Cannot invoke an instance method on null");
+                        return Some(JValue::Void);
+                    }
+                };
+                let Some(call_args) = self.reflection_call_args(&desc, _args.get(1)) else {
+                    return Some(JValue::Void);
+                };
+                // A failed initialization is thrown as it is (JLS 12.4.2);
+                // only what the invoked method throws is wrapped.
+                if is_static && self.ensure_class_init(owner).is_err() {
+                    return Some(JValue::Void);
                 }
-
-                let result = if (modifiers & 0x0008) != 0 {
-                    // The Method mirror names its declaring class by ClassId,
-                    // which may not be the class stored under its name.
-                    let method = owner_class_id
-                        .and_then(|class_id| self.find_method_owner_by_class_id(class_id, &name, &desc));
-                    match method {
-                        Some(method) => self
-                            .ensure_initialized(&method.class_initialized, &method.class_name)
-                            .and_then(|()| self.invoke_method(&method, None, call_args, true))
-                            .and_then(|invoked| self.complete_invocation(invoked)),
-                        None => self.invoke_static(&owner, &name, &desc, call_args),
-                    }
-                } else {
-                    match recv {
-                        JValue::Ref(Some(r)) => self.invoke_virtual(r, &owner, &name, &desc, call_args),
-                        _ => Ok(JValue::Ref(None)),
-                    }
-                };
-
+                let result = match receiver {
+                    Some(receiver) => self
+                        .select_for_receiver(&receiver, &resolved)
+                        .and_then(|selected| self.invoke_method(&selected, Some(receiver), call_args, true)),
+                    None => self.invoke_method(&resolved, None, call_args, true),
+                }
+                .and_then(|invoked| self.complete_invocation(invoked));
                 let out = match result {
                     Ok(v) => v,
                     Err(e) => {
                         self.raise_invocation_target_exception(&e);
-                        return Some(JValue::Ref(None));
+                        return Some(JValue::Void);
                     }
                 };
+                let (_, ret_token) = Self::parse_method_descriptor_tokens(&desc);
                 if ret_token == "V" {
                     Some(JValue::Ref(None))
                 } else if !matches!(ret_token.as_bytes().first(), Some(b'L' | b'[')) {
@@ -1419,123 +725,72 @@ impl super::Vm {
                 }
             }
             ("java/lang/reflect/Method", "getDeclaredAnnotations") => {
-                let (owner, name, desc) = {
-                    let m = this.borrow();
-                    let owner = m.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|c| self.class_internal_name_from_obj(c))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let name = m.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = m.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    (owner, name, desc)
-                };
-                self.ensure_class_ready(&owner);
-                let anns = if let Some(cf) = self.get_class(&owner) {
-                    if let Some(mi) = cf.methods.iter().find(|m| {
-                        cf.constant_pool.utf8(m.name_index) == name && cf.constant_pool.utf8(m.descriptor_index) == desc
-                    }) {
-                        let attrs = mi.attributes.clone();
-                        let cp = cf.constant_pool.clone();
-                        self.parse_runtime_visible_annotations(&attrs, &cp)
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let anns = self.declared_annotations(owner, Some((&name, &desc, false)));
                 Some(self.build_annotation_ref_array(anns))
             }
             ("java/lang/reflect/Constructor", "newInstance") => {
-                let (owner, desc) = {
-                    let c = this.borrow();
-                    let owner = c.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let desc = c.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_else(|| "()V".to_owned());
-                    (owner, desc)
+                let owner = self.member_owner(this)?;
+                let desc = Self::member_string(this, "__descriptor");
+                let is_abstract = self
+                    .resolve_class_by_id(owner)
+                    .is_some_and(|cf| cf.access_flags & (0x0400 | 0x0200) != 0);
+                if is_abstract {
+                    let name = self.class_record(owner).map(|r| r.binary_name.clone()).unwrap_or_default();
+                    let _ = self.vm_error("java/lang/InstantiationException", name);
+                    return Some(JValue::Void);
+                }
+                let Some(constructor) = self.declared_method(owner, "<init>", &desc) else {
+                    let _ = self.vm_error("java/lang/NoSuchMethodError", format!("<init>{desc}"));
+                    return Some(JValue::Void);
                 };
-                let arg_array = _args.first().and_then(|v| v.as_ref());
-                let raw_args = self.collect_reflection_args(arg_array);
-                let (param_tokens, _) = Self::parse_method_descriptor_tokens(&desc);
-                let mut call_args = Vec::with_capacity(param_tokens.len());
-                for (i, p) in param_tokens.iter().enumerate() {
-                    let src = raw_args.get(i).cloned().unwrap_or_else(|| default_value_for_descriptor(p));
-                    call_args.push(self.adapt_value_for_descriptor(p, src));
+                let Some(call_args) = self.reflection_call_args(&desc, _args.first()) else {
+                    return Some(JValue::Void);
+                };
+                // Creating the object initializes its class; a failure there
+                // is thrown as it is. Only what the constructor throws is wrapped.
+                let Ok(obj) = self.instantiate(owner) else {
+                    return Some(JValue::Void);
+                };
+                let result = self
+                    .invoke_method(&constructor, Some(obj.clone()), call_args, true)
+                    .and_then(|invoked| self.complete_invocation(invoked));
+                match result {
+                    Ok(_) => Some(JValue::Ref(Some(obj))),
+                    Err(e) => {
+                        self.raise_invocation_target_exception(&e);
+                        Some(JValue::Void)
+                    }
                 }
-                let obj = JObject::new(owner.clone());
-                if let Err(e) = self.invoke_virtual(obj.clone(), &owner, "<init>", &desc, call_args) {
-                    self.raise_invocation_target_exception(&e);
-                    return Some(JValue::Ref(None));
-                }
-                Some(JValue::Ref(Some(obj)))
             }
             ("java/lang/reflect/Constructor", "getDeclaredAnnotations") => {
-                let (owner, desc) = {
-                    let c = this.borrow();
-                    let owner = c.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let desc = c.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    (owner, desc)
-                };
-                self.ensure_class_ready(&owner);
-                let anns = if let Some(cf) = self.get_class(&owner) {
-                    if let Some(mi) = cf.methods.iter().find(|m| {
-                        cf.constant_pool.utf8(m.name_index) == "<init>" && cf.constant_pool.utf8(m.descriptor_index) == desc
-                    }) {
-                        let attrs = mi.attributes.clone();
-                        let cp = cf.constant_pool.clone();
-                        self.parse_runtime_visible_annotations(&attrs, &cp)
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
+                let owner = self.member_owner(this)?;
+                let desc = Self::member_string(this, "__descriptor");
+                let anns = self.declared_annotations(owner, Some(("<init>", &desc, false)));
                 Some(self.build_annotation_ref_array(anns))
             }
             ("java/lang/reflect/Field", "get") => {
-                let (owner, name, desc, modifiers) = {
-                    let f = this.borrow();
-                    let owner = f.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let name = f.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = f.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_else(|| "Ljava/lang/Object;".to_owned());
-                    let modifiers = f.fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
-                    (owner, name, desc, modifiers)
-                };
-
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let modifiers = this.borrow().fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
                 let raw = if (modifiers & 0x0008) != 0 {
-                    self.static_fields
-                        .get(&owner).and_then(|m| m.get(&name))
+                    if self.ensure_class_init(owner).is_err() {
+                        return Some(JValue::Void);
+                    }
+                    self.static_field(owner, &name)
                         .cloned()
                         .unwrap_or_else(|| default_value_for_descriptor(&desc))
                 } else {
+                    let key = self.instance_field_key(owner, &name);
                     match _args.first().and_then(|v| v.as_ref()) {
-                        Some(target) => target.borrow().fields.get(&name).cloned().unwrap_or_else(|| default_value_for_descriptor(&desc)),
-                        None => JValue::Ref(None),
+                        Some(target) => target.borrow().fields.get(&key).cloned().unwrap_or_else(|| default_value_for_descriptor(&desc)),
+                        None => {
+                            self.throw_null_pointer("Cannot get an instance field of null");
+                            return Some(JValue::Void);
+                        }
                     }
                 };
                 if matches!(desc.as_bytes().first(), Some(b'L' | b'[')) {
@@ -1545,102 +800,51 @@ impl super::Vm {
                 }
             }
             ("java/lang/reflect/Field", "set") => {
-                let (owner, name, desc, modifiers) = {
-                    let f = this.borrow();
-                    let owner = f.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let name = f.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = f.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_else(|| "Ljava/lang/Object;".to_owned());
-                    let modifiers = f.fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
-                    (owner, name, desc, modifiers)
-                };
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let modifiers = this.borrow().fields.get("modifiers").map(|v| v.as_int()).unwrap_or(0);
                 let val = _args.get(1).cloned().unwrap_or(JValue::Ref(None));
                 let adapted = self.adapt_value_for_descriptor(&desc, val);
                 if (modifiers & 0x0008) != 0 {
-                    self.static_fields.entry(owner).or_default().insert(name, adapted);
+                    if self.ensure_class_init(owner).is_err() {
+                        return Some(JValue::Void);
+                    }
+                    self.set_static_field(owner, &name, adapted);
                 } else if let Some(target) = _args.first().and_then(|v| v.as_ref()) {
-                    target.borrow_mut().fields.insert(name, adapted);
+                    let key = self.instance_field_key(owner, &name);
+                    target.borrow_mut().fields.insert(key, adapted);
+                } else {
+                    self.throw_null_pointer("Cannot set an instance field of null");
                 }
                 Some(JValue::Void)
             }
             ("java/lang/reflect/Field", "getDeclaredAnnotations") => {
-                let (owner, name, desc) = {
-                    let f = this.borrow();
-                    let owner = f.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let name = f.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = f.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    (owner, name, desc)
-                };
-                self.ensure_class_ready(&owner);
-                let anns = if let Some(cf) = self.get_class(&owner) {
-                    if let Some(fi) = cf.fields.iter().find(|f| {
-                        cf.constant_pool.utf8(f.name_index) == name && cf.constant_pool.utf8(f.descriptor_index) == desc
-                    }) {
-                        let attrs = fi.attributes.clone();
-                        let cp = cf.constant_pool.clone();
-                        self.parse_runtime_visible_annotations(&attrs, &cp)
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let anns = self.declared_annotations(owner, Some((&name, &desc, true)));
                 Some(self.build_annotation_ref_array(anns))
             }
             ("java/lang/reflect/RecordComponent", "getDeclaredAnnotations") => {
-                let (owner, name, desc) = {
-                    let rc = this.borrow();
-                    let owner = rc.fields.get("clazz")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|k| self.class_internal_name_from_obj(k))
-                        .unwrap_or_else(|| "java/lang/Object".to_owned());
-                    let name = rc.fields.get("name")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    let desc = rc.fields.get("__descriptor")
-                        .and_then(|v| v.as_ref())
-                        .and_then(|s| s.borrow().as_java_string().map(|x| x.to_owned()))
-                        .unwrap_or_default();
-                    (owner, name, desc)
-                };
-                self.ensure_class_ready(&owner);
-                let ann_src = self.get_class(&owner).and_then(|cf| {
-                    for attr in &cf.attributes {
-                        if let Attribute::Record { components } = attr {
-                            if let Some(c) = components.iter().find(|c| {
+                let owner = self.member_owner(this)?;
+                let name = Self::member_string(this, "name");
+                let desc = Self::member_string(this, "__descriptor");
+                let ann_src = self.resolve_class_by_id(owner).and_then(|cf| {
+                    cf.attributes.iter().find_map(|attr| match attr {
+                        Attribute::Record { components } => components
+                            .iter()
+                            .find(|c| {
                                 cf.constant_pool.utf8(c.name_index) == name
                                     && cf.constant_pool.utf8(c.descriptor_index) == desc
-                            }) {
-                                let attrs = c.attributes.clone();
-                                let cp = cf.constant_pool.clone();
-                                return Some((attrs, cp));
-                            }
-                        }
-                    }
-                    None
+                            })
+                            .map(|c| (c.attributes.clone(), cf.constant_pool.clone())),
+                        _ => None,
+                    })
                 });
-                let anns = if let Some((attrs, cp)) = ann_src {
-                    self.parse_runtime_visible_annotations(&attrs, &cp)
-                } else {
-                    Vec::new()
+                let anns = match ann_src {
+                    Some((attrs, cp)) => self.parse_runtime_visible_annotations(&attrs, &cp, owner),
+                    None => Vec::new(),
                 };
                 Some(self.build_annotation_ref_array(anns))
             }
@@ -1961,14 +1165,6 @@ impl super::Vm {
                     .unwrap_or_default();
                 Some(JValue::Ref(Some(JObject::new_array("[C", chars))))
             }
-            ("java/lang/String", "getBytes") => {
-                let s = this
-                    .borrow()
-                    .java_string_to_string_lossy()
-                    .unwrap_or_default();
-                let bytes: Vec<JValue> = s.bytes().map(|b| JValue::Int(b as i32)).collect();
-                Some(JValue::Ref(Some(JObject::new_array("[B", bytes))))
-            }
             ("java/lang/String", "replace") => {
                 let s = this
                     .borrow()
@@ -2005,12 +1201,20 @@ impl super::Vm {
                     Some(JValue::Ref(Some(Rc::clone(this))))
                 }
             }
-            (c, "clone") if c == "java/lang/Object" || c.starts_with('[') => {
-                let src = this.borrow();
-                let mut fields = HashMap::new();
-                for (k, v) in &src.fields {
-                    fields.insert(k.clone(), v.clone());
+            (c, "clone") if _class_name == "java/lang/Object" || c.starts_with('[') => {
+                // Object.clone, reached for any object through super.clone():
+                // per its specification, only an instance of a class that
+                // implements Cloneable (arrays do) may be cloned.
+                if !c.starts_with('[') && !self.is_cloneable(this) {
+                    let exc = self.new_vm_exception_message(
+                        "java/lang/CloneNotSupportedException",
+                        c.replace('/', "."),
+                    );
+                    *self.pending_exception_mut() = Some(exc);
+                    return Some(JValue::Void);
                 }
+                let src = this.borrow();
+                let fields = src.fields.clone();
                 let native = match &src.native {
                     NativePayload::None => NativePayload::None,
                     NativePayload::JavaString(s) => NativePayload::JavaString(s.clone()),
@@ -2018,34 +1222,6 @@ impl super::Vm {
                     NativePayload::ByteArray(v) => NativePayload::ByteArray(v.clone()),
                     NativePayload::IntArray(v) => NativePayload::IntArray(v.clone()),
                     NativePayload::LongArray(v) => NativePayload::LongArray(v.clone()),
-                    NativePayload::PrintStream(is_err) => NativePayload::PrintStream(*is_err),
-                    NativePayload::ProcessPipeInputStream => NativePayload::ProcessPipeInputStream,
-                    NativePayload::Lambda(f) => NativePayload::Lambda(f.clone()),
-                    NativePayload::BytecodeLambda {
-                        sam_method,
-                        sam_desc,
-                        impl_class,
-                        impl_method,
-                        impl_desc,
-                        ref_kind,
-                        captured,
-                    } =>
-                        NativePayload::BytecodeLambda {
-                            sam_method: sam_method.clone(),
-                            sam_desc: sam_desc.clone(),
-                            impl_class: impl_class.clone(),
-                            impl_method: impl_method.clone(),
-                            impl_desc: impl_desc.clone(),
-                            ref_kind: *ref_kind,
-                            captured: captured.clone(),
-                        },
-                    NativePayload::RecordMethod { method, class_simple_name, component_names, getters } =>
-                        NativePayload::RecordMethod {
-                            method: method.clone(),
-                            class_simple_name: class_simple_name.clone(),
-                            component_names: component_names.clone(),
-                            getters: getters.clone(),
-                        },
                 };
                 let cloned = Rc::new(RefCell::new(crate::heap::JObject {
                     class_name: src.class_name.clone(),
@@ -2056,6 +1232,9 @@ impl super::Vm {
                 Some(JValue::Ref(Some(cloned)))
             }
             ("java/io/ProcessPipeInputStream", "read0") if _descriptor == "()I" => {
+                // A reader that finds no byte waits on this stream, which
+                // write_stdin and close_stdin notify.
+                self.system_stdin = Some(Rc::clone(this));
                 Some(JValue::Int(self.stdin_read_byte()))
             }
             ("java/io/ProcessPipeInputStream", "available0") if _descriptor == "()I" => {
@@ -2067,34 +1246,5 @@ impl super::Vm {
             }
             _ => None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::{JarEntryRef, Vm};
-    use crate::heap::{JObject, JValue};
-
-    #[test]
-    fn get_resource_as_stream_raises_runtime_exception_on_lazy_read_error() {
-        let mut vm = Vm::new();
-        vm.load_jar(include_bytes!("../../tests/test.jar")).expect("load test jar");
-        vm.pending_resources.insert(
-            "broken.txt".to_owned(),
-            JarEntryRef {
-                jar_id: 0,
-                entry_index: 999,
-                entry_name: "broken.txt".to_owned(),
-            },
-        );
-
-        let arg = JValue::Ref(Some(JObject::new_string("broken.txt")));
-        let classloader = JObject::new("java/lang/ClassLoader");
-        let result = vm.native_classloader(&classloader, "getResourceAsStream", &[arg]);
-
-        assert!(matches!(result, Some(JValue::Void)));
-        let err = vm.pending_exception_err().expect("pending exception");
-        assert!(err.contains("java/lang/RuntimeException"), "unexpected error: {err}");
-        assert!(err.contains("broken.txt"), "unexpected error: {err}");
     }
 }

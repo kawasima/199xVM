@@ -1,4 +1,3 @@
-use crate::class_file::ConstantPoolEntry;
 use crate::heap::{JObject, JValue, JRef};
 
 // ---------------------------------------------------------------------------
@@ -61,73 +60,6 @@ pub(super) fn read_i32(code: &[u8], pc: &mut usize) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Constant pool resolution
-// ---------------------------------------------------------------------------
-
-pub(super) fn resolve_class_name_ref<'a>(cp: &'a [ConstantPoolEntry], idx: u16) -> &'a str {
-    match &cp[idx as usize] {
-        ConstantPoolEntry::Class { name_index } => {
-            match &cp[*name_index as usize] {
-                ConstantPoolEntry::Utf8(s) => s.as_str(),
-                _ => "",
-            }
-        }
-        _ => "",
-    }
-}
-
-#[allow(dead_code)]
-pub(super) fn resolve_methodref(cp: &[ConstantPoolEntry], idx: u16) -> (String, String, String) {
-    let (class_name, name, desc) = resolve_methodref_ref(cp, idx);
-    (class_name.to_owned(), name.to_owned(), desc.to_owned())
-}
-
-pub(super) fn resolve_methodref_ref<'a>(cp: &'a [ConstantPoolEntry], idx: u16) -> (&'a str, &'a str, &'a str) {
-    let (class_idx, nat_idx) = match &cp[idx as usize] {
-        ConstantPoolEntry::Methodref { class_index, name_and_type_index }
-        | ConstantPoolEntry::InterfaceMethodref { class_index, name_and_type_index } => {
-            (*class_index, *name_and_type_index)
-        }
-        _ => return ("", "", ""),
-    };
-    let class_name = resolve_class_name_ref(cp, class_idx);
-    let (name, desc) = match &cp[nat_idx as usize] {
-        ConstantPoolEntry::NameAndType { name_index, descriptor_index } => {
-            let n = match &cp[*name_index as usize] { ConstantPoolEntry::Utf8(s) => s.as_str(), _ => "" };
-            let d = match &cp[*descriptor_index as usize] { ConstantPoolEntry::Utf8(s) => s.as_str(), _ => "" };
-            (n, d)
-        }
-        _ => ("", ""),
-    };
-    (class_name, name, desc)
-}
-
-#[allow(dead_code)]
-pub(super) fn resolve_fieldref(cp: &[ConstantPoolEntry], idx: u16) -> (String, String, String) {
-    let (a, b, c) = resolve_fieldref_ref(cp, idx);
-    (a.to_owned(), b.to_owned(), c.to_owned())
-}
-
-pub(super) fn resolve_fieldref_ref<'a>(cp: &'a [ConstantPoolEntry], idx: u16) -> (&'a str, &'a str, &'a str) {
-    let (class_idx, nat_idx) = match &cp[idx as usize] {
-        ConstantPoolEntry::Fieldref { class_index, name_and_type_index } => {
-            (*class_index, *name_and_type_index)
-        }
-        _ => return ("", "", ""),
-    };
-    let class_name = resolve_class_name_ref(cp, class_idx);
-    let (name, desc) = match &cp[nat_idx as usize] {
-        ConstantPoolEntry::NameAndType { name_index, descriptor_index } => {
-            let n = match &cp[*name_index as usize] { ConstantPoolEntry::Utf8(s) => s.as_str(), _ => "" };
-            let d = match &cp[*descriptor_index as usize] { ConstantPoolEntry::Utf8(s) => s.as_str(), _ => "" };
-            (n, d)
-        }
-        _ => ("", ""),
-    };
-    (class_name, name, desc)
-}
-
-// ---------------------------------------------------------------------------
 // Descriptor utilities
 // ---------------------------------------------------------------------------
 
@@ -140,88 +72,6 @@ pub(super) fn default_value_for_descriptor(desc: &str) -> JValue {
         Some(b'D') => JValue::Double(0.0),
         _ => JValue::Ref(None), // Object types default to null
     }
-}
-
-/// Extract a class name from a JVM field descriptor.
-pub(super) fn descriptor_to_class_name(desc: &str) -> Option<String> {
-    match desc.as_bytes().first()? {
-        b'L' => {
-            let inner = &desc[1..desc.len().checked_sub(1).unwrap_or(1)];
-            Some(inner.to_string())
-        }
-        b'[' => {
-            Some(desc.to_string())
-        }
-        _ => None,
-    }
-}
-
-/// Count the number of method arguments from a JVM method descriptor.
-pub(super) fn count_args(descriptor: &str) -> usize {
-    let mut count = 0usize;
-    let mut chars = descriptor.chars().peekable();
-    if chars.next() != Some('(') { return 0; }
-    loop {
-        match chars.peek().copied() {
-            Some(')') | None => break,
-            Some('L') => {
-                chars.next(); // consume 'L'
-                for c in chars.by_ref() { if c == ';' { break; } }
-                count += 1;
-            }
-            Some('[') => {
-                // Consume all leading '[' (multi-dimensional arrays)
-                while chars.peek() == Some(&'[') { chars.next(); }
-                // Consume the element type
-                if chars.peek() == Some(&'L') {
-                    chars.next(); // consume 'L'
-                    for c in chars.by_ref() { if c == ';' { break; } }
-                } else {
-                    chars.next(); // consume primitive type char
-                }
-                count += 1;
-            }
-            Some(_) => {
-                chars.next();
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
-/// Extract the first character of each argument type in a method descriptor.
-pub(super) fn arg_type_chars(descriptor: &str) -> Vec<char> {
-    let mut types = Vec::new();
-    let mut chars = descriptor.chars().peekable();
-    if chars.next() != Some('(') { return types; }
-    loop {
-        match chars.peek().copied() {
-            Some(')') | None => break,
-            Some('L') => {
-                chars.next(); // consume 'L'
-                for c in chars.by_ref() { if c == ';' { break; } }
-                types.push('L');
-            }
-            Some('[') => {
-                // Consume all leading '[' (multi-dimensional arrays)
-                while chars.peek() == Some(&'[') { chars.next(); }
-                // Consume the element type
-                if chars.peek() == Some(&'L') {
-                    chars.next(); // consume 'L'
-                    for c in chars.by_ref() { if c == ';' { break; } }
-                } else {
-                    chars.next(); // consume primitive type char
-                }
-                types.push('[');
-            }
-            Some(c) => {
-                chars.next();
-                types.push(c);
-            }
-        }
-    }
-    types
 }
 
 pub(super) fn method_return_descriptor(descriptor: &str) -> Option<&str> {
@@ -256,69 +106,7 @@ impl Vm {
         name.replace('.', "/")
     }
 
-    pub(super) fn descriptor_to_runtime_class_name(desc: &str) -> String {
-        match desc.as_bytes().first().copied() {
-            Some(b'B') => "byte".to_owned(),
-            Some(b'C') => "char".to_owned(),
-            Some(b'D') => "double".to_owned(),
-            Some(b'F') => "float".to_owned(),
-            Some(b'I') => "int".to_owned(),
-            Some(b'J') => "long".to_owned(),
-            Some(b'S') => "short".to_owned(),
-            Some(b'Z') => "boolean".to_owned(),
-            Some(b'V') => "void".to_owned(),
-            Some(b'L') => desc
-                .strip_prefix('L')
-                .and_then(|s| s.strip_suffix(';'))
-                .unwrap_or("java/lang/Object")
-                .to_owned(),
-            Some(b'[') => desc.to_owned(),
-            _ => "java/lang/Object".to_owned(),
-        }
-    }
-
-    pub(super) fn parse_method_descriptor(desc: &str) -> (Vec<String>, String) {
-        let mut params = Vec::new();
-        let bytes = desc.as_bytes();
-        let mut i = 0usize;
-        if bytes.get(i) != Some(&b'(') {
-            return (params, "void".to_owned());
-        }
-        i += 1;
-        while let Some(&b) = bytes.get(i) {
-            if b == b')' {
-                i += 1;
-                break;
-            }
-            let start = i;
-            while bytes.get(i) == Some(&b'[') {
-                i += 1;
-            }
-            match bytes.get(i).copied() {
-                Some(b'L') => {
-                    i += 1;
-                    while bytes.get(i) != Some(&b';') && i < bytes.len() {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1;
-                    }
-                }
-                Some(_) => i += 1,
-                None => break,
-            }
-            let token = &desc[start..i];
-            params.push(Self::descriptor_to_runtime_class_name(token));
-        }
-        let ret = if i <= desc.len() {
-            Self::descriptor_to_runtime_class_name(&desc[i..])
-        } else {
-            "void".to_owned()
-        };
-        (params, ret)
-    }
-
-    pub(super) fn parse_method_descriptor_tokens(desc: &str) -> (Vec<String>, String) {
+    pub(crate) fn parse_method_descriptor_tokens(desc: &str) -> (Vec<String>, String) {
         let mut params = Vec::new();
         let bytes = desc.as_bytes();
         let mut i = 0usize;
@@ -513,18 +301,5 @@ impl Vm {
             },
             _ => value,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_count_args() {
-        assert_eq!(count_args("()V"), 0);
-        assert_eq!(count_args("(I)V"), 1);
-        assert_eq!(count_args("(ILjava/lang/String;Z)V"), 3);
-        assert_eq!(count_args("(Ljava/lang/Object;Lnet/unit8/raoh/Path;)Lnet/unit8/raoh/Result;"), 2);
     }
 }

@@ -16,7 +16,7 @@ public class AccessControllerShimTest {
 
     public static String run() {
         String a = AccessController.doPrivileged((PrivilegedAction<String>) () -> "one");
-        AccessControlContext context = new AccessControlContext(null);
+        AccessControlContext context = AccessController.getContext();
         String b = AccessController.doPrivileged((PrivilegedAction<String>) () -> "two", context);
         Permission[] perms = new Permission[] { new NamedPermission("demo") };
         String c = AccessController.doPrivileged(

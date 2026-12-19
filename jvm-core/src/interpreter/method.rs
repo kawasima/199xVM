@@ -7,11 +7,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::class_file::{Attribute, BootstrapMethod, ConstantPoolEntry, ExceptionTableEntry};
+use crate::class_file::{Attribute, BootstrapMethod, ConstantPool, ExceptionTableEntry};
 use crate::heap::{JObject, JRef, JValue};
 
 use super::class_identity::ClassId;
-use super::cp_cache::CpCache;
 use super::frame::Frame;
 use super::trampoline::FrameInfo;
 use super::{MethodLookup, MethodLookupMode, Vm, ACC_ABSTRACT, ACC_PRIVATE, ACC_STATIC};
@@ -42,15 +41,18 @@ pub(crate) struct Method {
     pub returns_value: bool,
     /// The `Code` attribute; `None` for native and abstract methods.
     pub code: Option<MethodCode>,
-    pub cp: Rc<Vec<ConstantPoolEntry>>,
-    pub cache: CpCache,
+    /// The declaring class's constant pool, with what its entries resolved to.
+    pub cp: ConstantPool,
     pub bootstrap_methods: Rc<[BootstrapMethod]>,
     /// Set once the declaring class is initialized, so a cached invokestatic
     /// skips the check (see [`Vm::ensure_initialized`]).
     pub class_initialized: Cell<bool>,
+    /// The `invokedynamic` call sites of the code, by instruction offset.
+    pub call_sites: super::call_site::CallSites,
 }
 
 pub(crate) struct MethodCode {
+    pub max_stack: usize,
     pub max_locals: usize,
     pub bytes: Vec<u8>,
     pub exception_table: Vec<ExceptionTableEntry>,
@@ -140,14 +142,15 @@ impl Vm {
                     name: cp.utf8(m.name_index).to_owned(),
                     access_flags: m.access_flags,
                     code: m.code().map(|code| MethodCode {
+                        max_stack: code.max_stack as usize,
                         max_locals: code.max_locals as usize,
                         bytes: code.code.clone(),
                         exception_table: code.exception_table.clone(),
                     }),
-                    cp: Rc::clone(&cp.entries),
-                    cache: Rc::clone(&cp.cache),
+                    cp: cp.clone(),
                     bootstrap_methods: Rc::clone(&bootstrap_methods),
                     class_initialized: Cell::new(false),
+                    call_sites: Default::default(),
                 })
             })
             .collect();
@@ -168,17 +171,17 @@ impl Vm {
             .cloned()
     }
 
-    /// Method resolution from the class stored under `class_name`, for callers
-    /// that only know names: native code, lambdas and entry points.
+    /// Method resolution from the class an entry point names, loaded as the
+    /// system loader does: `Err` when the class cannot be loaded, `None`
+    /// when it has no such method.
     pub(super) fn find_method_by_name(
         &mut self,
         class_name: &str,
         name: &str,
         descriptor: &str,
-    ) -> Option<Rc<Method>> {
-        self.ensure_class_ready(class_name);
-        let class_id = self.class_id_for_name(class_name)?;
-        self.find_method_owner_by_class_id(class_id, name, descriptor)
+    ) -> Result<Option<Rc<Method>>, String> {
+        let class_id = self.entry_class_id(class_name)?;
+        Ok(self.find_method_owner_by_class_id(class_id, name, descriptor))
     }
 
     /// Method lookup step for signature polymorphic methods (JVMS 5.4.3.3): if
@@ -211,10 +214,10 @@ impl Vm {
             arg_slots,
             returns_value,
             code: None,
-            cp: Rc::clone(&declared.cp),
-            cache: Rc::clone(&declared.cache),
+            cp: declared.cp.clone(),
             bootstrap_methods: Rc::clone(&declared.bootstrap_methods),
             class_initialized: Cell::new(false),
+            call_sites: Default::default(),
         }))
     }
 
@@ -260,6 +263,16 @@ impl Vm {
         if resolved.is_private() || resolved.is_signature_polymorphic() {
             return Ok(Rc::clone(resolved));
         }
+        let key = (receiver_class_id, Rc::as_ptr(resolved));
+        if let Some((_, selected)) = self.selections.get(&key) {
+            return Ok(Rc::clone(selected));
+        }
+        let selected = self.select_uncached(receiver_class_id, resolved)?;
+        self.selections.insert(key, (Rc::clone(resolved), Rc::clone(&selected)));
+        Ok(selected)
+    }
+
+    fn select_uncached(&mut self, receiver_class_id: ClassId, resolved: &Rc<Method>) -> Result<Rc<Method>, String> {
         let mut start = receiver_class_id;
         loop {
             let lookup = self.lookup_method(start, &resolved.name, &resolved.descriptor, MethodLookupMode::Select);
@@ -298,20 +311,11 @@ impl Vm {
         }
     }
 
-    /// The class to select instance methods from for `obj`.
+    /// The class to select instance methods from for `obj`: its own class.
+    /// An array class has the methods of Object (JLS 10.7) through its
+    /// superclass.
     pub(super) fn receiver_class_id(&mut self, obj: &JRef) -> Option<ClassId> {
-        if let Some(class_id) = obj.borrow().class_id {
-            return Some(class_id);
-        }
-        let receiver = obj.borrow();
-        // Arrays have the methods of Object (JLS 10.7).
-        let class_name = if receiver.class_name.starts_with('[') {
-            "java/lang/Object"
-        } else {
-            receiver.class_name.as_str()
-        };
-        self.ensure_class_ready(class_name);
-        self.class_id_for_name(class_name)
+        self.object_class_id(obj)
     }
 
     /// Invoke `method`, which resolution or selection has already chosen:
@@ -370,7 +374,7 @@ impl Vm {
         args: Vec<JValue>,
         push_return: bool,
     ) -> FrameInfo {
-        let max_locals = method.code.as_ref().map_or(0, |code| code.max_locals);
+        let (max_stack, max_locals) = method.code.as_ref().map_or((0, 0), |code| (code.max_stack, code.max_locals));
         let first_arg_slot = usize::from(receiver.is_some());
         let mut locals = vec![JValue::Void; max_locals.max(first_arg_slot + method.arg_slots)];
         if let Some(this) = &receiver {
@@ -384,34 +388,34 @@ impl Vm {
         let synchronized_monitor = (method.access_flags & ACC_SYNCHRONIZED != 0).then(|| {
             let monitor = match &receiver {
                 Some(this) => Rc::clone(this),
-                None => self.class_object(method.class_name.clone()),
+                None => self.mirror(method.class_id),
             };
             self.monitor_enter(&monitor);
             monitor
         });
         FrameInfo {
             method,
-            frame: Frame { locals, stack: Vec::new(), pc: 0 },
+            frame: Frame { locals, stack: Vec::with_capacity(max_stack), pc: 0 },
             push_return,
-            concat_state: None,
             return_adapt: None,
             synchronized_monitor,
         }
     }
 
-    /// Initialize `class_name` unless `initialized` records that it already
-    /// is. The record is only set when no `<clinit>` is running: until then the
-    /// class may still fail and must then throw `NoClassDefFoundError`.
+    /// Initialize the class unless `initialized` records that it already
+    /// is. The record is only set once initialization has completed: a class
+    /// still being initialized may yet fail and must then throw
+    /// `NoClassDefFoundError`.
     pub(super) fn ensure_initialized(
         &mut self,
         initialized: &Cell<bool>,
-        class_name: &str,
+        class_id: ClassId,
     ) -> Result<(), String> {
         if initialized.get() {
             return Ok(());
         }
-        self.ensure_class_init(class_name)?;
-        if self.clinit_depth == 0 {
+        self.ensure_class_init(class_id)?;
+        if self.is_initialized(class_id) {
             initialized.set(true);
         }
         Ok(())
@@ -429,6 +433,8 @@ impl Vm {
 mod tests {
     use crate::class_file::parse;
     use crate::heap::JValue;
+    use std::rc::Rc;
+
     use crate::interpreter::{Vm, ACC_PRIVATE, ACC_PUBLIC, ACC_STATIC};
 
     /// `RedefineTarget.value()` with its `iconst_1; ireturn` turned into `iconst_2; ireturn`.
@@ -450,10 +456,10 @@ mod tests {
             .unwrap();
         value.access_flags = access_flags;
         let mut vm = Vm::new();
-        crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
-        vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap());
-        vm.load_class(sub);
-        vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap());
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap()).unwrap();
+        vm.load_class(sub).unwrap();
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap()).unwrap();
         vm.invoke_static("SelectCaller", "call", "()I", vec![]).unwrap()
     }
 
@@ -469,14 +475,88 @@ mod tests {
         let target = include_bytes!("../../../test-classes/RedefineTarget.class");
         let caller = include_bytes!("../../../test-classes/RedefineCaller.class");
         let mut vm = Vm::new();
-        crate::load_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
-        vm.load_class(parse(target).unwrap());
-        vm.load_class(parse(caller).unwrap());
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
+        vm.load_class(parse(target).unwrap()).unwrap();
+        vm.load_class(parse(caller).unwrap()).unwrap();
         let call = |vm: &mut Vm| vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap();
         assert!(matches!(call(&mut vm), JValue::Int(1)));
 
-        vm.load_class(parse(&redefined_target(target)).unwrap());
+        vm.load_class(parse(&redefined_target(target)).unwrap()).unwrap();
         assert!(matches!(call(&mut vm), JValue::Int(2)));
         assert!(matches!(vm.invoke_static("RedefineTarget", "value", "()I", vec![]).unwrap(), JValue::Int(2)));
+    }
+
+    #[test]
+    fn redefinition_keeps_the_methods_of_other_classes() {
+        let target = include_bytes!("../../../test-classes/RedefineTarget.class");
+        let caller = include_bytes!("../../../test-classes/RedefineCaller.class");
+        let mut vm = Vm::new();
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
+        vm.load_class(parse(target).unwrap()).unwrap();
+        vm.load_class(parse(caller).unwrap()).unwrap();
+        assert!(matches!(vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap(), JValue::Int(1)));
+        let caller_id = vm.entry_class_id("RedefineCaller").unwrap();
+        let call = vm.declared_method(caller_id, "call", "()I").unwrap();
+
+        vm.load_class(parse(&redefined_target(target)).unwrap()).unwrap();
+        // The caller's Method, and so the call sites it has linked, is the
+        // same object; what it resolved against the old target is not.
+        assert!(Rc::ptr_eq(&call, &vm.declared_method(caller_id, "call", "()I").unwrap()));
+        assert!(matches!(vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap(), JValue::Int(2)));
+    }
+
+    #[test]
+    fn redefinition_changes_only_method_bodies() {
+        let target = || parse(include_bytes!("../../../test-classes/RedefineTarget.class")).unwrap();
+        let mut vm = Vm::new();
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
+        vm.load_class(target()).unwrap();
+
+        let mut with_field = target();
+        let value = with_field.methods[0].clone();
+        with_field.fields.push(crate::class_file::FieldInfo {
+            access_flags: ACC_PRIVATE,
+            name_index: value.name_index,
+            descriptor_index: value.descriptor_index,
+            attributes: Vec::new(),
+        });
+        let error = vm.load_class(with_field).unwrap_err();
+        assert!(error.ends_with("class redefinition failed: attempted to change the schema (add/remove fields)"), "{error}");
+
+        let mut with_method = target();
+        // value()V beside value()I.
+        let mut added = with_method.methods.iter().find(|m| m.access_flags & ACC_STATIC != 0).unwrap().clone();
+        added.descriptor_index = with_method.methods.iter().find(|m| with_method.constant_pool.utf8(m.name_index) == "<init>").unwrap().descriptor_index;
+        with_method.methods.push(added.clone());
+        let error = vm.load_class(with_method).unwrap_err();
+        assert!(error.ends_with("class redefinition failed: attempted to add a method"), "{error}");
+
+        // A private static method may come and go, as HotSpot allows.
+        let mut with_private = target();
+        added.access_flags = ACC_PRIVATE | ACC_STATIC;
+        with_private.methods.push(added);
+        vm.load_class(with_private).unwrap();
+        assert!(matches!(vm.invoke_static("RedefineTarget", "value", "()I", vec![]).unwrap(), JValue::Int(1)));
+    }
+
+    #[test]
+    fn redefinition_keeps_the_class_hierarchy() {
+        let sub = || parse(include_bytes!("../../../test-classes/SelectSub.class")).unwrap();
+        let mut vm = Vm::new();
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap()).unwrap();
+        vm.load_class(sub()).unwrap();
+        vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap()).unwrap();
+        assert!(matches!(vm.invoke_static("SelectCaller", "call", "()I", vec![]).unwrap(), JValue::Int(2)));
+
+        // The same class file again is a redefinition that keeps the hierarchy.
+        vm.load_class(sub()).unwrap();
+        // One that adds an interface (here the class itself) is refused, and
+        // the class keeps its old bytes.
+        let mut changed = sub();
+        changed.interfaces.push(changed.this_class);
+        let error = vm.load_class(changed).unwrap_err();
+        assert!(error.starts_with("java/lang/UnsupportedOperationException"), "{error}");
+        assert!(matches!(vm.invoke_static("SelectCaller", "call", "()I", vec![]).unwrap(), JValue::Int(2)));
     }
 }

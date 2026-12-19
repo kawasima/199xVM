@@ -1,83 +1,34 @@
-use std::borrow::Cow;
 use std::rc::Rc;
-use crate::heap::{JavaStringValue, JObject, JValue, NativePayload};
-
-/// Returns true if `regex` ends with an unescaped `$` anchor.
-/// A `$` is escaped when preceded by an odd number of backslashes.
-fn ends_with_unescaped_dollar(regex: &str) -> bool {
-    if !regex.ends_with('$') {
-        return false;
-    }
-    let trailing_backslashes = regex
-        .chars()
-        .rev()
-        .skip(1)
-        .take_while(|&c| c == '\\')
-        .count();
-    trailing_backslashes % 2 == 0
-}
-
-/// Build the host regex source for Java's full-string `Matcher.matches()` semantics.
-///
-/// Always wraps the pattern with `^(?:...)$` to enforce full-string semantics.
-/// To avoid `^(?:^...$)$` (which breaks Rust's regex engine), a leading `^`
-/// and a trailing unescaped `$` are stripped before wrapping. This correctly
-/// handles alternations like `^foo$|bar$` — the stripped form `foo$|bar` is
-/// re-anchored as `^(?:foo$|bar)$`, so `"xxbar"` no longer matches.
-pub(super) fn regex_full_match_source(regex: &str) -> String {
-    let stripped_start = regex.strip_prefix('^').unwrap_or(regex);
-    let stripped = if ends_with_unescaped_dollar(stripped_start) {
-        &stripped_start[..stripped_start.len() - 1]
-    } else {
-        stripped_start
-    };
-    format!("^(?:{stripped})$")
-}
-
-/// Encode a Java UTF-16 string into a Rust `String` suitable for the regex crate.
-///
-/// Valid surrogate pairs are materialized as their scalar value so regex
-/// operators like `.` still see a single Unicode character. Lone surrogates are
-/// mapped into the BMP private-use area so they survive round-trips without
-/// collapsing to an empty string or U+FFFD.
-pub(super) fn regex_encode_java_string(value: &JavaStringValue) -> Cow<'_, str> {
-    if let Some(utf8) = value.as_str() {
-        return Cow::Borrowed(utf8);
-    }
-    let mut out = String::new();
-    for decoded in std::char::decode_utf16(value.utf16().iter().copied()) {
-        match decoded {
-            Ok(ch) => out.push(ch),
-            Err(err) => {
-                let encoded = 0xE000 + (u32::from(err.unpaired_surrogate()) - 0xD800);
-                out.push(char::from_u32(encoded).expect("valid encoded code point"));
-            }
-        }
-    }
-    Cow::Owned(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::regex_encode_java_string;
-    use crate::heap::JavaStringValue;
-
-    #[test]
-    fn regex_encode_java_string_keeps_supplementary_scalars() {
-        let value = JavaStringValue::from_utf16(vec![0xD83D, 0xDE00]);
-        let encoded = regex_encode_java_string(&value);
-        assert_eq!(encoded.as_ref(), "😀");
-    }
-
-    #[test]
-    fn regex_encode_java_string_maps_unpaired_surrogates_to_private_use() {
-        let value = JavaStringValue::from_utf16(vec![0xD83D]);
-        let encoded = regex_encode_java_string(&value);
-        assert_eq!(encoded.chars().collect::<Vec<_>>(), vec!['\u{E03D}']);
-    }
-}
+use crate::heap::{JObject, JValue, NativePayload};
 
 impl super::Vm {
+    /// `Array.newInstance`: an array of `dims.len()` dimensions whose
+    /// innermost component type is the class `component` stands for.
+    fn new_reflective_array(&mut self, component: Option<&JValue>, dims: &[i32]) -> JValue {
+        let Some(component) = component.and_then(|c| c.as_ref()).and_then(|c| self.class_id_from_class_object(c)) else {
+            self.throw_null_pointer("componentType");
+            return JValue::Void;
+        };
+        let is_void = self.class_record(component).is_some_and(|r| r.internal_name == "void");
+        if dims.is_empty() || dims.len() > 255 || is_void {
+            let _ = self.vm_error("java/lang/IllegalArgumentException", "bad array type or dimensions".to_owned());
+            return JValue::Void;
+        }
+        if let Some(&negative) = dims.iter().find(|&&n| n < 0) {
+            let _ = self.vm_error("java/lang/NegativeArraySizeException", negative.to_string());
+            return JValue::Void;
+        }
+        let mut class_id = component;
+        for _ in dims {
+            class_id = self.array_class_of(class_id);
+        }
+        let sizes: Vec<usize> = dims.iter().map(|&n| n as usize).collect();
+        match self.create_multi_array(class_id, &sizes) {
+            Ok(array) => JValue::Ref(Some(array)),
+            Err(_) => JValue::Void,
+        }
+    }
+
     pub(super) fn native_static(
         &mut self,
         _class_name: &str,
@@ -86,85 +37,6 @@ impl super::Vm {
         _args: &[JValue],
     ) -> Option<JValue> {
         match (_class_name, _method_name, _descriptor) {
-            ("java/util/regex/Pattern", "compile", "(Ljava/lang/String;)Ljava/util/regex/Pattern;") => {
-                let regex_ref = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .cloned()
-                    .unwrap_or_else(|| self.intern_string(""));
-                let p = JObject::new("java/util/regex/Pattern");
-                p.borrow_mut()
-                    .fields
-                    .insert("__regex".to_owned(), JValue::Ref(Some(regex_ref)));
-                p.borrow_mut().fields.insert("__flags".to_owned(), JValue::Int(0));
-                Some(JValue::Ref(Some(p)))
-            }
-            ("java/util/regex/Pattern", "compile", "(Ljava/lang/String;I)Ljava/util/regex/Pattern;") => {
-                let regex_ref = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .cloned()
-                    .unwrap_or_else(|| self.intern_string(""));
-                let flags = _args.get(1).map(|v| v.as_int()).unwrap_or(0);
-                let p = JObject::new("java/util/regex/Pattern");
-                p.borrow_mut()
-                    .fields
-                    .insert("__regex".to_owned(), JValue::Ref(Some(regex_ref)));
-                p.borrow_mut().fields.insert("__flags".to_owned(), JValue::Int(flags));
-                Some(JValue::Ref(Some(p)))
-            }
-            ("java/util/regex/Pattern", "matches", "(Ljava/lang/String;Ljava/lang/CharSequence;)Z") => {
-                let regex = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| r.borrow().as_java_string_value().cloned())
-                    .map(|s| regex_encode_java_string(&s).into_owned())
-                    .unwrap_or_default();
-                let input = _args
-                    .get(1)
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| r.borrow().as_java_string_value().cloned())
-                    .map(|s| regex_encode_java_string(&s).into_owned())
-                    .unwrap_or_default();
-                let ok = if regex == ".*" {
-                    true
-                } else {
-                    let anchored = regex_full_match_source(&regex);
-                    self.compile_regex_cached(&anchored, 0)
-                        .map(|re| re.is_match(&input))
-                        .unwrap_or_else(|| {
-                            eprintln!("Unsupported regex pattern '{regex}'");
-                            false
-                        })
-                };
-                Some(JValue::Int(if ok { 1 } else { 0 }))
-            }
-            ("java/util/regex/Matcher", "nativeMatches", "(Ljava/lang/String;Ljava/lang/String;)Z") => {
-                let regex = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| r.borrow().as_java_string_value().cloned())
-                    .map(|s| regex_encode_java_string(&s).into_owned())
-                    .unwrap_or_default();
-                let input = _args
-                    .get(1)
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| r.borrow().as_java_string_value().cloned())
-                    .map(|s| regex_encode_java_string(&s).into_owned())
-                    .unwrap_or_default();
-                let ok = if regex == ".*" {
-                    true
-                } else {
-                    let anchored = regex_full_match_source(&regex);
-                    self.compile_regex_cached(&anchored, 0)
-                        .map(|re| re.is_match(&input))
-                        .unwrap_or_else(|| {
-                            eprintln!("Unsupported regex pattern '{regex}'");
-                            false
-                        })
-                };
-                Some(JValue::Int(if ok { 1 } else { 0 }))
-            }
             ("java/util/Arrays", "hashCode", "([Ljava/lang/Object;)I") => {
                 let Some(arr_ref) = _args.first().and_then(|v| v.as_ref()).cloned() else {
                     return Some(JValue::Int(0));
@@ -326,47 +198,15 @@ impl super::Vm {
                         return Some(JValue::Void);
                     }
                 };
-                Some(JValue::Ref(Some(self.class_object(name))))
-            }
-            ("java/lang/Class", "forName0", "(Ljava/lang/String;)Ljava/lang/Class;") => {
-                let runtime_name = match _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| r.borrow().as_java_string().map(|s| s.to_owned()))
-                {
-                    Some(n) => n,
-                    None => {
-                        self.throw_null_pointer("Class.forName: className is null");
-                        return Some(JValue::Void);
-                    }
-                };
-                let internal = Self::class_internal_name_from_runtime_name(&runtime_name);
-                // Primitive class names are VM-defined synthetic Class objects.
-                if matches!(
-                    internal.as_str(),
+                if !matches!(
+                    name.as_str(),
                     "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double" | "void"
                 ) {
-                    return Some(JValue::Ref(Some(self.class_object(internal))));
+                    let _ = self.vm_error("java/lang/IllegalArgumentException", name);
+                    return Some(JValue::Void);
                 }
-                // Array descriptors (e.g. "[I", "[Ljava/lang/String;") are synthetic types
-                // not backed by a ClassFile entry — return a class object directly.
-                if internal.starts_with('[') {
-                    return Some(JValue::Ref(Some(self.class_object(internal))));
-                }
-                self.ensure_class_ready(&internal);
-                match self.classes.get(&internal) {
-                    Some(super::LazyClass::Ready(_)) => {}
-                    Some(super::LazyClass::ParseError(msg)) => {
-                        let msg = msg.clone();
-                        self.throw_class_format_error(&msg);
-                        return Some(JValue::Void);
-                    }
-                    _ => {
-                        self.throw_class_not_found(&runtime_name);
-                        return Some(JValue::Void);
-                    }
-                }
-                Some(JValue::Ref(Some(self.class_object(internal))))
+                let class_id = self.primitive_class(&name);
+                Some(JValue::Ref(Some(self.mirror(class_id))))
             }
             ("java/lang/Class", "forName1", "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;") => {
                 let runtime_name = match _args
@@ -382,30 +222,140 @@ impl super::Vm {
                 };
                 let initialize = _args.get(1).map(|v| v.as_int() != 0).unwrap_or(true);
                 let internal = Self::class_internal_name_from_runtime_name(&runtime_name);
-                self.ensure_class_ready(&internal);
-                match self.classes.get(&internal) {
-                    Some(super::LazyClass::Ready(_)) => {}
-                    Some(super::LazyClass::ParseError(msg)) => {
-                        let msg = msg.clone();
-                        self.throw_class_format_error(&msg);
-                        return Some(JValue::Void);
-                    }
-                    _ => {
-                        return Some(JValue::Ref(None)); // not found — caller checks null
+                // The class is loaded as if `loader` initiated it; an array
+                // class through its component type. A null loader is the
+                // bootstrap loader, which has no loader object: it finds the
+                // classes the VM itself defined without calling back into
+                // ClassLoader.loadClass, which delegates here.
+                let initiating_loader = match _args.get(2).and_then(|v| v.as_ref()) {
+                    Some(loader) => self.loader_id_for_classloader(loader),
+                    None => super::LoaderId::BOOTSTRAP,
+                };
+                let class_id = match self.load_class_initiated_by(initiating_loader, &internal) {
+                    Ok(Some(class_id)) => class_id,
+                    Ok(None) => return Some(JValue::Ref(None)), // not found — caller throws
+                    Err(_) => return Some(JValue::Void),
+                };
+                if initialize && self.ensure_class_init(class_id).is_err() {
+                    return Some(JValue::Void);
+                }
+                Some(JValue::Ref(Some(self.mirror(class_id))))
+            }
+            // CRC32's natives, zlib's crc32 in the JDK. CRC32 checks the
+            // bounds before it calls updateBytes0.
+            ("java/util/zip/CRC32", "update", "(II)I") => {
+                let mut hasher = crc32fast::Hasher::new_with_initial(_args[0].as_int() as u32);
+                hasher.update(&[_args[1].as_int() as u8]);
+                Some(JValue::Int(hasher.finalize() as i32))
+            }
+            ("java/util/zip/CRC32", "updateBytes0", "(I[BII)I") => {
+                let mut hasher = crc32fast::Hasher::new_with_initial(_args[0].as_int() as u32);
+                let (off, len) = (_args[2].as_int() as usize, _args[3].as_int() as usize);
+                if let Some(array) = _args[1].as_ref() {
+                    match &array.borrow().native {
+                        NativePayload::ByteArray(bytes) => hasher.update(&bytes[off..off + len]),
+                        NativePayload::Array(values) => {
+                            let bytes: Vec<u8> = values[off..off + len].iter().map(|v| v.as_int() as u8).collect();
+                            hasher.update(&bytes);
+                        }
+                        _ => {}
                     }
                 }
-                if initialize {
-                    if self.ensure_class_init(&internal).is_err() {
-                        return Some(JValue::Void);
-                    }
+                Some(JValue::Int(hasher.finalize() as i32))
+            }
+            ("java/io/FileOutputStream", "writeBytes", "([BIIZ)V") => {
+                // FileOutputStream checks the bounds and the descriptor.
+                let off = _args.get(1).map_or(0, JValue::as_int) as usize;
+                let len = _args.get(2).map_or(0, JValue::as_int) as usize;
+                let is_err = _args.get(3).map_or(0, JValue::as_int) != 0;
+                let bytes: Vec<u8> = match _args.first().and_then(JValue::as_ref) {
+                    Some(array) => match &array.borrow().native {
+                        NativePayload::ByteArray(bytes) => bytes[off..off + len].to_vec(),
+                        NativePayload::Array(values) => values[off..off + len].iter().map(|v| v.as_int() as u8).collect(),
+                        _ => Vec::new(),
+                    },
+                    None => Vec::new(),
+                };
+                self.write_printstream_bytes(is_err, &bytes);
+                Some(JValue::Void)
+            }
+            ("java/io/FileOutputStream", "flush0", "(Z)V") => {
+                let is_err = _args.first().map_or(0, JValue::as_int) != 0;
+                if matches!(if is_err { self.stderr_mode } else { self.stdout_mode }, super::StdioMode::Inherit) {
+                    self.flush_printstreams();
                 }
-                Some(JValue::Ref(Some(self.class_object(internal))))
+                Some(JValue::Void)
+            }
+            ("java/lang/System", name @ ("setIn0" | "setOut0" | "setErr0"), _) => {
+                let field = match name {
+                    "setIn0" => "in",
+                    "setOut0" => "out",
+                    _ => "err",
+                };
+                match self.core_class_id("java/lang/System") {
+                    Ok(system) => {
+                        self.set_static_field(system, field, _args.first().cloned().unwrap_or(JValue::Ref(None)));
+                        Some(JValue::Void)
+                    }
+                    Err(_) => Some(JValue::Void),
+                }
             }
             ("java/lang/ClassLoader", "getSystemClassLoader", "()Ljava/lang/ClassLoader;") => {
-                let cl = self.get_or_create_system_classloader();
-                Some(JValue::Ref(Some(cl)))
+                match self.system_class_loader() {
+                    Ok(loader) => Some(JValue::Ref(Some(loader))),
+                    Err(_) => Some(JValue::Void),
+                }
             }
-            ("java/lang/Double", "doubleToLongBits", "(D)J") | ("java/lang/Double", "doubleToRawLongBits", "(D)J") => {
+            ("jdk/internal/loader/VmClassPath", "jarsWith", "(Ljava/lang/String;Ljava/lang/String;)[I") => {
+                let (Some(loader), Some(name)) = (string_arg(_args, 0), string_arg(_args, 1)) else {
+                    self.throw_null_pointer("name");
+                    return Some(JValue::Void);
+                };
+                let jars = super::builtin_loader_named(&loader)
+                    .map(|loader| self.find_resources(loader, &name))
+                    .unwrap_or_default();
+                let class_id = self.primitive_array_class('I');
+                let elements = jars.into_iter().map(|jar| JValue::Int(jar as i32)).collect();
+                Some(self.new_array_for_class_id(class_id, elements).map_or(JValue::Void, |a| JValue::Ref(Some(a))))
+            }
+            ("sun/net/www/protocol/resource/ResourceURLConnection", "attributes", "(Ljava/lang/String;ILjava/lang/String;)[J") => {
+                let Some((loader, jar, name)) = resource_args(_args) else {
+                    self.throw_null_pointer("name");
+                    return Some(JValue::Void);
+                };
+                let attributes = super::builtin_loader_named(&loader)
+                    .zip(usize::try_from(jar).ok())
+                    .and_then(|(loader, jar)| self.resource_attributes(loader, jar, &name));
+                let Some((size, last_modified)) = attributes else {
+                    return Some(JValue::Ref(None));
+                };
+                let class_id = self.primitive_array_class('J');
+                let elements = vec![JValue::Long(size as i64), JValue::Long(last_modified)];
+                Some(self.new_array_for_class_id(class_id, elements).map_or(JValue::Void, |a| JValue::Ref(Some(a))))
+            }
+            ("sun/net/www/protocol/resource/ResourceURLConnection", "read", "(Ljava/lang/String;ILjava/lang/String;)[B") => {
+                let Some((loader, jar, name)) = resource_args(_args) else {
+                    self.throw_null_pointer("name");
+                    return Some(JValue::Void);
+                };
+                let bytes = match super::builtin_loader_named(&loader).zip(usize::try_from(jar).ok()) {
+                    Some((loader, jar)) => self.read_resource(loader, jar, &name),
+                    None => Ok(None),
+                };
+                match bytes {
+                    Ok(Some(bytes)) => {
+                        let class_id = self.primitive_array_class('B');
+                        let elements = bytes.into_iter().map(|b| JValue::Int(i32::from(b as i8))).collect();
+                        Some(self.new_array_for_class_id(class_id, elements).map_or(JValue::Void, |a| JValue::Ref(Some(a))))
+                    }
+                    Ok(None) => Some(JValue::Ref(None)),
+                    Err(err) => {
+                        let _ = self.vm_error("java/io/IOException", err);
+                        Some(JValue::Void)
+                    }
+                }
+            }
+            ("java/lang/Double", "doubleToRawLongBits", "(D)J") => {
                 let d = _args.first().map(|v| v.as_double()).unwrap_or(0.0);
                 Some(JValue::Long(d.to_bits() as i64))
             }
@@ -413,7 +363,7 @@ impl super::Vm {
                 let l = _args.first().map(|v| v.as_long()).unwrap_or(0);
                 Some(JValue::Double(f64::from_bits(l as u64)))
             }
-            ("java/lang/Float", "floatToRawIntBits", "(F)I") | ("java/lang/Float", "floatToIntBits", "(F)I") => {
+            ("java/lang/Float", "floatToRawIntBits", "(F)I") => {
                 let f = _args.first().map(|v| v.as_float()).unwrap_or(0.0);
                 Some(JValue::Int(f.to_bits() as i32))
             }
@@ -463,6 +413,14 @@ impl super::Vm {
                         ("java.class.path", ""),
                         ("user.dir", "/"),
                         ("user.home", "/"),
+                        ("user.name", "user"),
+                        ("java.home", "/"),
+                        ("java.io.tmpdir", "/tmp"),
+                        ("native.encoding", "UTF-8"),
+                        ("sun.jnu.encoding", "UTF-8"),
+                        // The host environment the VM reports: an en_US locale.
+                        ("user.language", "en"),
+                        ("user.country", "US"),
                     ];
                     for (key, val) in sys_props {
                         let k = self.intern_string(key);
@@ -564,72 +522,22 @@ impl super::Vm {
                 Some(JValue::Void)
             }
             ("java/lang/reflect/Array", "newInstance", "(Ljava/lang/Class;I)Ljava/lang/Object;") => {
-                let component = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|c| self.class_internal_name_from_obj(c))
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let len = _args.get(1).map(|v| v.as_int().max(0) as usize).unwrap_or(0);
-                let arr = match component.as_str() {
-                    "boolean" => JObject::new_array("[Z", vec![JValue::Int(0); len]),
-                    "byte" => JObject::new_array("[B", vec![JValue::Int(0); len]),
-                    "char" => JObject::new_array("[C", vec![JValue::Int(0); len]),
-                    "short" => JObject::new_array("[S", vec![JValue::Int(0); len]),
-                    "int" => JObject::new_array("[I", vec![JValue::Int(0); len]),
-                    "long" => JObject::new_array("[J", vec![JValue::Long(0); len]),
-                    "float" => JObject::new_array("[F", vec![JValue::Float(0.0); len]),
-                    "double" => JObject::new_array("[D", vec![JValue::Double(0.0); len]),
-                    _ if component.starts_with('[') => {
-                        JObject::new_array(format!("[{component}"), vec![JValue::Ref(None); len])
-                    }
-                    _ => JObject::new_array(format!("[L{component};"), vec![JValue::Ref(None); len]),
-                };
-                Some(JValue::Ref(Some(arr)))
+                let len = _args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                Some(self.new_reflective_array(_args.first(), &[len]))
             }
             ("java/lang/reflect/Array", "newInstance", "(Ljava/lang/Class;[I)Ljava/lang/Object;") => {
-                let component_class = _args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .cloned();
-                let defining_loader = component_class
-                    .as_ref()
-                    .and_then(|c| self.class_id_from_class_object(c))
-                    .and_then(|class_id| self.class_record(class_id).map(|record| record.defining_loader))
-                    .unwrap_or(super::class_identity::LoaderId::BOOTSTRAP);
-                let component = component_class
-                    .as_ref()
-                    .and_then(|c| self.class_internal_name_from_obj(c))
-                    .unwrap_or_else(|| "java/lang/Object".to_owned());
-                let dims = _args
-                    .get(1)
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| match &r.borrow().native {
-                        NativePayload::Array(v) => Some(v.iter().map(|x| x.as_int().max(0) as usize).collect::<Vec<_>>()),
-                        NativePayload::IntArray(v) => Some(v.iter().map(|x| (*x).max(0) as usize).collect::<Vec<_>>()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                if dims.is_empty() {
-                    return Some(JValue::Ref(None));
-                }
-                let base_desc = match component.as_str() {
-                    "boolean" => "Z".to_owned(),
-                    "byte" => "B".to_owned(),
-                    "char" => "C".to_owned(),
-                    "short" => "S".to_owned(),
-                    "int" => "I".to_owned(),
-                    "long" => "J".to_owned(),
-                    "float" => "F".to_owned(),
-                    "double" => "D".to_owned(),
-                    _ if component.starts_with('[') => component,
-                    _ => format!("L{component};"),
+                let dims = match _args.get(1).and_then(|v| v.as_ref()) {
+                    Some(dims) => match &dims.borrow().native {
+                        NativePayload::Array(v) => v.iter().map(|x| x.as_int()).collect::<Vec<_>>(),
+                        NativePayload::IntArray(v) => v.clone(),
+                        _ => Vec::new(),
+                    },
+                    None => {
+                        self.throw_null_pointer("dimensions");
+                        return Some(JValue::Void);
+                    }
                 };
-                let desc = format!("{}{}", "[".repeat(dims.len()), base_desc);
-                Some(JValue::Ref(Some(self.create_multi_array_for_descriptor(
-                    &desc,
-                    defining_loader,
-                    &dims,
-                ))))
+                Some(self.new_reflective_array(_args.first(), &dims))
             }
             ("java/lang/reflect/Array", "getLength", "(Ljava/lang/Object;)I") => {
                 let len = _args
@@ -696,8 +604,25 @@ impl super::Vm {
             }
             // ----- java.lang.Thread -----
             ("java/lang/Thread", "currentThread", "()Ljava/lang/Thread;") => {
-                let obj = self.current_thread_object();
-                Some(JValue::Ref(Some(obj)))
+                match self.current_thread_object() {
+                    Ok(obj) => Some(JValue::Ref(Some(obj))),
+                    Err(_) => Some(JValue::Void),
+                }
+            }
+            ("java/lang/Thread", "holdsLock", "(Ljava/lang/Object;)Z") => {
+                match _args.first().and_then(|v| v.as_ref()) {
+                    Some(obj) => Some(JValue::Int(self.holds_lock(obj) as i32)),
+                    None => {
+                        self.throw_null_pointer("holdsLock: obj is null");
+                        Some(JValue::Int(0))
+                    }
+                }
+            }
+            ("java/lang/Thread", "getThreads", "()[Ljava/lang/Thread;") => {
+                match self.live_thread_objects() {
+                    Ok(threads) => Some(JValue::Ref(Some(JObject::new_array("[Ljava/lang/Thread;", threads)))),
+                    Err(_) => Some(JValue::Void),
+                }
             }
             ("java/lang/Thread", "yield", "()V") => {
                 // Cooperative yield — force immediate context switch by
@@ -727,28 +652,6 @@ impl super::Vm {
                 use super::ThreadState;
                 self.scheduler.current_thread_mut().state = ThreadState::Sleeping;
                 Some(JValue::Void)
-            }
-            ("java/lang/Double", "toString", "(D)Ljava/lang/String;") => {
-                let d = _args[0].as_double();
-                let s = if d == d.floor() && d.is_finite() && d.abs() < 1e15 {
-                    format!("{:.1}", d)
-                } else {
-                    format!("{}", d)
-                };
-                Some(JValue::Ref(Some(self.intern_string(s))))
-            }
-            ("java/lang/Float", "toString", "(F)Ljava/lang/String;") => {
-                let f = match &_args[0] {
-                    JValue::Float(v) => *v,
-                    JValue::Int(v) => f32::from_bits(*v as u32),
-                    other => panic!("Expected Float, got {other:?}"),
-                };
-                let s = if f == f.floor() && f.is_finite() && f.abs() < 1e7 {
-                    format!("{:.1}", f)
-                } else {
-                    format!("{}", f)
-                };
-                Some(JValue::Ref(Some(self.intern_string(s))))
             }
             // ── java.lang.StrictMath ──────────────────────────────────
             ("java/lang/StrictMath", "sin", "(D)D") => {
@@ -852,4 +755,16 @@ impl super::Vm {
             _ => None,
         }
     }
+}
+
+/// The string argument `index` of a native, `None` when it is null.
+fn string_arg(args: &[JValue], index: usize) -> Option<String> {
+    args.get(index)?.as_ref()?.borrow().java_string_to_string_lossy()
+}
+
+/// The arguments `(String loader, int jar, String name)` that name a
+/// resource of a built-in class loader in the natives of
+/// `ResourceURLConnection`.
+fn resource_args(args: &[JValue]) -> Option<(String, i32, String)> {
+    Some((string_arg(args, 0)?, args.get(1)?.as_int(), string_arg(args, 2)?))
 }

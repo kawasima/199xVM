@@ -74,6 +74,11 @@ import static java.time.temporal.ChronoField.MONTH_OF_YEAR;
 import static java.time.temporal.ChronoField.PROLEPTIC_MONTH;
 import static java.time.temporal.ChronoField.YEAR;
 
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.time.chrono.ChronoLocalDate;
 import java.time.chrono.IsoEra;
@@ -98,6 +103,7 @@ import java.util.Objects;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
+import jdk.internal.util.DateTimeHelper;
 
 /**
  * A date without a time-zone in the ISO-8601 calendar system,
@@ -155,6 +161,8 @@ public final class LocalDate
     /**
      * Serialization version.
      */
+    @java.io.Serial
+    private static final long serialVersionUID = 2942565459149668126L;
     /**
      * The number of days in a 400 year cycle.
      */
@@ -1246,7 +1254,7 @@ public final class LocalDate
                 default -> throw new UnsupportedTemporalTypeException("Unsupported unit: " + unit);
             };
         }
-        return (LocalDate) unit.addTo(this, amountToAdd);
+        return unit.addTo(this, amountToAdd);
     }
 
     //-----------------------------------------------------------------------
@@ -1709,8 +1717,7 @@ public final class LocalDate
         if (end < start) {
             throw new IllegalArgumentException(endExclusive + " < " + this);
         }
-        long count = end - start;
-        return java.util.stream.Stream.iterate(ofEpochDay(start), d -> d.plusDays(1)).limit(count);
+        return LongStream.range(start, end).mapToObj(LocalDate::ofEpochDay);
     }
 
     /**
@@ -1752,9 +1759,8 @@ public final class LocalDate
         }
         if (months == 0) {
             long steps = (until - sign) / days; // non-negative
-            final long fDays = days;
-            return java.util.stream.Stream.iterate(ofEpochDay(start),
-                    d -> ofEpochDay(d.toEpochDay() + fDays)).limit(steps + 1);
+            return LongStream.rangeClosed(0, steps).mapToObj(
+                    n -> LocalDate.ofEpochDay(start + n * days));
         }
         // 48699/1600 = 365.2425/12, no overflow, non-negative result
         long steps = until * 1600 / (months * 48699 + days * 1600) + 1;
@@ -1773,12 +1779,8 @@ public final class LocalDate
                 steps--;
             }
         }
-        final long fSteps = steps;
-        final long fMonths = months;
-        final long fDays2 = days;
-        final LocalDate self = this;
-        return java.util.stream.Stream.iterate(0L, n -> n + 1).limit(fSteps + 1)
-                .map(n -> self.plusMonths(fMonths * n).plusDays(fDays2 * n));
+        return LongStream.rangeClosed(0, steps).mapToObj(
+                n -> this.plusMonths(months * n).plusDays(days * n));
     }
 
     /**
@@ -2143,30 +2145,52 @@ public final class LocalDate
      */
     @Override
     public String toString() {
-        int yearValue = year;
-        int monthValue = month;
-        int dayValue = day;
-        int absYear = Math.abs(yearValue);
         var buf = new StringBuilder(10);
-        if (absYear < 1000) {
-            if (yearValue < 0) {
-                buf.append(yearValue - 10000).deleteCharAt(1);
-            } else {
-                buf.append(yearValue + 10000).deleteCharAt(0);
-            }
-        } else {
-            if (yearValue > 9999) {
-                buf.append('+');
-            }
-            buf.append(yearValue);
-        }
-        return buf.append(monthValue < 10 ? "-0" : "-")
-            .append(monthValue)
-            .append(dayValue < 10 ? "-0" : "-")
-            .append(dayValue)
-            .toString();
+        DateTimeHelper.formatTo(buf, this);
+        return buf.toString();
     }
 
     //-----------------------------------------------------------------------
+    /**
+     * Writes the object using a
+     * <a href="{@docRoot}/serialized-form.html#java.time.Ser">dedicated serialized form</a>.
+     * @serialData
+     * <pre>
+     *  out.writeByte(3);  // identifies a LocalDate
+     *  out.writeInt(year);
+     *  out.writeByte(month);
+     *  out.writeByte(day);
+     * </pre>
+     *
+     * @return the instance of {@code Ser}, not null
+     */
+    @java.io.Serial
+    private Object writeReplace() {
+        return new Ser(Ser.LOCAL_DATE_TYPE, this);
+    }
+
+    /**
+     * Defend against malicious streams.
+     *
+     * @param s the stream to read
+     * @throws InvalidObjectException always
+     */
+    @java.io.Serial
+    private void readObject(ObjectInputStream s) throws InvalidObjectException {
+        throw new InvalidObjectException("Deserialization via serialization delegate");
+    }
+
+    void writeExternal(DataOutput out) throws IOException {
+        out.writeInt(year);
+        out.writeByte(month);
+        out.writeByte(day);
+    }
+
+    static LocalDate readExternal(DataInput in) throws IOException {
+        int year = in.readInt();
+        int month = in.readByte();
+        int dayOfMonth = in.readByte();
+        return LocalDate.of(year, month, dayOfMonth);
+    }
 
 }

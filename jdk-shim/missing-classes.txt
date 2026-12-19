@@ -1,0 +1,110 @@
+# Classes that classes of the JDK shim refer to but the shim does not define.
+# Code that reaches one of them fails with NoClassDefFoundError.
+# `shim_refers_only_to_defined_classes` (jvm-core/src/shim_closure.rs) fails
+# when a new one appears, and when one listed here gets defined, so that this
+# list only shrinks.
+
+# Bootstrap methods the VM links itself (call_site.rs), never loaded.
+java/lang/invoke/LambdaMetafactory
+java/lang/invoke/StringConcatFactory
+java/lang/runtime/ObjectMethods
+java/lang/runtime/SwitchBootstraps
+
+# Not yet in the shim.
+java/io/DeleteOnExitHook
+java/io/ObjectInputStream
+java/io/ObjectInputStream$GetField
+java/io/ObjectOutputStream
+java/io/ObjectOutputStream$PutField
+java/io/PipedOutputStream
+java/lang/CharacterName
+java/lang/ProcessEnvironment
+java/lang/invoke/SerializedLambda
+java/net/InetSocketAddress
+java/nio/file/FileSystem
+java/nio/file/FileSystems
+java/security/MessageDigest
+java/security/NoSuchAlgorithmException
+java/security/Permissions
+java/security/Policy
+java/text/AttributedString
+java/util/ArrayPrefixHelpers
+java/util/ArrayPrefixHelpers$CumulateTask
+java/util/ArrayPrefixHelpers$DoubleCumulateTask
+java/util/ArrayPrefixHelpers$IntCumulateTask
+java/util/ArrayPrefixHelpers$LongCumulateTask
+java/util/ArraysParallelSortHelpers
+java/util/ArraysParallelSortHelpers$FJObject
+java/util/ArraysParallelSortHelpers$FJObject$Sorter
+java/util/DualPivotQuicksort
+java/util/ServiceLoader
+java/util/concurrent/ThreadLocalRandom
+jdk/internal/access/JavaObjectInputStreamAccess
+jdk/internal/misc/Unsafe
+
+# Reached through the SharedSecrets accessor of an area the shim does not
+# have; each is loaded only when its accessor is called.
+java/io/Console
+java/io/ObjectInputFilter
+java/io/ObjectInputFilter$Config
+java/io/RandomAccessFile
+java/lang/module/ModuleDescriptor
+java/net/HttpCookie
+java/security/Security
+java/security/Signature
+java/security/spec/EncodedKeySpec
+java/util/jar/JarFile
+java/util/zip/ZipFile
+javax/crypto/SealedObject
+javax/crypto/spec/SecretKeySpec
+javax/security/auth/x500/X500Principal
+jdk/internal/access/JavaIOAccess
+jdk/internal/access/JavaIOFileDescriptorAccess
+jdk/internal/access/JavaIORandomAccessFileAccess
+jdk/internal/access/JavaLangInvokeAccess
+jdk/internal/access/JavaLangModuleAccess
+jdk/internal/access/JavaNetHttpCookieAccess
+jdk/internal/access/JavaNetInetAddressAccess
+jdk/internal/access/JavaNetURLAccess
+jdk/internal/access/JavaNetUriAccess
+jdk/internal/access/JavaNioAccess
+jdk/internal/access/JavaObjectInputFilterAccess
+jdk/internal/access/JavaObjectInputStreamReadString
+jdk/internal/access/JavaObjectStreamReflectionAccess
+jdk/internal/access/JavaSecurityPropertiesAccess
+jdk/internal/access/JavaSecuritySignatureAccess
+jdk/internal/access/JavaSecuritySpecAccess
+jdk/internal/access/JavaUtilCollectionAccess
+jdk/internal/access/JavaUtilConcurrentFJPAccess
+jdk/internal/access/JavaUtilConcurrentTLRAccess
+jdk/internal/access/JavaUtilJarAccess
+jdk/internal/access/JavaUtilZipFileAccess
+jdk/internal/access/JavaxCryptoSealedObjectAccess
+jdk/internal/access/JavaxCryptoSpecAccess
+jdk/internal/access/JavaxSecurityAccess
+
+# Resource bundles from jar files and from .properties files
+# (ResourceBundle.Control); PropertyResourceBundle reads through a
+# CharsetDecoder.
+java/net/JarURLConnection
+java/util/PropertyResourceBundle
+java/util/jar/JarEntry
+
+# Break iterators and collators of the locale providers, not yet ported.
+java/text/BreakIterator
+java/text/Collator
+java/text/RuleBasedCollator
+sun/text/DictionaryBasedBreakIterator
+sun/text/RuleBasedBreakIterator
+
+# The AOT cache, which the VM does not have.
+jdk/internal/misc/CDS
+sun/net/ApplicationProxy
+sun/net/util/ProxyUtil
+sun/net/www/protocol/file/FileURLConnection
+sun/net/www/protocol/ftp/FtpURLConnection
+sun/net/www/protocol/http/HttpURLConnection
+sun/net/www/protocol/https/HttpsURLConnectionImpl
+sun/net/www/protocol/jar/JarURLConnection
+sun/net/www/protocol/mailto/MailToURLConnection
+sun/security/util/SecurityConstants

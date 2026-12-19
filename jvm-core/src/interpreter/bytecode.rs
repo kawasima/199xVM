@@ -1,76 +1,85 @@
 
-use crate::class_file::{ConstantPoolEntry, ExceptionTableEntry};
+use crate::class_file::{ConstantPool, ConstantPoolEntry, ConstantPoolRefs};
 use crate::heap::{JObject, JValue, NativePayload};
 
 use super::class_identity::ClassId;
-use std::rc::Rc;
 
 use super::{Method, ResolvedFieldTarget, Vm, ACC_STATIC};
-use super::cp_cache::{CpCache, CpCacheEntry, ResolvedFieldEntry};
 use super::descriptors::*;
 use super::frame::*;
+
+/// The result of searching a method's exception table.
+pub(crate) enum HandlerSearch {
+    /// The handler's pc and the exception to give it.
+    Found(usize, JValue),
+    NotFound,
+    /// Resolving a handler's catch type failed: that failure, `err`, is now
+    /// the exception, searched for from the failing handler's pc as
+    /// HotSpot's `exception_handler_for_exception` does.
+    Replaced { err: String, pc: usize },
+}
 
 impl Vm {
     /// Search exception_table for a matching handler.
     /// Returns (handler_pc, exception_object) if found.
     pub(crate) fn find_exception_handler(
         &mut self,
-        _frame: &Frame,
-        exception_table: &[ExceptionTableEntry],
-        cp: &[ConstantPoolEntry],
+        method: &Method,
         throw_pc: usize,
         err_msg: &str,
-    ) -> Option<(usize, JValue)> {
-        // Extract exception class name from error message.
-        // Preferred format: "java/lang/SomeException: message" — extract the class name directly.
-        let exc_class = if err_msg.starts_with("java/") || err_msg.starts_with("javax/") {
-            err_msg.split(':').next().unwrap_or(err_msg).trim()
-        } else if let Some(rest) = err_msg.strip_prefix("Exception: ") {
-            let first_failure = rest.split(" | ").next().unwrap_or(rest);
-            first_failure.split(':').next().unwrap_or(first_failure).trim()
-        } else if err_msg.starts_with("NullPointerException") {
-            "java/lang/NullPointerException"
-        } else if err_msg.starts_with("ClassCastException") {
-            "java/lang/ClassCastException"
-        } else if err_msg.contains("ArithmeticException") {
-            "java/lang/ArithmeticException"
-        } else if err_msg.contains("StackOverflowError") {
-            "java/lang/StackOverflowError"
-        } else if err_msg.starts_with("UnsupportedOperationException") {
-            "java/lang/UnsupportedOperationException"
-        } else if err_msg.contains("IndexOutOfBoundsException") {
-            "java/lang/IndexOutOfBoundsException"
-        } else {
-            // Last resort: treat any error as java/lang/RuntimeException so
-            // catch(Exception e) / catch-all can still handle it.
-            "java/lang/RuntimeException"
+    ) -> HandlerSearch {
+        let exc_class = exception_class_of(err_msg);
+        let Some(code) = method.code.as_ref() else {
+            return HandlerSearch::NotFound;
         };
 
-        for entry in exception_table {
+        for entry in &code.exception_table {
             let start = entry.start_pc as usize;
             let end = entry.end_pc as usize;
             if throw_pc < start || throw_pc >= end {
                 continue;
             }
             // catch_type == 0 means catch-all (finally).
-            if entry.catch_type == 0 {
-                let exc_obj = self.take_or_create_exception(exc_class, err_msg);
-                return Some((entry.handler_pc as usize, exc_obj));
+            if entry.catch_type != 0 {
+                // The thrown exception is set aside while the catch type
+                // resolves, so a resolution failure is told apart from a
+                // catch type that does not match.
+                let thrown = self.pending_exception_mut().take();
+                let catch_class_id = match self.resolve_symbolic_class(method.class_id, &method.cp, entry.catch_type) {
+                    Ok(catch_class_id) => catch_class_id,
+                    Err(err) => return HandlerSearch::Replaced { err, pc: entry.handler_pc as usize },
+                };
+                *self.pending_exception_mut() = thrown;
+                let JValue::Ref(Some(thrown)) = self.take_or_create_exception(exc_class, err_msg) else {
+                    unreachable!("take_or_create_exception returns an exception object")
+                };
+                let caught = self.object_is_instance_of(&thrown, catch_class_id);
+                *self.pending_exception_mut() = Some(thrown);
+                if !caught {
+                    continue;
+                }
             }
-            // Resolve catch_type to class name and check if exception is instance.
-            let catch_class = resolve_class_name_ref(cp, entry.catch_type);
-            if exc_class == catch_class || self.is_instance_of(exc_class, catch_class) {
-                let exc_obj = self.take_or_create_exception(exc_class, err_msg);
-                return Some((entry.handler_pc as usize, exc_obj));
-            }
+            let exc_obj = self.take_or_create_exception(exc_class, err_msg);
+            return HandlerSearch::Found(entry.handler_pc as usize, exc_obj);
         }
         // No handler found — do NOT clear pending_exception here; it must survive
         // propagation through intermediate frames until a handler is found upstream.
-        None
+        HandlerSearch::NotFound
+    }
+
+    /// The exception object `err` reports: the pending exception, taken, or
+    /// a new one of the class `err` names. Control flow that depends on what
+    /// was thrown asks this object, never the text of `err`, which also
+    /// describes the exception's causes.
+    pub(super) fn thrown_exception(&mut self, err: &str) -> crate::heap::JRef {
+        match self.take_or_create_exception(exception_class_of(err), err) {
+            JValue::Ref(Some(thrown)) => thrown,
+            _ => unreachable!("take_or_create_exception returns an exception object"),
+        }
     }
 
     /// Take the pending exception object if set, or create a new one.
-    fn take_or_create_exception(&mut self, exc_class: &str, err_msg: &str) -> JValue {
+    pub(super) fn take_or_create_exception(&mut self, exc_class: &str, err_msg: &str) -> JValue {
         if let Some(r) = self.pending_exception_mut().take() {
             JValue::Ref(Some(r))
         } else {
@@ -99,8 +108,7 @@ impl Vm {
         opcode: u8,
     ) -> Result<Option<JValue>, String> {
             let code = &method.code.as_ref().expect("frame runs bytecode").bytes[..];
-            let cp: &[ConstantPoolEntry] = &method.cp;
-            let cache = &method.cache;
+            let cp = &method.cp;
             let caller_class_id = method.class_id;
             match opcode {
                 // ---- Constants ----
@@ -680,38 +688,23 @@ impl Vm {
                 // ---- Field access ----
                 0xb2 => { // getstatic
                     let idx = read_u16(code, &mut frame.pc);
-                    let target = self.resolve_cached_field_target(
-                        caller_class_id,
-                        cp,
-                        cache,
-                        idx,
-                    )?;
+                    let target = self.resolve_field_reference(caller_class_id, cp, idx)?;
                     self.require_field_staticness(&target, true, "getstatic")?;
-                    self.ensure_initialized(&target.owner_initialized, &target.owner_class)?;
+                    self.ensure_initialized(&target.owner_initialized, target.owner_class_id)?;
                     let v = self.read_static_field_target(&target);
                     frame.stack.push(v);
                 }
                 0xb3 => { // putstatic
                     let idx = read_u16(code, &mut frame.pc);
                     let val = frame.stack.pop().unwrap_or(JValue::Void);
-                    let target = self.resolve_cached_field_target(
-                        caller_class_id,
-                        cp,
-                        cache,
-                        idx,
-                    )?;
+                    let target = self.resolve_field_reference(caller_class_id, cp, idx)?;
                     self.require_field_staticness(&target, true, "putstatic")?;
-                    self.ensure_initialized(&target.owner_initialized, &target.owner_class)?;
+                    self.ensure_initialized(&target.owner_initialized, target.owner_class_id)?;
                     self.write_static_field_target(&target, val);
                 }
                 0xb4 => { // getfield
                     let idx = read_u16(code, &mut frame.pc);
-                    let target = self.resolve_cached_field_target(
-                        caller_class_id,
-                        cp,
-                        cache,
-                        idx,
-                    )?;
+                    let target = self.resolve_field_reference(caller_class_id, cp, idx)?;
                     self.require_field_staticness(&target, false, "getfield")?;
                     let obj_ref = frame.stack.pop()
                         .ok_or_else(|| format!("getfield {}: empty stack in {}", target.name, method.signature()))?;
@@ -727,12 +720,7 @@ impl Vm {
                 }
                 0xb5 => { // putfield
                     let idx = read_u16(code, &mut frame.pc);
-                    let target = self.resolve_cached_field_target(
-                        caller_class_id,
-                        cp,
-                        cache,
-                        idx,
-                    )?;
+                    let target = self.resolve_field_reference(caller_class_id, cp, idx)?;
                     self.require_field_staticness(&target, false, "putfield")?;
                     let val = frame.stack.pop().unwrap_or(JValue::Void);
                     let obj_ref = frame.stack.pop().unwrap_or(JValue::Void);
@@ -774,40 +762,17 @@ impl Vm {
                     })?;
                 }
                 0xba => { // invokedynamic
+                    let at = frame.pc - 1;
                     let idx = read_u16(code, &mut frame.pc);
                     frame.pc += 2; // reserved bytes
-                    let result = self.dispatch_invokedynamic(cp, idx, frame, &method.bootstrap_methods)?;
-                    if !matches!(result, JValue::Void) { frame.stack.push(result); }
+                    self.invokedynamic(method, at, idx, frame)?;
                 }
 
                 // ---- Object creation ----
                 0xbb => { // new
                     let idx = read_u16(code, &mut frame.pc);
                     let new_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
-                    let new_class = self.class_record(new_class_id)
-                        .map(|record| record.internal_name.clone())
-                        .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid resolved class".to_owned())?;
-                    // Run <clinit> for the class being instantiated.
-                    self.ensure_class_init(&new_class)?;
-                    // A ParseError entry means the class was registered but malformed —
-                    // surface consistently as ClassFormatError (same as Class.forName0 path).
-                    if matches!(self.classes_by_id.get(&new_class_id), Some(super::LazyClass::ParseError(_)))
-                        || matches!(self.classes.get(&new_class), Some(super::LazyClass::ParseError(_)))
-                    {
-                        self.throw_class_format_error(&new_class);
-                        return Err(format!("java/lang/ClassFormatError: malformed class file for {new_class}"));
-                    }
-                    let obj = if self.resolve_class_by_id(new_class_id).is_some() {
-                        // Class is loaded (bytecode available) — use plain object.
-                        self.new_object_for_class_id(new_class_id)?
-                    } else {
-                        match new_class.as_str() {
-                            // JDK collection types backed by Array payload (no shim loaded).
-                            "java/util/ArrayList" | "java/util/LinkedList" =>
-                                JObject::new_array(new_class, vec![]),
-                            _ => JObject::new(&new_class),
-                        }
-                    };
+                    let obj = self.instantiate(new_class_id)?;
                     frame.stack.push(JValue::Ref(Some(obj)));
                 }
                 0xbc => { // newarray
@@ -818,27 +783,24 @@ impl Vm {
                     }
                     let count = count_int as usize;
                     let (descriptor, elements) = match atype {
-                        4 => ("[Z", vec![JValue::Int(0); count]),   // boolean
-                        5 => ("[C", vec![JValue::Int(0); count]),   // char
-                        6 => ("[F", vec![JValue::Float(0.0); count]), // float
-                        7 => ("[D", vec![JValue::Double(0.0); count]), // double
-                        8 => ("[B", vec![JValue::Int(0); count]),   // byte
-                        9 => ("[S", vec![JValue::Int(0); count]),   // short
-                        10 => ("[I", vec![JValue::Int(0); count]),  // int
-                        11 => ("[J", vec![JValue::Long(0); count]), // long
-                        _ => ("[Ljava/lang/Object;", vec![JValue::Ref(None); count]),
+                        4 => ('Z', vec![JValue::Int(0); count]),
+                        5 => ('C', vec![JValue::Int(0); count]),
+                        6 => ('F', vec![JValue::Float(0.0); count]),
+                        7 => ('D', vec![JValue::Double(0.0); count]),
+                        8 => ('B', vec![JValue::Int(0); count]),
+                        9 => ('S', vec![JValue::Int(0); count]),
+                        10 => ('I', vec![JValue::Int(0); count]),
+                        11 => ('J', vec![JValue::Long(0); count]),
+                        _ => return Err(self.vm_error("java/lang/VerifyError", format!("newarray: bad atype {atype}"))),
                     };
-                    let class_id = self.primitive_array_class_id(descriptor);
+                    let class_id = self.primitive_array_class(descriptor);
                     let arr = self.new_array_for_class_id(class_id, elements)?;
                     frame.stack.push(JValue::Ref(Some(arr)));
                 }
                 0xbd => { // anewarray
                     let idx = read_u16(code, &mut frame.pc);
                     let elem_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
-                    let array_class_id = self.resolve_array_class_for_component(
-                        caller_class_id,
-                        elem_class_id,
-                    )?;
+                    let array_class_id = self.array_class_of(elem_class_id);
                     let count_int = frame.stack.pop().unwrap().as_int();
                     if count_int < 0 {
                         return Err(format!("java/lang/NegativeArraySizeException: {count_int}"));
@@ -864,7 +826,7 @@ impl Vm {
                         dim_sizes.push(n as usize);
                     }
                     dim_sizes.reverse();
-                    let arr = self.create_multi_array_for_class_id(array_class_id, &dim_sizes)?;
+                    let arr = self.create_multi_array(array_class_id, &dim_sizes)?;
                     frame.stack.push(JValue::Ref(Some(arr)));
                 }
                 0xbe => { // arraylength
@@ -883,41 +845,38 @@ impl Vm {
                 }
 
                 // ---- instanceof / checkcast ----
+                // A null passes checkcast and is no instance, without the
+                // class being resolved, as HotSpot does: resolution happens
+                // at the first execution that tests an object.
                 0xc0 => { // checkcast — per JVMS §6.5.checkcast
                     let idx = read_u16(code, &mut frame.pc);
-                    let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
-                    let target_class = self.class_record(target_class_id)
-                        .map(|record| record.internal_name.clone())
-                        .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid checkcast target".to_owned())?;
                     // Peek at top of stack (don't pop — value stays if check passes).
                     let obj = frame.stack.last()
-                        .ok_or_else(|| "checkcast: empty stack".to_owned())?;
-                    match obj.as_ref() {
-                        None => {} // null passes checkcast
-                        Some(r) => {
-                            let cn = r.borrow().class_name.clone();
-                            if !self.is_instance_of(&cn, &target_class) {
-                                return Err(format!(
-                                    "ClassCastException: {} cannot be cast to {}",
-                                    cn.replace('/', "."),
-                                    target_class.replace('/', ".")
-                                ));
-                            }
+                        .ok_or_else(|| "checkcast: empty stack".to_owned())?
+                        .as_ref()
+                        .cloned();
+                    if let Some(r) = obj {
+                        let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
+                        if !self.object_is_instance_of(&r, target_class_id) {
+                            let target_class = self.class_record(target_class_id)
+                                .map(|record| record.internal_name.clone())
+                                .unwrap_or_default();
+                            return Err(format!(
+                                "ClassCastException: {} cannot be cast to {}",
+                                r.borrow().class_name.replace('/', "."),
+                                target_class.replace('/', ".")
+                            ));
                         }
                     }
                 }
                 0xc1 => { // instanceof
                     let idx = read_u16(code, &mut frame.pc);
-                    let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
-                    let target_class = self.class_record(target_class_id)
-                        .map(|record| record.internal_name.clone())
-                        .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid instanceof target".to_owned())?;
                     let obj = frame.stack.pop().unwrap();
                     let is_instance = match obj.as_ref() {
                         None => false,
                         Some(r) => {
-                            let cn = r.borrow().class_name.clone();
-                            self.is_instance_of(&cn, &target_class)
+                            let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
+                            self.object_is_instance_of(r, target_class_id)
                         }
                     };
                     frame.stack.push(JValue::Int(is_instance as i32));
@@ -1015,106 +974,52 @@ impl Vm {
     fn push_ldc(
         &mut self,
         frame: &mut Frame,
-        cp: &[ConstantPoolEntry],
+        cp: &ConstantPool,
         caller_class_id: ClassId,
         idx: u16,
     ) -> Result<(), String> {
-        match &cp[idx as usize] {
-            ConstantPoolEntry::Integer(v) => frame.stack.push(JValue::Int(*v)),
-            ConstantPoolEntry::Float(v) => frame.stack.push(JValue::Float(*v)),
-            ConstantPoolEntry::Long(v) => frame.stack.push(JValue::Long(*v)),
-            ConstantPoolEntry::Double(v) => frame.stack.push(JValue::Double(*v)),
-            ConstantPoolEntry::String { string_index } => {
-                let s: &str = match &cp[*string_index as usize] {
-                    ConstantPoolEntry::Utf8(s) => s.as_str(),
-                    _ => "",
-                };
-                let obj = self.intern_string(s);
-                frame.stack.push(JValue::Ref(Some(obj)));
-            }
-            ConstantPoolEntry::Class { .. } => {
-                let class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
-                let obj = self.class_object_for_id(class_id)
-                    .ok_or_else(|| "java/lang/NoClassDefFoundError: invalid ldc Class mirror".to_owned())?;
-                frame.stack.push(JValue::Ref(Some(obj)));
-            }
-            _other => {
-                // MethodHandle, MethodType — push null as placeholder.
-                frame.stack.push(JValue::Ref(None));
-            }
-        }
+        let value = self.loadable_constant(caller_class_id, cp, idx)?;
+        frame.stack.push(value);
         Ok(())
     }
 
-    fn read_static_field_target(&mut self, target: &ResolvedFieldTarget) -> JValue {
-        // Transitional Phase 4 bridge: static storage is still name-keyed until
-        // Phase 5, but bytecode resolution now chooses the declaring ClassId.
-        if let Some(v) = self.static_fields
-            .get(&target.owner_class)
-            .and_then(|fields| fields.get(&target.name))
-            .cloned()
-        {
-            if target.owner_class == "java/lang/System" && target.name == "in" {
-                if let Some(r) = v.as_ref() {
-                    self.system_stdin = Some(r.clone());
-                }
+    /// The value of the loadable constant at `idx` (JVMS 4.4, 5.4.3), as
+    /// `ldc` pushes it and a bootstrap method receives it. The VM has no
+    /// `MethodHandle`, `MethodType` or dynamic constant objects, and says so
+    /// rather than giving null.
+    pub(super) fn loadable_constant(
+        &mut self,
+        caller_class_id: ClassId,
+        cp: &ConstantPool,
+        idx: u16,
+    ) -> Result<JValue, String> {
+        Ok(match cp.entry(idx) {
+            ConstantPoolEntry::Integer(v) => JValue::Int(*v),
+            ConstantPoolEntry::Float(v) => JValue::Float(*v),
+            ConstantPoolEntry::Long(v) => JValue::Long(*v),
+            ConstantPoolEntry::Double(v) => JValue::Double(*v),
+            ConstantPoolEntry::String { string_index } => JValue::Ref(Some(self.string_constant(cp, *string_index))),
+            ConstantPoolEntry::Class { .. } => {
+                let class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
+                JValue::Ref(Some(self.mirror(class_id)))
             }
-            return v;
-        }
+            other => return Err(self.unsupported_constant(other)),
+        })
+    }
 
-        match (target.owner_class.as_str(), target.name.as_str()) {
-            ("java/lang/System", "out") => {
-                let v = JValue::Ref(Some(JObject::new_print_stream(false)));
-                self.write_static_field_target(target, v.clone());
-                v
-            }
-            ("java/lang/System", "err") => {
-                let v = JValue::Ref(Some(JObject::new_print_stream(true)));
-                self.write_static_field_target(target, v.clone());
-                v
-            }
-            ("java/lang/System", "in") => {
-                let stdin = JObject::new_process_pipe_input_stream();
-                let v = JValue::Ref(Some(stdin.clone()));
-                self.system_stdin = Some(stdin);
-                self.write_static_field_target(target, v.clone());
-                v
-            }
-            _ => default_value_for_descriptor(&target.descriptor),
-        }
+    /// The error of loading a constant the VM has no object for.
+    pub(super) fn unsupported_constant(&mut self, entry: &ConstantPoolEntry) -> String {
+        self.vm_error("java/lang/InternalError", format!("loading the constant {entry:?} is not supported"))
+    }
+
+    fn read_static_field_target(&mut self, target: &ResolvedFieldTarget) -> JValue {
+        self.static_field(target.owner_class_id, &target.name)
+            .cloned()
+            .unwrap_or_else(|| default_value_for_descriptor(&target.descriptor))
     }
 
     fn write_static_field_target(&mut self, target: &ResolvedFieldTarget, value: JValue) {
-        // Transitional Phase 4 bridge: replace with ClassId-keyed static state in Phase 5.
-        // Update in place when the field exists, so a write copies no names.
-        if let Some(slot) = self
-            .static_fields
-            .get_mut(&target.owner_class)
-            .and_then(|fields| fields.get_mut(&target.name))
-        {
-            *slot = value;
-            return;
-        }
-        self.static_fields
-            .entry(target.owner_class.clone())
-            .or_default()
-            .insert(target.name.clone(), value);
-    }
-
-    fn resolve_cached_field_target(
-        &mut self,
-        caller_class_id: ClassId,
-        cp: &[ConstantPoolEntry],
-        cache: &CpCache,
-        idx: u16,
-    ) -> Result<ResolvedFieldEntry, String> {
-        if let Some(Some(CpCacheEntry::Field(entry))) = cache.borrow().get(idx as usize) {
-            return Ok(Rc::clone(entry));
-        }
-
-        let target: ResolvedFieldEntry = Rc::new(self.resolve_field_reference(caller_class_id, cp, idx)?);
-        cache.borrow_mut()[idx as usize] = Some(CpCacheEntry::Field(Rc::clone(&target)));
-        Ok(target)
+        self.set_static_field(target.owner_class_id, &target.name, value);
     }
 
     fn require_field_staticness(
@@ -1142,7 +1047,7 @@ impl Vm {
         match obj_ref.as_ref() {
             Some(r) => {
                 let default = default_value_for_descriptor(&target.descriptor);
-                Ok(r.borrow().fields.get(&target.name).cloned().unwrap_or(default))
+                Ok(r.borrow().fields.get(&target.key).cloned().unwrap_or(default))
             }
             None => Err(format!("NullPointerException: getfield {}", target.name)),
         }
@@ -1156,11 +1061,37 @@ impl Vm {
     ) -> Result<(), String> {
         match obj_ref.as_ref() {
             Some(r) => {
-                r.borrow_mut().fields.insert(target.name.clone(), val);
+                r.borrow_mut().fields.insert(target.key.clone(), val);
                 Ok(())
             }
             None => Err(format!("NullPointerException: putfield {}", target.name)),
         }
     }
+}
 
+/// The class of the exception an error message describes.
+pub(super) fn exception_class_of(err_msg: &str) -> &str {
+    // Preferred format: "java/lang/SomeException: message" — extract the class name directly.
+    if err_msg.starts_with("java/") || err_msg.starts_with("javax/") {
+        err_msg.split(':').next().unwrap_or(err_msg).trim()
+    } else if let Some(rest) = err_msg.strip_prefix("Exception: ") {
+        let first_failure = rest.split(" | ").next().unwrap_or(rest);
+        first_failure.split(':').next().unwrap_or(first_failure).trim()
+    } else if err_msg.starts_with("NullPointerException") {
+        "java/lang/NullPointerException"
+    } else if err_msg.starts_with("ClassCastException") {
+        "java/lang/ClassCastException"
+    } else if err_msg.contains("ArithmeticException") {
+        "java/lang/ArithmeticException"
+    } else if err_msg.contains("StackOverflowError") {
+        "java/lang/StackOverflowError"
+    } else if err_msg.starts_with("UnsupportedOperationException") {
+        "java/lang/UnsupportedOperationException"
+    } else if err_msg.contains("IndexOutOfBoundsException") {
+        "java/lang/IndexOutOfBoundsException"
+    } else {
+        // Last resort: treat any error as java/lang/RuntimeException so
+        // catch(Exception e) / catch-all can still handle it.
+        "java/lang/RuntimeException"
+    }
 }

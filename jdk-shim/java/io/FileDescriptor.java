@@ -26,12 +26,22 @@
 package java.io;
 
 public final class FileDescriptor {
-    public static final FileDescriptor in = new FileDescriptor();
-    public static final FileDescriptor out = new FileDescriptor();
-    public static final FileDescriptor err = new FileDescriptor();
+    // The VM's standard streams: 0, 1 and 2. A FileDescriptor made with the
+    // public constructor is not valid.
+    private final int fd;
 
-    public FileDescriptor() {}
+    public static final FileDescriptor in = new FileDescriptor(0);
+    public static final FileDescriptor out = new FileDescriptor(1);
+    public static final FileDescriptor err = new FileDescriptor(2);
 
-    public boolean valid() { return false; }
+    public FileDescriptor() {
+        this.fd = -1;
+    }
+
+    private FileDescriptor(int fd) {
+        this.fd = fd;
+    }
+
+    public boolean valid() { return fd != -1; }
     public void sync() throws SyncFailedException {}
 }

@@ -26,12 +26,10 @@
 package java.net;
 
 import java.io.Closeable;
-import java.io.InputStream;
 import java.io.IOException;
 import java.security.SecureClassLoader;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Enumeration;
 import java.util.List;
 
 public class URLClassLoader extends SecureClassLoader implements Closeable {
@@ -84,15 +82,6 @@ public class URLClassLoader extends SecureClassLoader implements Closeable {
 
     @Override
     protected native Class<?> findClass(String name) throws ClassNotFoundException;
-
-    @Override
-    public native URL findResource(String name);
-
-    @Override
-    public native Enumeration<URL> findResources(String name) throws IOException;
-
-    @Override
-    public native InputStream getResourceAsStream(String name);
 
     @Override
     public void close() throws IOException {

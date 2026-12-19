@@ -3,7 +3,7 @@ use std::rc::Rc;
 use crate::heap::{JObject, JValue};
 
 use super::method::{Invoked, Method};
-use super::{StdioMode, ThreadState, Vm, TIME_SLICE};
+use super::{StdioMode, Vm};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessExit {
@@ -45,7 +45,8 @@ impl JvmProcess {
         stderr: StdioMode,
     ) -> Result<Self, String> {
         let mut vm = Vm::new();
-        crate::load_bundle(&mut vm, shim_bundle);
+        vm.load_boot_jar(shim_bundle)
+            .map_err(|e| format!("launchClasspathMain failed to load the shim bundle: {e}"))?;
         crate::load_jars(&mut vm, jar_data)
             .map_err(|e| format!("launchClasspathMain failed during classpath load: {e}"))?;
         vm.set_stdio_modes(stdin, stdout, stderr);
@@ -59,9 +60,13 @@ impl JvmProcess {
         let args_array = JObject::new_array("[Ljava/lang/String;", arg_values);
         let main_args = vec![JValue::Ref(Some(args_array))];
 
-        let main = vm
-            .find_method_by_name(main_class, "main", "([Ljava/lang/String;)V")
-            .ok_or_else(|| format!("Method not found: {main_class}.main([Ljava/lang/String;)V"))?;
+        // A main class that fails to load reports its error; one without
+        // `main` says so, as the java launcher does.
+        let main = match vm.find_method_by_name(main_class, "main", "([Ljava/lang/String;)V") {
+            Ok(Some(main)) => main,
+            Ok(None) => return Err(format!("Method not found: {main_class}.main([Ljava/lang/String;)V")),
+            Err(e) => return Err(format!("Error: Could not find or load main class {}\nCaused by: {e}", main_class.replace('/', "."))),
+        };
         Ok(Self { vm, exit: None, main: Some((main, main_args)) })
     }
 
@@ -70,7 +75,8 @@ impl JvmProcess {
     fn start_main(&mut self, main: Rc<Method>, args: Vec<JValue>) {
         let started = self
             .vm
-            .ensure_initialized(&main.class_initialized, &main.class_name)
+            .initialize_system()
+            .and_then(|()| self.vm.ensure_initialized(&main.class_initialized, main.class_id))
             .and_then(|()| self.vm.invoke_method(&main, None, args, true));
         match started {
             Ok(Invoked::Frame(frame)) => self.vm.scheduler.current_thread_mut().call_stack.push(frame),
@@ -109,45 +115,12 @@ impl JvmProcess {
         while rounds < max_rounds {
             rounds += 1;
             let current_id = self.vm.scheduler.current_thread().id;
-            let state = self.vm.scheduler.current_thread().state;
-
-            match state {
-                ThreadState::Runnable => {
-                    let mut call_stack =
-                        std::mem::take(&mut self.vm.scheduler.current_thread_mut().call_stack);
-                    let result = self.vm.run_trampoline_steps(&mut call_stack, TIME_SLICE);
-                    self.vm.scheduler.current_thread_mut().call_stack = call_stack;
-
-                    match result {
-                        Ok(Some(_)) => {
-                            self.vm.scheduler.current_thread_mut().state = ThreadState::Terminated;
-                        }
-                        Ok(None) => {
-                            let thread = self.vm.scheduler.current_thread_mut();
-                            match thread.state {
-                                ThreadState::Yielded | ThreadState::Sleeping => {
-                                    thread.state = ThreadState::Runnable;
-                                }
-                                _ => {}
-                            }
-                        }
-                        Err(e) => {
-                            self.vm.scheduler.current_thread_mut().state = ThreadState::Terminated;
-                            if current_id == 0 {
-                                let exit = self.exit_for_main_thread_error(e);
-                                self.finish(exit);
-                                return ProcessState::Exited;
-                            }
-                        }
-                    }
+            if let Some(Err(e)) = self.vm.take_turn() {
+                if current_id == 0 {
+                    let exit = self.exit_for_main_thread_error(e);
+                    self.finish(exit);
+                    return ProcessState::Exited;
                 }
-                ThreadState::Terminated => {}
-                ThreadState::Yielded | ThreadState::Sleeping => {
-                    self.vm.scheduler.current_thread_mut().state = ThreadState::Runnable;
-                }
-                ThreadState::Joining(_)
-                | ThreadState::WaitingOnMonitor(_)
-                | ThreadState::WaitingOnCondition(_) => {}
             }
 
             self.vm.scheduler.wake_joiners();

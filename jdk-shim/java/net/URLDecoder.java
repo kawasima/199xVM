@@ -25,75 +25,215 @@
 
 package java.net;
 
-import java.io.UnsupportedEncodingException;
+import java.io.*;
+import java.nio.charset.Charset;
+import java.nio.charset.IllegalCharsetNameException;
+import java.nio.charset.UnsupportedCharsetException;
+import java.util.HexFormat;
+import java.util.Objects;
 
 /**
  * Utility class for HTML form decoding. This class contains static methods
- * for decoding a String from the {@code application/x-www-form-urlencoded}
+ * for decoding a String from the <CODE>application/x-www-form-urlencoded</CODE>
  * MIME format.
+ * <p>
+ * The conversion process is the reverse of that used by the URLEncoder class. It is assumed
+ * that all characters in the encoded string are one of the following:
+ * &quot;{@code a}&quot; through &quot;{@code z}&quot;,
+ * &quot;{@code A}&quot; through &quot;{@code Z}&quot;,
+ * &quot;{@code 0}&quot; through &quot;{@code 9}&quot;, and
+ * &quot;{@code -}&quot;, &quot;{@code _}&quot;,
+ * &quot;{@code .}&quot;, and &quot;{@code *}&quot;. The
+ * character &quot;{@code %}&quot; is allowed but is interpreted
+ * as the start of a special escaped sequence.
+ * <p>
+ * The following rules are applied in the conversion:
  *
- * <p>This shim implementation supports UTF-8 encoding only.
+ * <ul>
+ * <li>The alphanumeric characters &quot;{@code a}&quot; through
+ *     &quot;{@code z}&quot;, &quot;{@code A}&quot; through
+ *     &quot;{@code Z}&quot; and &quot;{@code 0}&quot;
+ *     through &quot;{@code 9}&quot; remain the same.
+ * <li>The special characters &quot;{@code .}&quot;,
+ *     &quot;{@code -}&quot;, &quot;{@code *}&quot;, and
+ *     &quot;{@code _}&quot; remain the same.
+ * <li>The plus sign &quot;{@code +}&quot; is converted into a
+ *     space character &quot; &nbsp; &quot; .
+ * <li>A sequence of the form "<i>{@code %xy}</i>" will be
+ *     treated as representing a byte where <i>xy</i> is the two-digit
+ *     hexadecimal representation of the 8 bits. Then, all substrings
+ *     that contain one or more of these byte sequences consecutively
+ *     will be replaced by the character(s) whose encoding would result
+ *     in those consecutive bytes.
+ *     The encoding scheme used to decode these characters may be specified,
+ *     or if unspecified, the default charset will be used.
+ * </ul>
+ * <p>
+ * There are two possible ways in which this decoder could deal with
+ * illegal strings.  It could either leave illegal characters alone or
+ * it could throw an {@link java.lang.IllegalArgumentException}.
+ * Which approach the decoder takes is left to the
+ * implementation.
+ *
+ * @see Charset#defaultCharset()
  *
  * @author  Mark Chamness
  * @author  Michael McCloskey
  * @since   1.2
  */
-public class URLDecoder {
+
+public final class URLDecoder {
+
+    /**
+     * Do not call.
+     */
     private URLDecoder() {}
 
     /**
-     * Decodes a {@code application/x-www-form-urlencoded} string using UTF-8.
-     *
-     * @deprecated Use {@link #decode(String, String)} instead.
-     * @param s the String to decode
-     * @return the newly decoded String
+     * Decodes a {@code x-www-form-urlencoded} string.
+     * The default charset is used to determine what characters
+     * are represented by any consecutive sequences of the form
+     * "<i>{@code %xy}</i>".
+     * @param s the {@code String} to decode
+     * @deprecated The resulting string may vary depending on the
+     *          default charset. Instead, use the decode(String,String) method
+     *          to specify the encoding.
+     * @return the newly decoded {@code String}
+     * @throws IllegalArgumentException if the implementation encounters malformed
+     * escape sequences
      */
     @Deprecated
     public static String decode(String s) {
-        return decodeInternal(s);
+        return decode(s, Charset.defaultCharset());
     }
 
     /**
-     * Decodes a {@code application/x-www-form-urlencoded} string using the
-     * specified encoding scheme.
+     * Decodes an {@code application/x-www-form-urlencoded} string using
+     * a specific encoding scheme.
      *
-     * @param s the String to decode
-     * @param enc The name of a supported character encoding.
-     * @return the newly decoded String
-     * @throws UnsupportedEncodingException If character encoding needs to be
-     *         consulted, but named character encoding is not supported
+     * <p>
+     * This method behaves the same as {@linkplain decode(String s, Charset charset)}
+     * except that it will {@linkplain Charset#forName look up the charset}
+     * using the given encoding name.
+     *
+     * @param s the {@code String} to decode
+     * @param enc   The name of a supported
+     *    <a href="../lang/package-summary.html#charenc">character
+     *    encoding</a>.
+     * @return the newly decoded {@code String}
+     * @throws UnsupportedEncodingException
+     *             If character encoding needs to be consulted, but
+     *             named character encoding is not supported
+     * @throws IllegalArgumentException if the implementation encounters malformed
+     * escape sequences
+     * @see URLEncoder#encode(java.lang.String, java.lang.String)
      * @since 1.4
      */
     public static String decode(String s, String enc) throws UnsupportedEncodingException {
-        if (enc == null) throw new NullPointerException("Charset");
-        return decodeInternal(s);
+        if (enc.isEmpty()) {
+            throw new UnsupportedEncodingException ("URLDecoder: empty string enc parameter");
+        }
+
+        try {
+            Charset charset = Charset.forName(enc);
+            return decode(s, charset);
+        } catch (IllegalCharsetNameException | UnsupportedCharsetException e) {
+            throw new UnsupportedEncodingException(enc);
+        }
     }
 
-    private static String decodeInternal(String s) {
-        int n = s.length();
-        StringBuilder sb = new StringBuilder(n);
-        byte[] bytes = new byte[n];
+    /**
+     * Decodes an {@code application/x-www-form-urlencoded} string using
+     * a specific {@linkplain Charset Charset}.
+     * The supplied charset is used to determine
+     * what characters are represented by any consecutive escape sequences of
+     * the form "<i>{@code %xy}</i>". Erroneous bytes are replaced with the
+     * supplied {@code Charset}'s {@linkplain java.nio.charset.CharsetDecoder##cae
+     * replacement value}.
+     * <p>
+     * <em><strong>Note:</strong> The <a href=
+     * "http://www.w3.org/TR/html40/appendix/notes.html#non-ascii-chars">
+     * World Wide Web Consortium Recommendation</a> states that
+     * UTF-8 should be used. Not doing so may introduce
+     * incompatibilities.</em>
+     *
+     * @param s the {@code String} to decode
+     * @param charset the given charset
+     * @return the newly decoded {@code String}
+     * @throws NullPointerException if {@code s} or {@code charset} is {@code null}
+     * @throws IllegalArgumentException if the implementation encounters malformed
+     * escape sequences
+     *
+     * @spec https://www.w3.org/TR/html4 HTML 4.01 Specification
+     * @see URLEncoder#encode(java.lang.String, Charset)
+     * @since 10
+     */
+    public static String decode(String s, Charset charset) {
+        Objects.requireNonNull(charset, "Charset");
+        boolean needToChange = false;
+        int numChars = s.length();
+        StringBuilder sb = new StringBuilder(numChars > 500 ? numChars / 2 : numChars);
         int i = 0;
-        while (i < n) {
-            char c = s.charAt(i);
-            if (c == '+') {
+
+        char c;
+        byte[] bytes = null;
+        while (i < numChars) {
+            c = s.charAt(i);
+            switch (c) {
+            case '+':
                 sb.append(' ');
                 i++;
-            } else if (c == '%') {
-                // Collect a run of percent-encoded bytes
-                int numBytes = 0;
-                while (i < n && s.charAt(i) == '%') {
-                    if (i + 2 >= n)
-                        break;
-                    bytes[numBytes++] = (byte) Integer.parseInt(s.substring(i + 1, i + 3), 16);
-                    i += 3;
+                needToChange = true;
+                break;
+            case '%':
+                /*
+                 * Starting with this instance of %, process all
+                 * consecutive substrings of the form %xy. Each
+                 * substring %xy will yield a byte. Convert all
+                 * consecutive  bytes obtained this way to whatever
+                 * character(s) they represent in the provided
+                 * encoding.
+                 */
+
+                try {
+
+                    // (numChars-i)/3 is an upper bound for the number
+                    // of remaining bytes
+                    if (bytes == null)
+                        bytes = new byte[(numChars-i)/3];
+                    int pos = 0;
+
+                    while ( ((i+2) < numChars) &&
+                            (c=='%')) {
+                        int v = HexFormat.fromHexDigits(s, i + 1, i + 3);
+                        bytes[pos++] = (byte) v;
+                        i+= 3;
+                        if (i < numChars)
+                            c = s.charAt(i);
+                    }
+
+                    // A trailing, incomplete byte encoding such as
+                    // "%x" will cause an exception to be thrown
+
+                    if ((i < numChars) && (c=='%'))
+                        throw new IllegalArgumentException(
+                         "URLDecoder: Incomplete trailing escape (%) pattern");
+
+                    sb.append(new String(bytes, 0, pos, charset));
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException(
+                    "URLDecoder: Illegal hex characters in escape (%) pattern - "
+                    + e.getMessage());
                 }
-                sb.append(new String(bytes, 0, numBytes, "UTF-8"));
-            } else {
+                needToChange = true;
+                break;
+            default:
                 sb.append(c);
                 i++;
+                break;
             }
         }
-        return sb.toString();
+
+        return (needToChange? sb.toString() : s);
     }
 }

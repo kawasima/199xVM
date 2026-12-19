@@ -9,13 +9,6 @@
 
 use criterion::{criterion_group, criterion_main, Criterion};
 
-fn combined_bundle(shim: &[u8], app: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(shim.len() + app.len());
-    v.extend_from_slice(shim);
-    v.extend_from_slice(app);
-    v
-}
-
 fn shim_bundle() -> &'static [u8] {
     include_bytes!("../../jdk-shim/bundle.bin")
 }
@@ -64,27 +57,27 @@ fn pump_process_to_exit(
 /// Measures O(n) method lookup + constant pool clone per static call.
 /// BenchMethodCall.run() calls add(s, i) 1000 times.
 fn bench_method_call(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("method_call_1000x", |b| {
-        b.iter(|| jvm_core::run_static_native(&bundle, "BenchMethodCall", "run", "()I"))
+        b.iter(|| jvm_core::run_static_native(shim_bundle(), bundle, "BenchMethodCall", "run", "()I"))
     });
 }
 
 /// Measures getstatic/putstatic string key formatting cost.
 /// BenchStaticField.run() reads/writes a static int field 1000 times.
 fn bench_static_field(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("static_field_1000x", |b| {
-        b.iter(|| jvm_core::run_static_native(&bundle, "BenchStaticField", "run", "()I"))
+        b.iter(|| jvm_core::run_static_native(shim_bundle(), bundle, "BenchStaticField", "run", "()I"))
     });
 }
 
 /// Measures inherited getstatic/putstatic when the symbolic owner differs from the declaring owner.
 fn bench_inherited_static_field(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("inherited_static_field_1000x", |b| {
         b.iter(|| {
-            jvm_core::run_static_native(&bundle, "BenchInheritedStaticField", "run", "()I")
+            jvm_core::run_static_native(shim_bundle(), bundle, "BenchInheritedStaticField", "run", "()I")
         })
     });
 }
@@ -92,10 +85,10 @@ fn bench_inherited_static_field(c: &mut Criterion) {
 /// Measures ldc string constant clone cost.
 /// BenchStringLdc.run() loads the string literal "hello" 1000 times.
 fn bench_string_ldc(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("string_ldc_1000x", |b| {
         b.iter(|| {
-            jvm_core::run_static_native(&bundle, "BenchStringLdc", "run", "()Ljava/lang/String;")
+            jvm_core::run_static_native(shim_bundle(), bundle, "BenchStringLdc", "run", "()Ljava/lang/String;")
         })
     });
 }
@@ -103,67 +96,67 @@ fn bench_string_ldc(c: &mut Criterion) {
 /// Measures virtual dispatch + interface list rebuild cost.
 /// BenchVirtualCall.run() calls adder.add(s, i) via an interface 1000 times.
 fn bench_virtual_call(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("virtual_call_1000x", |b| {
-        b.iter(|| jvm_core::run_static_native(&bundle, "BenchVirtualCall", "run", "()I"))
+        b.iter(|| jvm_core::run_static_native(shim_bundle(), bundle, "BenchVirtualCall", "run", "()I"))
     });
 }
 
 fn bench_string_utf16_ascii(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("string_utf16_ascii_10000x", |b| {
-        b.iter(|| jvm_core::run_static_native(&bundle, "BenchStringUtf16Ascii", "run", "()I"))
+        b.iter(|| jvm_core::run_static_native(shim_bundle(), bundle, "BenchStringUtf16Ascii", "run", "()I"))
     });
 }
 
 fn bench_string_utf16_cjk(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("string_utf16_cjk_10000x", |b| {
-        b.iter(|| jvm_core::run_static_native(&bundle, "BenchStringUtf16Cjk", "run", "()I"))
+        b.iter(|| jvm_core::run_static_native(shim_bundle(), bundle, "BenchStringUtf16Cjk", "run", "()I"))
     });
 }
 
 fn bench_string_utf16_emoji(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("string_utf16_emoji_10000x", |b| {
-        b.iter(|| jvm_core::run_static_native(&bundle, "BenchStringUtf16Emoji", "run", "()I"))
+        b.iter(|| jvm_core::run_static_native(shim_bundle(), bundle, "BenchStringUtf16Emoji", "run", "()I"))
     });
 }
 
 fn bench_regex_find_ascii(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("regex_find_ascii_10000x", |b| {
-        b.iter(|| jvm_core::run_static_native(&bundle, "BenchRegexFindAscii", "run", "()I"))
+        b.iter(|| jvm_core::run_static_native(shim_bundle(), bundle, "BenchRegexFindAscii", "run", "()I"))
     });
 }
 
 fn bench_regex_find_cjk(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("regex_find_cjk_10000x", |b| {
-        b.iter(|| jvm_core::run_static_native(&bundle, "BenchRegexFindCjk", "run", "()I"))
+        b.iter(|| jvm_core::run_static_native(shim_bundle(), bundle, "BenchRegexFindCjk", "run", "()I"))
     });
 }
 
 fn bench_regex_find_emoji(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("regex_find_emoji_10000x", |b| {
-        b.iter(|| jvm_core::run_static_native(&bundle, "BenchRegexFindEmoji", "run", "()I"))
+        b.iter(|| jvm_core::run_static_native(shim_bundle(), bundle, "BenchRegexFindEmoji", "run", "()I"))
     });
 }
 
 fn bench_regex_find_empty_emoji(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("regex_find_empty_emoji_10000x", |b| {
-        b.iter(|| jvm_core::run_static_native(&bundle, "BenchRegexFindEmptyEmoji", "run", "()I"))
+        b.iter(|| jvm_core::run_static_native(shim_bundle(), bundle, "BenchRegexFindEmptyEmoji", "run", "()I"))
     });
 }
 
 /// Measures repeated Class.getDeclaredMethods() metadata construction.
 fn bench_declared_methods(c: &mut Criterion) {
-    let bundle = combined_bundle(shim_bundle(), bench_bundle());
+    let bundle = bench_bundle();
     c.bench_function("declared_methods_1000x", |b| {
         b.iter(|| {
-            jvm_core::run_static_native(&bundle, "BenchDeclaredMethods", "run", "()I")
+            jvm_core::run_static_native(shim_bundle(), bundle, "BenchDeclaredMethods", "run", "()I")
         })
     });
 }
@@ -173,7 +166,7 @@ fn bench_lazy_jar_load_and_run(c: &mut Criterion) {
     c.bench_function("lazy_jar_load_and_run_entry", |b| {
         b.iter(|| {
             let mut vm = jvm_core::interpreter::Vm::new();
-            jvm_core::load_bundle(&mut vm, shim_bundle());
+            vm.load_boot_jar(shim_bundle()).expect("load the shim");
             vm.load_jar(jar_loader_test_jar()).expect("load test jar");
             let result = vm.invoke_static_threaded("JarTestEntry", "run", "()Ljava/lang/String;", vec![]);
             match result {
@@ -192,7 +185,7 @@ fn bench_lazy_jar_load_and_read_resource(c: &mut Criterion) {
         b.iter(|| {
             let mut vm = jvm_core::interpreter::Vm::new();
             vm.load_jar(jar_loader_test_jar()).expect("load test jar");
-            let data = vm.read_resource("resource.txt")
+            let data = vm.read_resource(jvm_core::interpreter::LoaderId::SYSTEM, 0, "resource.txt")
                 .expect("read resource")
                 .expect("resource.txt missing");
             assert_eq!(std::str::from_utf8(&data).expect("utf8").trim(), "hello from jar resource");
@@ -205,7 +198,7 @@ fn bench_classloader_get_resource_as_stream(c: &mut Criterion) {
     c.bench_function("classloader_get_resource_as_stream_100x", |b| {
         b.iter(|| {
             let mut vm = jvm_core::interpreter::Vm::new();
-            jvm_core::load_bundle(&mut vm, shim_bundle());
+            vm.load_boot_jar(shim_bundle()).expect("load the shim");
             vm.load_jar(jar_loader_test_jar()).expect("load test jar");
 
             let class_loader = match vm
