@@ -71,6 +71,8 @@ import static java.time.temporal.ChronoUnit.NANOS;
 import java.io.IOException;
 import java.io.ObjectInput;
 import java.io.ObjectOutput;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.time.chrono.IsoChronology;
 import java.time.format.DateTimeFormatter;
@@ -91,6 +93,7 @@ import java.time.zone.ZoneRules;
 import java.util.Comparator;
 import java.util.Objects;
 
+import jdk.internal.util.DateTimeHelper;
 
 /**
  * A date-time with an offset from UTC/Greenwich in the ISO-8601 calendar system,
@@ -184,6 +187,9 @@ public final class OffsetDateTime
     /**
      * Serialization version.
      */
+    @java.io.Serial
+    private static final long serialVersionUID = 2287754244819255394L;
+
     /**
      * @serial The local date-time.
      */
@@ -1182,9 +1188,9 @@ public final class OffsetDateTime
     @Override
     public OffsetDateTime plus(long amountToAdd, TemporalUnit unit) {
         if (unit instanceof ChronoUnit) {
-            return with((LocalDateTime) dateTime.plus(amountToAdd, unit), offset);
+            return with(dateTime.plus(amountToAdd, unit), offset);
         }
-        return (OffsetDateTime) unit.addTo(this, amountToAdd);
+        return unit.addTo(this, amountToAdd);
     }
 
     //-----------------------------------------------------------------------
@@ -1920,8 +1926,48 @@ public final class OffsetDateTime
     public String toString() {
         var offsetStr = offset.toString();
         var buf = new StringBuilder(29 + offsetStr.length());
-        buf.append(dateTime.toString());
+        DateTimeHelper.formatTo(buf, dateTime);
         return buf.append(offsetStr).toString();
+    }
+
+    //-----------------------------------------------------------------------
+    /**
+     * Writes the object using a
+     * <a href="{@docRoot}/serialized-form.html#java.time.Ser">dedicated serialized form</a>.
+     * @serialData
+     * <pre>
+     *  out.writeByte(10);  // identifies an OffsetDateTime
+     *  // the <a href="{@docRoot}/serialized-form.html#java.time.LocalDateTime">datetime</a> excluding the one byte header
+     *  // the <a href="{@docRoot}/serialized-form.html#java.time.ZoneOffset">offset</a> excluding the one byte header
+     * </pre>
+     *
+     * @return the instance of {@code Ser}, not null
+     */
+    @java.io.Serial
+    private Object writeReplace() {
+        return new Ser(Ser.OFFSET_DATE_TIME_TYPE, this);
+    }
+
+    /**
+     * Defend against malicious streams.
+     *
+     * @param s the stream to read
+     * @throws InvalidObjectException always
+     */
+    @java.io.Serial
+    private void readObject(ObjectInputStream s) throws InvalidObjectException {
+        throw new InvalidObjectException("Deserialization via serialization delegate");
+    }
+
+    void writeExternal(ObjectOutput out) throws IOException {
+        dateTime.writeExternal(out);
+        offset.writeExternal(out);
+    }
+
+    static OffsetDateTime readExternal(ObjectInput in) throws IOException, ClassNotFoundException {
+        LocalDateTime dateTime = LocalDateTime.readExternal(in);
+        ZoneOffset offset = ZoneOffset.readExternal(in);
+        return OffsetDateTime.of(dateTime, offset);
     }
 
 }

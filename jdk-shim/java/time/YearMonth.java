@@ -73,6 +73,11 @@ import static java.time.temporal.ChronoUnit.MILLENNIA;
 import static java.time.temporal.ChronoUnit.MONTHS;
 import static java.time.temporal.ChronoUnit.YEARS;
 
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.time.chrono.Chronology;
 import java.time.chrono.IsoChronology;
@@ -129,6 +134,8 @@ public final class YearMonth
     /**
      * Serialization version.
      */
+    @java.io.Serial
+    private static final long serialVersionUID = 4183400860270640070L;
     /**
      * Parser.
      */
@@ -807,7 +814,7 @@ public final class YearMonth
                 default -> throw new UnsupportedTemporalTypeException("Unsupported unit: " + unit);
             };
         }
-        return (YearMonth) unit.addTo(this, amountToAdd);
+        return unit.addTo(this, amountToAdd);
     }
 
     /**
@@ -1204,5 +1211,43 @@ public final class YearMonth
     }
 
     //-----------------------------------------------------------------------
+    /**
+     * Writes the object using a
+     * <a href="{@docRoot}/serialized-form.html#java.time.Ser">dedicated serialized form</a>.
+     * @serialData
+     * <pre>
+     *  out.writeByte(12);  // identifies a YearMonth
+     *  out.writeInt(year);
+     *  out.writeByte(month);
+     * </pre>
+     *
+     * @return the instance of {@code Ser}, not null
+     */
+    @java.io.Serial
+    private Object writeReplace() {
+        return new Ser(Ser.YEAR_MONTH_TYPE, this);
+    }
+
+    /**
+     * Defend against malicious streams.
+     *
+     * @param s the stream to read
+     * @throws InvalidObjectException always
+     */
+    @java.io.Serial
+    private void readObject(ObjectInputStream s) throws InvalidObjectException {
+        throw new InvalidObjectException("Deserialization via serialization delegate");
+    }
+
+    void writeExternal(DataOutput out) throws IOException {
+        out.writeInt(year);
+        out.writeByte(month);
+    }
+
+    static YearMonth readExternal(DataInput in) throws IOException {
+        int year = in.readInt();
+        byte month = in.readByte();
+        return YearMonth.of(year, month);
+    }
 
 }

@@ -65,7 +65,11 @@ import static java.time.temporal.ChronoField.INSTANT_SECONDS;
 import static java.time.temporal.ChronoField.NANO_OF_SECOND;
 import static java.time.temporal.ChronoField.OFFSET_SECONDS;
 
+import java.io.DataOutput;
+import java.io.IOException;
 import java.io.ObjectInput;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
 import java.time.chrono.ChronoZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -87,6 +91,7 @@ import java.time.zone.ZoneRules;
 import java.util.List;
 import java.util.Objects;
 
+import jdk.internal.util.DateTimeHelper;
 
 /**
  * A date-time with a time-zone in the ISO-8601 calendar system,
@@ -164,6 +169,9 @@ public final class ZonedDateTime
     /**
      * Serialization version.
      */
+    @java.io.Serial
+    private static final long serialVersionUID = -6260982410461394882L;
+
     /**
      * @serial The local date-time.
      */
@@ -1595,7 +1603,7 @@ public final class ZonedDateTime
                 return resolveInstant(dateTime.plus(amountToAdd, unit));
             }
         }
-        return (ZonedDateTime) unit.addTo(this, amountToAdd);
+        return unit.addTo(this, amountToAdd);
     }
 
     //-----------------------------------------------------------------------
@@ -2215,7 +2223,7 @@ public final class ZonedDateTime
             length += zoneStr.length() + 2;
         }
         var buf = new StringBuilder(length);
-        buf.append(dateTime.toString());
+        DateTimeHelper.formatTo(buf, dateTime);
         buf.append(offsetStr);
         if (zoneStr != null) {
             buf.append('[').append(zoneStr).append(']');
@@ -2224,12 +2232,46 @@ public final class ZonedDateTime
     }
 
     //-----------------------------------------------------------------------
+    /**
+     * Writes the object using a
+     * <a href="{@docRoot}/serialized-form.html#java.time.Ser">dedicated serialized form</a>.
+     * @serialData
+     * <pre>
+     *  out.writeByte(6);  // identifies a ZonedDateTime
+     *  // the <a href="{@docRoot}/serialized-form.html#java.time.LocalDateTime">dateTime</a> excluding the one byte header
+     *  // the <a href="{@docRoot}/serialized-form.html#java.time.ZoneOffset">offset</a> excluding the one byte header
+     *  // the <a href="{@docRoot}/serialized-form.html#java.time.ZoneId">zone ID</a> excluding the one byte header
+     * </pre>
+     *
+     * @return the instance of {@code Ser}, not null
+     */
+    @java.io.Serial
+    private Object writeReplace() {
+        return new Ser(Ser.ZONE_DATE_TIME_TYPE, this);
+    }
 
-    public long toEpochSecond() { return dateTime.toEpochSecond(offset); }
+    /**
+     * Defend against malicious streams.
+     *
+     * @param s the stream to read
+     * @throws InvalidObjectException always
+     */
+    @java.io.Serial
+    private void readObject(ObjectInputStream s) throws InvalidObjectException {
+        throw new InvalidObjectException("Deserialization via serialization delegate");
+    }
 
-    public Instant toInstant() { throw new UnsupportedOperationException("stub"); }
+    void writeExternal(DataOutput out) throws IOException {
+        dateTime.writeExternal(out);
+        offset.writeExternal(out);
+        zone.write(out);
+    }
 
-    @Override
-    public int compareTo(ChronoZonedDateTime<?> other) { throw new UnsupportedOperationException("stub"); }
+    static ZonedDateTime readExternal(ObjectInput in) throws IOException, ClassNotFoundException {
+        LocalDateTime dateTime = LocalDateTime.readExternal(in);
+        ZoneOffset offset = ZoneOffset.readExternal(in);
+        ZoneId zone = (ZoneId) Ser.read(in);
+        return ZonedDateTime.ofLenient(dateTime, offset, zone);
+    }
 
 }

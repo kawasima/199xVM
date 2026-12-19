@@ -79,6 +79,11 @@ import static java.time.temporal.ChronoUnit.MONTHS;
 import static java.time.temporal.ChronoUnit.WEEKS;
 import static java.time.temporal.TemporalAdjusters.nextOrSame;
 
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.ObjectStreamException;
 import java.io.Serializable;
 import java.time.DateTimeException;
@@ -93,7 +98,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -185,15 +189,7 @@ public abstract class AbstractChronology implements Chronology {
             registerChrono(MinguoChronology.INSTANCE);
             registerChrono(ThaiBuddhistChronology.INSTANCE);
 
-            // Register Chronologies from the ServiceLoader
-            ServiceLoader<AbstractChronology> loader = ServiceLoader.load(AbstractChronology.class, null);
-            for (AbstractChronology chrono : loader) {
-                String id = chrono.getId();
-                if (id.equals("ISO") || registerChrono(chrono) != null) {
-                    // Log the attempt to replace an existing Chronology
-                    System.err.println("WARNING: Ignoring duplicate Chronology, from ServiceLoader configuration " + id);
-                }
-            }
+            // 199xVM: the shim has no ServiceLoader, so no Chronology is provided by the application.
 
             // finally, register IsoChronology to mark initialization is complete
             registerChrono(IsoChronology.INSTANCE);
@@ -227,14 +223,7 @@ public abstract class AbstractChronology implements Chronology {
             // If not found, do the initialization (once) and repeat the lookup
         } while (initCache());
 
-        // Look for a Chronology using ServiceLoader of the Thread's ContextClassLoader
-        // Application provided Chronologies must not be cached
-        ServiceLoader<Chronology> loader = ServiceLoader.load(Chronology.class);
-        for (Chronology chrono : loader) {
-            if (type.equals(chrono.getCalendarType())) {
-                return chrono;
-            }
-        }
+        // 199xVM: the shim has no ServiceLoader, so no Chronology is provided by the application.
         throw new DateTimeException("Unknown calendar system: " + type);
     }
 
@@ -259,14 +248,7 @@ public abstract class AbstractChronology implements Chronology {
             // If not found, do the initialization (once) and repeat the lookup
         } while (initCache());
 
-        // Look for a Chronology using ServiceLoader of the Thread's ContextClassLoader
-        // Application provided Chronologies must not be cached
-        ServiceLoader<Chronology> loader = ServiceLoader.load(Chronology.class);
-        for (Chronology chrono : loader) {
-            if (id.equals(chrono.getId()) || id.equals(chrono.getCalendarType())) {
-                return chrono;
-            }
-        }
+        // 199xVM: the shim has no ServiceLoader, so no Chronology is provided by the application.
         throw new DateTimeException("Unknown chronology: " + id);
     }
 
@@ -299,11 +281,7 @@ public abstract class AbstractChronology implements Chronology {
         initCache();       // force initialization
         HashSet<Chronology> chronos = new HashSet<>(CHRONOS_BY_ID.values());
 
-        /// Add in Chronologies from the ServiceLoader configuration
-        ServiceLoader<Chronology> loader = ServiceLoader.load(Chronology.class);
-        for (Chronology chrono : loader) {
-            chronos.add(chrono);
-        }
+        // 199xVM: the shim has no ServiceLoader, so no Chronology is provided by the application.
         return chronos;
     }
 
@@ -717,8 +695,29 @@ public abstract class AbstractChronology implements Chronology {
      *
      * @return the instance of {@code Ser}, not null
      */
+    @java.io.Serial
     Object writeReplace() {
         return new Ser(Ser.CHRONO_TYPE, (Serializable)this);
+    }
+
+    /**
+     * Defend against malicious streams.
+     *
+     * @param s the stream to read
+     * @throws java.io.InvalidObjectException always
+     */
+    @java.io.Serial
+    private void readObject(ObjectInputStream s) throws ObjectStreamException {
+        throw new InvalidObjectException("Deserialization via serialization delegate");
+    }
+
+    void writeExternal(DataOutput out) throws IOException {
+        out.writeUTF(getId());
+    }
+
+    static Chronology readExternal(DataInput in) throws IOException {
+        String id = in.readUTF();
+        return Chronology.of(id);
     }
 
 }

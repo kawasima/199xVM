@@ -50,7 +50,7 @@ import java.util.Objects;
  *    private InstantSource source;  // dependency inject
  *    ...
  *    public void process(Instant endInstant) {
- *      if (source.instant().isAfter(endInstant)) {
+ *      if (source.instant().isAfter(endInstant) {
  *        ...
  *      }
  *    }
@@ -118,10 +118,34 @@ public interface InstantSource {
     /**
      * Obtains a source that returns instants from the specified source truncated to
      * the nearest occurrence of the specified duration.
+     * <p>
+     * This source will only tick as per the specified duration. Thus, if the
+     * duration is half a second, the source will return instants truncated to the
+     * half second.
+     * <p>
+     * The tick duration must be positive. If it has a part smaller than a whole
+     * millisecond, then the whole duration must divide into one second without
+     * leaving a remainder. All normal tick durations will match these criteria,
+     * including any multiple of hours, minutes, seconds and milliseconds, and
+     * sensible nanosecond durations, such as 20ns, 250,000ns and 500,000ns.
+     * <p>
+     * A duration of zero or one nanosecond would have no truncation effect. Passing
+     * one of these will return the underlying source.
+     * <p>
+     * Implementations may use a caching strategy for performance reasons. As such,
+     * it is possible that the start of the requested duration observed via this
+     * source will be later than that observed directly via the underlying source.
+     * <p>
+     * The returned implementation is immutable, thread-safe and
+     * {@code Serializable} providing that the base source is.
      *
      * @param baseSource  the base source to base the ticking source on, not null
      * @param tickDuration  the duration of each visible tick, not negative, not null
      * @return a source that ticks in whole units of the duration, not null
+     * @throws IllegalArgumentException if the duration is negative, or has a
+     *  part smaller than a whole millisecond such that the whole duration is not
+     *  divisible into one second
+     * @throws ArithmeticException if the duration is too large to be represented as nanos
      */
     static InstantSource tick(InstantSource baseSource, Duration tickDuration) {
         Objects.requireNonNull(baseSource, "baseSource");
@@ -131,6 +155,13 @@ public interface InstantSource {
     //-----------------------------------------------------------------------
     /**
      * Obtains a source that always returns the same instant.
+     * <p>
+     * This source simply returns the specified instant.
+     * As such, it is not a source that represents the current instant.
+     * The main use case for this is in testing, where the fixed source ensures
+     * tests are not dependent on the current source.
+     * <p>
+     * The returned implementation is immutable, thread-safe and {@code Serializable}.
      *
      * @param fixedInstant  the instant to use, not null
      * @return a source that always returns the same instant, not null
@@ -143,6 +174,17 @@ public interface InstantSource {
     /**
      * Obtains a source that returns instants from the specified source with the
      * specified duration added.
+     * <p>
+     * This source wraps another source, returning instants that are later by the
+     * specified duration. If the duration is negative, the instants will be
+     * earlier than the current date and time.
+     * The main use case for this is to simulate running in the future or in the past.
+     * <p>
+     * A duration of zero would have no offsetting effect.
+     * Passing zero will return the underlying source.
+     * <p>
+     * The returned implementation is immutable, thread-safe and {@code Serializable}
+     * providing that the base source is.
      *
      * @param baseSource  the base source to add the duration to, not null
      * @param offsetDuration  the duration to add, not null
@@ -156,6 +198,8 @@ public interface InstantSource {
     //-----------------------------------------------------------------------
     /**
      * Gets the current instant of the source.
+     * <p>
+     * This returns an instant representing the current instant as defined by the source.
      *
      * @return the current instant from this source, not null
      * @throws DateTimeException if the instant cannot be obtained, not thrown by most implementations
@@ -165,6 +209,14 @@ public interface InstantSource {
     //-------------------------------------------------------------------------
     /**
      * Gets the current millisecond instant of the source.
+     * <p>
+     * This returns the millisecond-based instant, measured from 1970-01-01T00:00Z (UTC).
+     * This is equivalent to the definition of {@link System#currentTimeMillis()}.
+     * <p>
+     * Most applications should avoid this method and use {@link Instant} to represent
+     * an instant on the time-line rather than a raw millisecond value.
+     * This method is provided to allow the use of the source in high performance use cases
+     * where the creation of an object would be unacceptable.
      *
      * @implSpec
      * The default implementation calls {@link #instant()}.
@@ -180,12 +232,22 @@ public interface InstantSource {
     //-----------------------------------------------------------------------
     /**
      * Returns a clock with the specified time-zone.
+     * <p>
+     * This returns a {@link Clock}, which is an extension of this interface
+     * that combines this source and the specified time-zone.
+     * <p>
+     * The returned implementation is immutable, thread-safe and {@code Serializable}
+     * providing that this source is.
+     *
+     * @implSpec
+     * The default implementation returns an immutable, thread-safe and
+     * {@code Serializable} subclass of {@link Clock} that combines this
+     * source and the specified zone.
      *
      * @param zone  the time-zone to use, not null
      * @return a clock based on this source with the specified time-zone, not null
      */
     default Clock withZone(ZoneId zone) {
-        Objects.requireNonNull(zone, "zone");
         return new SourceClock(this, zone);
     }
 

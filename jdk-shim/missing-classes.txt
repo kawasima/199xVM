@@ -30,34 +30,6 @@ java/security/NoSuchAlgorithmException
 java/security/Permissions
 java/security/Policy
 java/text/AttributedString
-java/text/DateFormatSymbols
-java/text/DecimalFormat
-java/text/NumberFormat
-java/text/StringBufFactory
-java/text/StringBufFactory$StringBufferImpl
-java/text/StringBufFactory$StringBuilderImpl
-java/text/Normalizer
-java/text/Normalizer$Form
-java/time/chrono/ChronoLocalDateImpl
-java/time/chrono/ChronoLocalDateTimeImpl
-java/time/chrono/ChronoPeriodImpl
-java/time/chrono/ChronoZonedDateTimeImpl
-java/time/chrono/HijrahChronology
-java/time/chrono/IsoEra
-java/time/chrono/JapaneseChronology
-java/time/chrono/MinguoChronology
-java/time/chrono/Ser
-java/time/chrono/ThaiBuddhistChronology
-java/time/format/DateTimeParseContext
-java/time/format/DateTimePrintContext
-java/time/format/DateTimeTextProvider
-java/time/format/DateTimeTextProvider$LocaleStore
-java/time/format/Parsed
-java/time/format/ZoneName
-java/time/temporal/TemporalAdjusters
-java/time/temporal/WeekFields
-java/time/zone/Ser
-java/time/zone/ZoneRulesProvider
 java/util/ArrayPrefixHelpers
 java/util/ArrayPrefixHelpers$CumulateTask
 java/util/ArrayPrefixHelpers$DoubleCumulateTask
@@ -75,14 +47,6 @@ java/util/ServiceLoader
 java/util/concurrent/ThreadLocalRandom
 jdk/internal/access/JavaObjectInputStreamAccess
 jdk/internal/misc/Unsafe
-jdk/internal/util/DateTimeHelper
-jdk/internal/util/DecimalDigits
-sun/text/spi/JavaTimeDateTimePatternProvider
-sun/util/locale/provider/CalendarDataUtility
-sun/util/locale/provider/LocaleProviderAdapter
-sun/util/locale/provider/LocaleResources
-sun/util/locale/provider/TimeZoneNameUtility
-sun/text/Normalizer
 
 # Reached through the SharedSecrets accessor of an area the shim does not
 # have; each is loaded only when its accessor is called.
@@ -92,7 +56,6 @@ java/io/ObjectInputFilter$Config
 java/io/RandomAccessFile
 java/lang/module/ModuleDescriptor
 java/net/HttpCookie
-java/nio/Buffer
 java/security/Security
 java/security/Signature
 java/security/spec/EncodedKeySpec
@@ -142,6 +105,8 @@ sun/text/RuleBasedBreakIterator
 
 # The time zone database: lib/tzdb.dat, which the VM has no file for, and
 # what reading it takes.
+java/io/DataInputStream
+java/util/concurrent/CopyOnWriteArrayList
 sun/util/calendar/ZoneInfoFile
 
 # Currency reads java/util/currency.data, a resource of java.base the VM

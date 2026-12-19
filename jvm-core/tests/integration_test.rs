@@ -1867,3 +1867,26 @@ fn text_formats_and_calendar_use_locale_data() {
         )
     );
 }
+
+// Expected values from JDK 25 (java --limit-modules java.base, en_US, UTC).
+#[test]
+fn date_time_formatter_formats_and_parses_with_locale_data() {
+    let result = run_jar_test("DateTimeFormatTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        concat!(
+            "2026-12-19|2026-12-19T22:05:30.123|2026-12-19T22:05:30.123+09:00|2026-12-19T13:05:30.123Z|2026-W51-6|2026-353|20261219\n",
+            "2026-12-19T10:15:30|2026-12-19T01:15:30Z|1797642930500\n",
+            "Saturday, December 19, 2026 10:05 PM|Sat, 19 Dec 2026|AD 2026 Q4 4th quarter December|Anno Domini 2026-12-19T22:05:30.123 +09:00\n",
+            "2026-12-19T22:05|2026-12-19|07:45|2026-03-01\n",
+            "Text 'Funday, December 19, 2026 10:05 PM' could not be parsed at index 0|0\n",
+            "Sat, 19 Dec 2026 22:05:30 GMT|Sat, 19 Dec 2026 22:05:30 +0900|2008-06-03T11:05:30Z\n",
+            "Saturday, December 19, 2026|December 19, 2026|Dec 19, 2026|12/19/26|10:05\u{202f}PM|Dec 19, 2026, 10:05:30\u{202f}PM\n",
+            "May,Wednesday May,Wed M,W September\n",
+            "MONDAY,4,51,51,53,2026,6 SUNDAY,1,51,51,1,2027,7 2027-W01-6\n",
+            "2026-12-31 2026-12-07 2026-12-25 2026-12-19 2026-12-08 2026-12-27 2027-01-01 12\n",
+            "Japanese Reiwa 8-12-19|Reiwa 8-12-19|December 19, 8 Reiwa\n",
+            "2026-12-19T22:05:30Z|1797717930000|2001-09-09T01:46:40Z|2026-12-19 353 Saturday|22:05:30.123 pm",
+        )
+    );
+}
