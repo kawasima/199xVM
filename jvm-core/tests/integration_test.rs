@@ -1514,34 +1514,94 @@ fn load_jar_and_run() {
 
 #[test]
 fn load_jar_resource() {
+    use jvm_core::interpreter::LoaderId;
     let mut vm = jvm_core::interpreter::Vm::new();
     vm.load_boot_jar(shim_bundle()).expect("load the shim");
     vm.load_jar(jar_loader_test_jar()).expect("load_jar failed");
-    assert!(vm.has_resource("resource.txt"), "resource.txt not found");
-    assert!(!vm.resources.contains_key("resource.txt"),
-        "resource.txt should remain compressed until first access");
-    let data = vm.read_resource("resource.txt")
+    // The class path's resources are the system loader's, not the bootstrap loader's.
+    assert_eq!(vm.find_resources(LoaderId::SYSTEM, "resource.txt"), vec![0]);
+    assert!(vm.find_resources(LoaderId::BOOTSTRAP, "resource.txt").is_empty());
+    let data = vm.read_resource(LoaderId::SYSTEM, 0, "resource.txt")
         .expect("read_resource failed")
         .expect("resource.txt missing");
-    assert!(vm.resources.contains_key("resource.txt"),
-        "resource.txt should be cached after first access");
     let text = std::str::from_utf8(&data).unwrap().trim();
     assert_eq!(text, "hello from jar resource");
 }
 
 #[test]
-fn shim_bundle_resources_are_read_on_first_access() {
+fn shim_bundle_resources_are_the_bootstrap_loaders() {
+    use jvm_core::interpreter::LoaderId;
     let mut vm = jvm_core::interpreter::Vm::new();
     vm.load_boot_jar(shim_bundle()).expect("load the shim");
     let name = "jdk/internal/icu/impl/data/icudt76b/nfc.nrm";
-    assert!(vm.has_resource(name), "{name} not found");
-    assert!(!vm.resources.contains_key(name),
-        "{name} should not be read until first access");
-    let data = vm.read_resource(name)
+    assert_eq!(vm.find_resources(LoaderId::BOOTSTRAP, name), vec![0]);
+    assert!(vm.find_resources(LoaderId::SYSTEM, name).is_empty());
+    let data = vm.read_resource(LoaderId::BOOTSTRAP, 0, name)
         .expect("read_resource failed")
         .expect("resource missing");
     // An ICU data file names its data format at offset 12.
     assert_eq!(&data[12..16], b"Nrm2");
+}
+
+/// The JARs of resources that ResourceLookupTest reads after the test JAR
+/// on the class path: both hold `resourcetest/greeting.txt` ("first",
+/// "second"), the second also `resourcetest/second-only.txt`. Their entries
+/// were last modified on 2024-09-05 at 19:03:32.
+fn resource_lookup_class_path() -> [Vec<u8>; 2] {
+    use std::io::Write;
+    let jar = |entries: &[(&str, &str)]| {
+        let mut jar = Vec::new();
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut jar));
+        let time = zip::DateTime::from_date_and_time(2024, 9, 5, 19, 3, 32).unwrap();
+        for (name, text) in entries {
+            writer.start_file(*name, zip::write::SimpleFileOptions::default().last_modified_time(time)).unwrap();
+            writer.write_all(text.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        jar
+    };
+    [
+        jar(&[("resourcetest/greeting.txt", "first\n")]),
+        jar(&[("resourcetest/greeting.txt", "second\n"), ("resourcetest/second-only.txt", "second only\n")]),
+    ]
+}
+
+fn run_resource_lookup_test(method: &str) -> String {
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("load the test JAR");
+    for jar in resource_lookup_class_path() {
+        vm.load_jar(&jar).expect("load a resource JAR");
+    }
+    match vm.invoke_static_threaded("ResourceLookupTest", method, "()Ljava/lang/String;", vec![]) {
+        Ok(v) => jvalue_to_string(&v),
+        Err(e) => format!("ERROR: {e}"),
+    }
+}
+
+// Expected values from JDK 25, with the two resource JARs after the test
+// classes on the class path.
+#[test]
+fn resource_lookup_through_class_loaders() {
+    assert_eq!(
+        run_resource_lookup_test("run"),
+        "first|first|cafebabe|cafebabe|second only|first|first|[first, second]|1|2|null|0|true|\
+         second only|first|1|12|12|second only|true|false|null|null|null|null|false|text/plain|image/png|2"
+    );
+}
+
+// The JDK's URLs are jar: URLs of the JAR files and jrt: URLs of the
+// runtime image, and its jar: connection reports the JAR file's time; the
+// VM's are resource: URLs of the JARs it loaded, whose connection reports
+// the entry's time. The other values are the JDK's.
+#[test]
+fn resource_urls_name_the_loader_and_the_jar() {
+    assert_eq!(
+        run_resource_lookup_test("urls"),
+        "resource:/app/1/resourcetest/greeting.txt|resource:/app/2/resourcetest/greeting.txt|resource||\
+         /app/1/resourcetest/greeting.txt|false|true|true|resource:/app/1/resourcetest/greeting.txt|true|\
+         second only|FileNotFoundException|resource:/boot/0/java/lang/Object.class|1725563012000"
+    );
 }
 
 #[test]

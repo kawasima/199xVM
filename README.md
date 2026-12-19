@@ -98,7 +98,7 @@ Status labels:
 
 ## JAR loader
 
-199xVM can load classes directly from JAR files at runtime via `Vm::load_jar()`. The Rust `zip` crate (WASM-compatible) parses the ZIP central directory up front, but individual class/resource entries are decompressed only on first access. Non-class resources remain addressable through `ClassLoader.getResourceAsStream()`.
+199xVM can load classes directly from JAR files at runtime via `Vm::load_jar()`. The Rust `zip` crate (WASM-compatible) parses the ZIP central directory up front, but individual class/resource entries are decompressed only on first access. Each JAR goes on the class path of the loader it is loaded for, and its entries are that loader's resources: `ClassLoader.getResource()` delegates to the parent as in the JDK, and returns a `resource:/<loader>/<jar>/<name>` URL (for example `resource:/app/1/META-INF/MANIFEST.MF`) that `openStream()` reads (see `sun.net.www.protocol.resource.Handler` in the shim).
 
 The JDK shim, `jdk-shim/bundle.bin`, is itself an uncompressed JAR that `Vm::load_boot_jar()` loads the same way for the bootstrap class loader. Its non-class entries are the resources of `java.base` (for example the ICU normalization data under `jdk/internal/icu/impl/data/`), which `build-shim.sh` takes from the files beside the shim sources, and which are read only when a class asks for them.
 

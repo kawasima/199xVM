@@ -185,7 +185,7 @@ fn bench_lazy_jar_load_and_read_resource(c: &mut Criterion) {
         b.iter(|| {
             let mut vm = jvm_core::interpreter::Vm::new();
             vm.load_jar(jar_loader_test_jar()).expect("load test jar");
-            let data = vm.read_resource("resource.txt")
+            let data = vm.read_resource(jvm_core::interpreter::LoaderId::SYSTEM, 0, "resource.txt")
                 .expect("read resource")
                 .expect("resource.txt missing");
             assert_eq!(std::str::from_utf8(&data).expect("utf8").trim(), "hello from jar resource");

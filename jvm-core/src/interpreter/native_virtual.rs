@@ -358,71 +358,6 @@ impl super::Vm {
                     Some(JValue::Void)
                 }
             }
-            "getResource" => {
-                let name = args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| r.borrow().as_java_string().map(|s| s.to_owned()))
-                    .unwrap_or_default();
-                let normalized = name.strip_prefix('/').unwrap_or(&name);
-                if self.has_resource(normalized) {
-                    let url = JObject::new("java/net/URL");
-                    url.borrow_mut().fields.insert("protocol".to_owned(),
-                        JValue::Ref(Some(self.intern_string("bundle"))));
-                    url.borrow_mut().fields.insert("host".to_owned(),
-                        JValue::Ref(Some(self.intern_string(""))));
-                    url.borrow_mut().fields.insert("port".to_owned(), JValue::Int(-1));
-                    url.borrow_mut().fields.insert("file".to_owned(),
-                        JValue::Ref(Some(self.intern_string(format!("/{normalized}")))));
-                    url.borrow_mut().fields.insert("ref".to_owned(), JValue::Ref(None));
-                    Some(JValue::Ref(Some(url)))
-                } else {
-                    Some(JValue::Ref(None))
-                }
-            }
-            "getResourceAsStream" => {
-                let name = args
-                    .first()
-                    .and_then(|v| v.as_ref())
-                    .and_then(|r| r.borrow().as_java_string().map(|s| s.to_owned()))
-                    .unwrap_or_default();
-                let normalized = name.strip_prefix('/').unwrap_or(&name);
-                match self.read_resource(normalized) {
-                    Ok(Some(data)) => {
-                        // Create a [B array with the resource bytes
-                        let elems: Vec<JValue> = data.iter().map(|&b| JValue::Int(b as i8 as i32)).collect();
-                        let byte_array = JObject::new_array("[B", elems);
-                        // Create ByteArrayInputStream via its constructor logic
-                        let bais = JObject::new("java/io/ByteArrayInputStream");
-                        bais.borrow_mut().fields.insert("buf".to_owned(), JValue::Ref(Some(byte_array)));
-                        bais.borrow_mut().fields.insert("pos".to_owned(), JValue::Int(0));
-                        bais.borrow_mut().fields.insert("count".to_owned(), JValue::Int(data.len() as i32));
-                        bais.borrow_mut().fields.insert("mark".to_owned(), JValue::Int(0));
-                        Some(JValue::Ref(Some(bais)))
-                    }
-                    Ok(None) => Some(JValue::Ref(None)),
-                    Err(err) => {
-                        self.throw_runtime_exception(&format!(
-                            "getResourceAsStream({normalized}): {err}"
-                        ));
-                        Some(JValue::Void)
-                    }
-                }
-            }
-            "findResource" => {
-                // Return null — resources are accessed via getResourceAsStream
-                Some(JValue::Ref(None))
-            }
-            "findResources" => {
-                // Return empty Enumeration via Collections.emptyEnumeration()
-                match self.invoke_static(
-                    "java/util/Collections", "emptyEnumeration",
-                    "()Ljava/util/Enumeration;", vec![],
-                ) {
-                    Ok(v) => Some(v),
-                    Err(_) => Some(JValue::Ref(None)),
-                }
-            }
             _ => None,
         }
     }
@@ -505,7 +440,7 @@ impl super::Vm {
         // ClassLoader methods must dispatch on the resolved owner (`_class_name`), not the
         // runtime class of `this`, so that subclasses of ClassLoader also hit these stubs.
         // Guard on method name first to avoid super-chain walks on unrelated calls.
-        if matches!(method_name, "loadClass" | "findClass" | "findLoadedClass" | "defineClass" | "getResource" | "getResourceAsStream" | "findResource" | "findResources")
+        if matches!(method_name, "loadClass" | "findClass" | "findLoadedClass" | "defineClass")
             && self.is_classloader(this)
         {
             if let Some(v) = self.native_classloader(this, method_name, _args) {
@@ -1311,34 +1246,5 @@ impl super::Vm {
             }
             _ => None,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::{JarEntryRef, Vm};
-    use crate::heap::{JObject, JValue};
-
-    #[test]
-    fn get_resource_as_stream_raises_runtime_exception_on_lazy_read_error() {
-        let mut vm = Vm::new();
-        vm.load_jar(include_bytes!("../../tests/test.jar")).expect("load test jar");
-        vm.pending_resources.insert(
-            "broken.txt".to_owned(),
-            JarEntryRef {
-                jar_id: 0,
-                entry_index: 999,
-                entry_name: "broken.txt".to_owned(),
-            },
-        );
-
-        let arg = JValue::Ref(Some(JObject::new_string("broken.txt")));
-        let classloader = JObject::new("java/lang/ClassLoader");
-        let result = vm.native_classloader(&classloader, "getResourceAsStream", &[arg]);
-
-        assert!(matches!(result, Some(JValue::Void)));
-        let err = vm.pending_exception_err().expect("pending exception");
-        assert!(err.contains("java/lang/RuntimeException"), "unexpected error: {err}");
-        assert!(err.contains("broken.txt"), "unexpected error: {err}");
     }
 }

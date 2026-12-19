@@ -20,7 +20,8 @@ use crate::class_file::{
 use cp_cache::{Resolved, ResolvedFieldEntry};
 use crate::heap::{JavaStringValue, JObject, JRef, JValue};
 use rustc_hash::FxHashMap;
-use class_identity::{ClassId, ClassIdentityRegistry, ClassKind, ClassRecord, DefineClassError, LoaderId};
+use class_identity::{ClassId, ClassIdentityRegistry, ClassKind, ClassRecord, DefineClassError};
+pub use class_identity::LoaderId;
 pub(crate) use method::Method;
 
 type OwnedJarArchive = zip::ZipArchive<std::io::Cursor<Vec<u8>>>;
@@ -588,13 +589,52 @@ pub struct Vm {
     pub(in crate::interpreter) scheduler: Scheduler,
     /// Object monitors keyed by object identity (Rc pointer address).
     monitors: HashMap<usize, Monitor>,
-    /// Bounded LRU cache for compiled host-side regular expressions.
-    /// Materialized non-class resources from loaded JARs, keyed by path.
-    pub resources: HashMap<String, Vec<u8>>,
-    /// Non-class resources that still point at compressed JAR entries.
-    pending_resources: HashMap<String, JarEntryRef>,
     /// Parsed ZIP archives kept alive so lazy entry reads do not re-scan the central directory.
     jar_archives: Vec<OwnedJarArchive>,
+    /// The class path of each built-in class loader: the JARs loaded for it,
+    /// as indices into `jar_archives`, in the order they were loaded. A
+    /// loader's resources are the entries of these JARs.
+    class_paths: HashMap<LoaderId, Vec<usize>>,
+}
+
+/// The built-in class loader a `resource:` URL names
+/// (`sun.net.www.protocol.resource.Handler`): `boot` for the bootstrap
+/// loader, `app` for the system (application) loader.
+pub(in crate::interpreter) fn builtin_loader_named(name: &str) -> Option<LoaderId> {
+    match name {
+        "boot" => Some(LoaderId::BOOTSTRAP),
+        "app" => Some(LoaderId::SYSTEM),
+        _ => None,
+    }
+}
+
+/// The time a JAR entry was last modified, in milliseconds since the epoch,
+/// as `ZipEntry.getTime` gives it: the modification time of its extended
+/// timestamp field if it has one, else its MS-DOS date and time, which
+/// `ZipEntry` reads in the default time zone, UTC in this VM. 0 when the
+/// entry has neither.
+fn jar_entry_time(file: &zip::read::ZipFile<'_>) -> i64 {
+    let extended = file.extra_data_fields().find_map(|field| match field {
+        zip::extra_fields::ExtraField::ExtendedTimestamp(timestamp) => timestamp.mod_time(),
+        _ => None,
+    });
+    if let Some(seconds) = extended {
+        return i64::from(seconds) * 1000;
+    }
+    let Some(time) = file.last_modified() else {
+        return 0;
+    };
+    // Days from 1970-01-01 to the date in the proleptic Gregorian calendar
+    // (the days_from_civil algorithm of Howard Hinnant).
+    let (month, day) = (i64::from(time.month()), i64::from(time.day()));
+    let year = i64::from(time.year()) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = i64::from(time.hour()) * 3600 + i64::from(time.minute()) * 60 + i64::from(time.second());
+    (days * 86_400 + seconds) * 1000
 }
 
 impl Vm {
@@ -630,9 +670,8 @@ impl Vm {
             system_classloader: None,
             scheduler: Scheduler::new(),
             monitors: HashMap::new(),
-            resources: HashMap::new(),
-            pending_resources: HashMap::new(),
             jar_archives: Vec::new(),
+            class_paths: HashMap::new(),
         }
     }
 
@@ -1204,11 +1243,10 @@ impl Vm {
     }
 
     /// Load classes and resources from a JAR (ZIP) byte array.
-    /// `.class` entries are registered lazily from their ZIP entry metadata; all other
-    /// non-directory entries are recorded and decompressed only on first access.
-    /// A resource name that a JAR loaded earlier already has keeps that JAR's
-    /// resource, as a class loader finds the bootstrap loader's resources
-    /// first and then the class path in order.
+    /// `.class` entries are registered lazily from their ZIP entry metadata.
+    /// The JAR goes at the end of the class path of `defining_loader`, whose
+    /// resources are then its entries too; an entry is decompressed only
+    /// when it is read.
     ///
     /// The ZIP entry path is treated as the canonical class name (`pkg/Foo.class` -> `pkg/Foo`).
     /// We intentionally do not scan class bodies to recover mismatched internal names:
@@ -1221,7 +1259,6 @@ impl Vm {
             .map_err(|e| format!("Invalid JAR/ZIP: {e}"))?;
         let jar_id = self.jar_archives.len();
         let mut class_entries = Vec::new();
-        let mut resource_entries = Vec::new();
         let mut count = 0;
         for i in 0..archive.len() {
             let file = archive.by_index(i)
@@ -1233,39 +1270,65 @@ impl Vm {
                     class_entries.push((class_name.to_owned(), entry));
                     count += 1;
                 }
-            } else if !name.ends_with('/') {
-                resource_entries.push((name, entry));
             }
         }
         self.jar_archives.push(archive);
+        self.class_paths.entry(defining_loader).or_default().push(jar_id);
         for (class_name, entry) in class_entries {
             self.load_lazy_jar_entry(defining_loader, class_name, entry);
-        }
-        for (name, entry) in resource_entries {
-            if !self.has_resource(&name) {
-                self.pending_resources.insert(name, entry);
-            }
         }
         Ok(count)
     }
 
-    pub fn has_resource(&self, name: &str) -> bool {
-        let normalized = name.strip_prefix('/').unwrap_or(name);
-        self.resources.contains_key(normalized) || self.pending_resources.contains_key(normalized)
+    /// The positions on the class path of the built-in `loader` of the JARs
+    /// that hold a resource named `name`, first one first. A name is
+    /// looked up as `ZipFile.getEntry` looks it up: a directory entry is
+    /// found also by its name without the trailing slash.
+    pub fn find_resources(&self, loader: LoaderId, name: &str) -> Vec<usize> {
+        let Some(class_path) = self.class_paths.get(&loader) else {
+            return Vec::new();
+        };
+        (0..class_path.len())
+            .filter(|&jar| self.resource_entry(loader, jar, name).is_some())
+            .collect()
     }
 
-    pub fn read_resource(&mut self, name: &str) -> Result<Option<Vec<u8>>, String> {
-        let normalized = name.strip_prefix('/').unwrap_or(name);
-        if let Some(data) = self.resources.get(normalized) {
-            return Ok(Some(data.clone()));
-        }
-        let Some(entry) = self.pending_resources.get(normalized).cloned() else {
-            return Ok(None);
+    /// The JAR (an index into `jar_archives`) and the index of the entry of
+    /// the resource `name` of the JAR at position `jar` of the class path of
+    /// `loader`.
+    fn resource_entry(&self, loader: LoaderId, jar: usize, name: &str) -> Option<JarEntryRef> {
+        let jar_id = *self.class_paths.get(&loader)?.get(jar)?;
+        let archive = &self.jar_archives[jar_id];
+        let (entry_index, entry_name) = match archive.index_for_name(name) {
+            Some(index) => (index, name.to_owned()),
+            None if !name.is_empty() && !name.ends_with('/') => {
+                let directory = format!("{name}/");
+                (archive.index_for_name(&directory)?, directory)
+            }
+            None => return None,
         };
-        let data = self.read_jar_entry(&entry)?;
-        self.pending_resources.remove(normalized);
-        self.resources.insert(normalized.to_owned(), data.clone());
-        Ok(Some(data))
+        Some(JarEntryRef { jar_id, entry_index, entry_name })
+    }
+
+    /// The bytes of the resource `name` of the JAR at position `jar` of the
+    /// class path of `loader`, decompressed now: `None` when that JAR holds
+    /// no such resource.
+    pub fn read_resource(&mut self, loader: LoaderId, jar: usize, name: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.resource_entry(loader, jar, name) {
+            Some(entry) => self.read_jar_entry(&entry).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The size of the resource `name` of the JAR at position `jar` of the
+    /// class path of `loader`, and the time it was last modified in
+    /// milliseconds since the epoch, as `ZipEntry.getSize` and
+    /// `ZipEntry.getTime` give them: `None` when that JAR holds no such
+    /// resource.
+    pub fn resource_attributes(&mut self, loader: LoaderId, jar: usize, name: &str) -> Option<(u64, i64)> {
+        let entry = self.resource_entry(loader, jar, name)?;
+        let file = self.jar_archives[entry.jar_id].by_index_raw(entry.entry_index).ok()?;
+        Some((file.size(), jar_entry_time(&file)))
     }
 
     /// Parse the class file of `class_id` if it is still pending. A class
@@ -1564,14 +1627,6 @@ impl Vm {
     /// Set `pending_exception` to a `NullPointerException` with an optional detail message.
     pub(in crate::interpreter) fn throw_null_pointer(&mut self, detail: &str) {
         let exc = self.new_vm_exception_message("java/lang/NullPointerException", detail);
-        *self.pending_exception_mut() = Some(exc);
-    }
-
-    /// Set `pending_exception` to a `RuntimeException` with a detail message.
-    pub(in crate::interpreter) fn throw_runtime_exception(&mut self, detail: &str) {
-        let exc = JObject::new("java/lang/RuntimeException");
-        let msg = self.intern_string(detail.to_owned());
-        exc.borrow_mut().fields.insert("detailMessage".to_owned(), JValue::Ref(Some(msg)));
         *self.pending_exception_mut() = Some(exc);
     }
 

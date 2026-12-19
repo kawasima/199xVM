@@ -284,6 +284,55 @@ impl super::Vm {
                     Err(_) => Some(JValue::Void),
                 }
             }
+            ("jdk/internal/loader/VmClassPath", "jarsWith", "(Ljava/lang/String;Ljava/lang/String;)[I") => {
+                let (Some(loader), Some(name)) = (string_arg(_args, 0), string_arg(_args, 1)) else {
+                    self.throw_null_pointer("name");
+                    return Some(JValue::Void);
+                };
+                let jars = super::builtin_loader_named(&loader)
+                    .map(|loader| self.find_resources(loader, &name))
+                    .unwrap_or_default();
+                let class_id = self.primitive_array_class('I');
+                let elements = jars.into_iter().map(|jar| JValue::Int(jar as i32)).collect();
+                Some(self.new_array_for_class_id(class_id, elements).map_or(JValue::Void, |a| JValue::Ref(Some(a))))
+            }
+            ("sun/net/www/protocol/resource/ResourceURLConnection", "attributes", "(Ljava/lang/String;ILjava/lang/String;)[J") => {
+                let Some((loader, jar, name)) = resource_args(_args) else {
+                    self.throw_null_pointer("name");
+                    return Some(JValue::Void);
+                };
+                let attributes = super::builtin_loader_named(&loader)
+                    .zip(usize::try_from(jar).ok())
+                    .and_then(|(loader, jar)| self.resource_attributes(loader, jar, &name));
+                let Some((size, last_modified)) = attributes else {
+                    return Some(JValue::Ref(None));
+                };
+                let class_id = self.primitive_array_class('J');
+                let elements = vec![JValue::Long(size as i64), JValue::Long(last_modified)];
+                Some(self.new_array_for_class_id(class_id, elements).map_or(JValue::Void, |a| JValue::Ref(Some(a))))
+            }
+            ("sun/net/www/protocol/resource/ResourceURLConnection", "read", "(Ljava/lang/String;ILjava/lang/String;)[B") => {
+                let Some((loader, jar, name)) = resource_args(_args) else {
+                    self.throw_null_pointer("name");
+                    return Some(JValue::Void);
+                };
+                let bytes = match super::builtin_loader_named(&loader).zip(usize::try_from(jar).ok()) {
+                    Some((loader, jar)) => self.read_resource(loader, jar, &name),
+                    None => Ok(None),
+                };
+                match bytes {
+                    Ok(Some(bytes)) => {
+                        let class_id = self.primitive_array_class('B');
+                        let elements = bytes.into_iter().map(|b| JValue::Int(i32::from(b as i8))).collect();
+                        Some(self.new_array_for_class_id(class_id, elements).map_or(JValue::Void, |a| JValue::Ref(Some(a))))
+                    }
+                    Ok(None) => Some(JValue::Ref(None)),
+                    Err(err) => {
+                        let _ = self.vm_error("java/io/IOException", err);
+                        Some(JValue::Void)
+                    }
+                }
+            }
             ("java/lang/Double", "doubleToRawLongBits", "(D)J") => {
                 let d = _args.first().map(|v| v.as_double()).unwrap_or(0.0);
                 Some(JValue::Long(d.to_bits() as i64))
@@ -684,4 +733,16 @@ impl super::Vm {
             _ => None,
         }
     }
+}
+
+/// The string argument `index` of a native, `None` when it is null.
+fn string_arg(args: &[JValue], index: usize) -> Option<String> {
+    args.get(index)?.as_ref()?.borrow().java_string_to_string_lossy()
+}
+
+/// The arguments `(String loader, int jar, String name)` that name a
+/// resource of a built-in class loader in the natives of
+/// `ResourceURLConnection`.
+fn resource_args(args: &[JValue]) -> Option<(String, i32, String)> {
+    Some((string_arg(args, 0)?, args.get(1)?.as_int(), string_arg(args, 2)?))
 }

@@ -25,7 +25,10 @@
 
 package jdk.internal.loader;
 
+import java.io.IOException;
+import java.net.URL;
 import java.security.SecureClassLoader;
+import java.util.Enumeration;
 
 /**
  * Create and provides access to the built-in platform and application class
@@ -34,9 +37,11 @@ import java.security.SecureClassLoader;
  *
  * In this VM the boot class loader is the VM's own (null in Java), and the
  * built-in loaders are not BuiltinClassLoaders: the platform loader defines
- * no classes, as the platform classes are all the boot loader's, and the
- * application loader finds its classes on the VM's class path. Both run the
- * delegation of {@link ClassLoader#loadClass(String, boolean)}.
+ * no classes and has no resources, as the platform classes and resources are
+ * all the boot loader's, and the application loader finds its classes and
+ * resources on the VM's class path. Both run the delegation of
+ * {@link ClassLoader#loadClass(String, boolean)} and
+ * {@link ClassLoader#getResource(String)}.
  */
 
 public class ClassLoaders {
@@ -83,6 +88,9 @@ public class ClassLoaders {
      * customizations to be compatible with long standing behavior.
      */
     private static class AppClassLoader extends SecureClassLoader {
+        // the class path, the JARs the VM loaded for this loader
+        private final VmClassPath ucp = new VmClassPath("app");
+
         AppClassLoader(ClassLoader parent) {
             super("app", parent);
         }
@@ -93,5 +101,24 @@ public class ClassLoaders {
          */
         @Override
         protected native Class<?> findClass(String cn) throws ClassNotFoundException;
+
+        /**
+         * Finds a resource with the given name on the class path, as
+         * BuiltinClassLoader finds it on the application class path.
+         */
+        @Override
+        public URL findResource(String name) {
+            return ucp.findResource(name);
+        }
+
+        /**
+         * Returns an enumeration of URL objects to all the resources with the
+         * given name on the class path, as BuiltinClassLoader finds them on
+         * the application class path.
+         */
+        @Override
+        public Enumeration<URL> findResources(String name) throws IOException {
+            return ucp.findResources(name);
+        }
     }
 }

@@ -23,6 +23,7 @@ java/io/StreamCorruptedException
 java/lang/CharacterName
 java/lang/ProcessEnvironment
 java/lang/invoke/SerializedLambda
+java/net/InetSocketAddress
 java/nio/file/FileSystem
 java/nio/file/FileSystems
 java/security/MessageDigest
@@ -115,3 +116,12 @@ java/util/Currency
 
 # The AOT cache, which the VM does not have.
 jdk/internal/misc/CDS
+sun/net/ApplicationProxy
+sun/net/util/ProxyUtil
+sun/net/www/protocol/file/FileURLConnection
+sun/net/www/protocol/ftp/FtpURLConnection
+sun/net/www/protocol/http/HttpURLConnection
+sun/net/www/protocol/https/HttpsURLConnectionImpl
+sun/net/www/protocol/jar/JarURLConnection
+sun/net/www/protocol/mailto/MailToURLConnection
+sun/security/util/SecurityConstants

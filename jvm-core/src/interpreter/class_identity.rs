@@ -2,11 +2,14 @@ use std::collections::HashMap;
 
 /// VM-internal identity for a defining or initiating class loader.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct LoaderId(u64);
+pub struct LoaderId(u64);
 
 impl LoaderId {
-    pub(crate) const BOOTSTRAP: Self = Self(0);
-    pub(crate) const SYSTEM: Self = Self(1);
+    /// The bootstrap class loader, which defines the JDK shim's classes.
+    pub const BOOTSTRAP: Self = Self(0);
+    /// The system (application) class loader, which defines the class
+    /// path's classes.
+    pub const SYSTEM: Self = Self(1);
 
     pub(crate) fn new(id: u64) -> Self {
         Self(id)
