@@ -83,9 +83,9 @@ web/$(CLOJURE_CORE_SPEC_JAR):
 dev-jars: $(WEB_JARS)
 
 # ============================================================
-# shim — compile JDK shim classes → jdk-shim/bundle.bin
+# shim — compile JDK shim classes, with their resources → jdk-shim/bundle.bin
 # ============================================================
-jdk-shim/bundle.bin: build-shim.sh $(shell find jdk-shim -name '*.java' 2>/dev/null)
+jdk-shim/bundle.bin: build-shim.sh $(shell find jdk-shim -path jdk-shim/out -prune -o -path 'jdk-shim/*/*' -type f -print 2>/dev/null)
 	./build-shim.sh
 
 shim: jdk-shim/bundle.bin

@@ -25,12 +25,14 @@
 
 package java.lang;
 
+import java.io.InputStream;
 import java.lang.reflect.Type;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.RecordComponent;
 import java.lang.annotation.Annotation;
+import java.net.URL;
 import java.util.ArrayList;
 
 public final class Class<T> implements Type {
@@ -257,6 +259,126 @@ public final class Class<T> implements Type {
     }
 
     public native ClassLoader getClassLoader();
+
+    /**
+     * Finds a resource with a given name.
+     *
+     * <p> The rules for searching resources associated with a given class
+     * are implemented by the defining {@linkplain ClassLoader class loader}
+     * of the class.  This method delegates to this {@code Class} object's
+     * class loader.
+     * If this {@code Class} object was loaded by the bootstrap class loader,
+     * the method delegates to {@link ClassLoader#getSystemResourceAsStream}.
+     *
+     * <p> Before delegation, an absolute resource name is constructed from the
+     * given resource name using this algorithm:
+     *
+     * <ul>
+     *
+     * <li> If the {@code name} begins with a {@code '/'}
+     * (<code>'&#92;u002f'</code>), then the absolute name of the resource is the
+     * portion of the {@code name} following the {@code '/'}.
+     *
+     * <li> Otherwise, the absolute name is of the following form:
+     *
+     * <blockquote>
+     *   {@code modified_package_name/name}
+     * </blockquote>
+     *
+     * <p> Where the {@code modified_package_name} is the package name of this
+     * object with {@code '/'} substituted for {@code '.'}
+     * (<code>'&#92;u002e'</code>).
+     *
+     * </ul>
+     *
+     * @param  name name of the desired resource
+     * @return  A {@link java.io.InputStream} object; {@code null} if no
+     *          resource with this name is found
+     * @throws  NullPointerException If {@code name} is {@code null}
+     *
+     * @since  1.1
+     */
+    public InputStream getResourceAsStream(String name) {
+        name = resolveName(name);
+
+        // unnamed module
+        ClassLoader cl = getClassLoader();
+        if (cl == null) {
+            return ClassLoader.getSystemResourceAsStream(name);
+        } else {
+            return cl.getResourceAsStream(name);
+        }
+    }
+
+    /**
+     * Finds a resource with a given name.
+     *
+     * <p> The rules for searching resources associated with a given class
+     * are implemented by the defining {@linkplain ClassLoader class loader}
+     * of the class.  This method delegates to this {@code Class} object's
+     * class loader.
+     * If this {@code Class} object was loaded by the bootstrap class loader,
+     * the method delegates to {@link ClassLoader#getSystemResource}.
+     *
+     * <p> Before delegation, an absolute resource name is constructed from the
+     * given resource name using this algorithm:
+     *
+     * <ul>
+     *
+     * <li> If the {@code name} begins with a {@code '/'}
+     * (<code>'&#92;u002f'</code>), then the absolute name of the resource is the
+     * portion of the {@code name} following the {@code '/'}.
+     *
+     * <li> Otherwise, the absolute name is of the following form:
+     *
+     * <blockquote>
+     *   {@code modified_package_name/name}
+     * </blockquote>
+     *
+     * <p> Where the {@code modified_package_name} is the package name of this
+     * object with {@code '/'} substituted for {@code '.'}
+     * (<code>'&#92;u002e'</code>).
+     *
+     * </ul>
+     *
+     * @param  name name of the desired resource
+     * @return A {@link java.net.URL} object; {@code null} if no resource with
+     *         this name is found or the resource cannot be located by a URL
+     * @throws NullPointerException If {@code name} is {@code null}
+     * @since  1.1
+     */
+    public URL getResource(String name) {
+        name = resolveName(name);
+
+        // unnamed module
+        ClassLoader cl = getClassLoader();
+        if (cl == null) {
+            return ClassLoader.getSystemResource(name);
+        } else {
+            return cl.getResource(name);
+        }
+    }
+
+    /**
+     * Add a package name prefix if the name is not absolute. Remove leading "/"
+     * if name is absolute
+     */
+    private String resolveName(String name) {
+        if (!name.startsWith("/")) {
+            String baseName = getPackageName();
+            if (!baseName.isEmpty()) {
+                int len = baseName.length() + 1 + name.length();
+                StringBuilder sb = new StringBuilder(len);
+                name = sb.append(baseName.replace('.', '/'))
+                    .append('/')
+                    .append(name)
+                    .toString();
+            }
+        } else {
+            name = name.substring(1);
+        }
+        return name;
+    }
 
     public <A extends Annotation> A getAnnotation(Class<A> annotationClass) {
         Annotation[] annotations = getDeclaredAnnotations();

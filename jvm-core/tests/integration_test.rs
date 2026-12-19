@@ -50,7 +50,7 @@ fn pump_process_to_exit(
 
 fn run_jar_test(class: &str, method: &str, descriptor: &str) -> String {
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_boot_bundle(&mut vm, shim_bundle());
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
     vm.load_jar(test_jar()).expect("failed to load test JAR");
     let result = vm.invoke_static_threaded(class, method, descriptor, vec![]);
     vm.flush_printstreams();
@@ -1471,7 +1471,7 @@ fn string_replace_char() {
 #[test]
 fn load_jar_and_run() {
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_boot_bundle(&mut vm, shim_bundle());
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
     let count = vm.load_jar(jar_loader_test_jar()).expect("load_jar failed");
     assert!(count > 0, "expected at least one class from JAR");
     let result = match vm.invoke_static_threaded(
@@ -1491,7 +1491,7 @@ fn load_jar_and_run() {
 #[test]
 fn load_jar_resource() {
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_boot_bundle(&mut vm, shim_bundle());
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
     vm.load_jar(jar_loader_test_jar()).expect("load_jar failed");
     assert!(vm.has_resource("resource.txt"), "resource.txt not found");
     assert!(!vm.resources.contains_key("resource.txt"),

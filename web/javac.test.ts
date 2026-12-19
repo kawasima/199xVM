@@ -11,7 +11,7 @@ import { test, describe } from "node:test";
 import * as assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import initJvm, { run_static } from "../jvm-core/pkg/jvm_core.js";
-import { lex, parseAll, compile, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, buildMethodRegistry, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInfo, resetMethodRegistry } from "./javac.js";
+import { lex, parseAll, compile, generateClassFile, TokenKind, parseClassMeta, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInfo, resetMethodRegistry } from "./javac.js";
 import type { KnownClassInfo, MethodSig } from "./javac/method-registry.js";
 
 // Pre-load shim method registry so compiler tests work without bundle.bin being
@@ -36,7 +36,7 @@ function reloadShimRegistry(): void {
   const shimPath = new URL("../jdk-shim/bundle.bin", import.meta.url);
   try {
     _shimBundleBytes = new Uint8Array(await readFile(shimPath));
-    const metas = parseBundleMeta(_shimBundleBytes);
+    const metas = await parseJarMeta(_shimBundleBytes);
     _shimRegistryCache = {
       reg: buildMethodRegistry(metas),
       info: buildClassInfo(metas),

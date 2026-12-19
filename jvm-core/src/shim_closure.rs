@@ -5,16 +5,21 @@ use std::collections::BTreeSet;
 
 use crate::class_file::{parse, ConstantPoolEntry};
 
-/// The internal class names that the class files of `bundle` define, and
-/// the ones their constant pools name (array element types included).
+/// The internal class names that the class files of the JAR `bundle`
+/// define, and the ones their constant pools name (array element types
+/// included).
 fn defined_and_referenced(bundle: &[u8]) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut defined = BTreeSet::new();
     let mut referenced = BTreeSet::new();
-    let mut pos = 0;
-    while pos + 4 <= bundle.len() {
-        let len = u32::from_be_bytes(bundle[pos..pos + 4].try_into().unwrap()) as usize;
-        let class = parse(&bundle[pos + 4..pos + 4 + len]).expect("shim class parses");
-        pos += 4 + len;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bundle)).expect("the shim bundle is a JAR");
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).expect("JAR entry");
+        if !entry.name().ends_with(".class") {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).expect("read class bytes");
+        let class = parse(&bytes).expect("shim class parses");
         defined.insert(class.constant_pool.class_name(class.this_class).to_owned());
         for entry in class.constant_pool.entries.iter() {
             if let ConstantPoolEntry::Class { name_index } = entry {

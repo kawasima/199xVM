@@ -5,7 +5,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 5 {
         eprintln!("usage: run_bundle <shim_bundle> <bundle_or_jar>... <main_class> <method> <descriptor>");
-        eprintln!("  The shim bundle is the bootstrap loader's classes.");
+        eprintln!("  The shim bundle is a JAR of the bootstrap loader's classes and resources.");
         eprintln!("  Files ending in .jar are loaded via the JAR loader.");
         eprintln!("  All other files are treated as flat bundle format.");
         std::process::exit(2);
@@ -21,7 +21,10 @@ fn main() {
     let descriptor = &args[args.len() - 1];
 
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_boot_bundle(&mut vm, &shim);
+    if let Err(e) = vm.load_boot_jar(&shim) {
+        eprintln!("failed to load the shim bundle {}: {}", args[1], e);
+        std::process::exit(2);
+    }
 
     for path in input_files {
         let data = fs::read(path).unwrap_or_else(|e| {

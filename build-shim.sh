@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# build-shim.sh — compile the 199xVM JDK shim classes and produce a class bundle.
+# build-shim.sh — compile the 199xVM JDK shim classes and produce the shim bundle.
 #
-# Output: jdk-shim/out/   (compiled .class files)
-#         jdk-shim/bundle.bin  (bundle format: repeated [u32 len][class bytes])
+# Output: jdk-shim/out/   (compiled .class files and resources)
+#         jdk-shim/bundle.bin  (an uncompressed JAR: the classes and resources
+#                               of the bootstrap class loader)
+#
+# Every file under a package directory of jdk-shim that is not a .java source
+# is a resource of java.base and goes into the bundle at the same path, as
+# java.base's resources are in the JDK's runtime image.
 #
 # Usage:
 #   ./build-shim.sh
@@ -26,19 +31,17 @@ javac --patch-module java.base="$SHIM_SRC" \
       -d "$OUT_DIR" \
       "@$SOURCES"
 
-# Build bundle.bin from compiled classes.
-: > "$BUNDLE"
-count=0
-while IFS= read -r -d '' classfile; do
-  size=$(wc -c < "$classfile")
-  printf "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' \
-    $(( (size >> 24) & 0xff )) \
-    $(( (size >> 16) & 0xff )) \
-    $(( (size >>  8) & 0xff )) \
-    $(( size & 0xff )))" >> "$BUNDLE"
-  cat "$classfile" >> "$BUNDLE"
-  count=$((count + 1))
-done < <(find "$OUT_DIR" -name '*.class' -print0 | sort -z)
+# Resources: every non-source file under a package directory.
+(cd "$SHIM_SRC" && find . -path ./out -prune -o -path './*/*' -type f ! -name '*.java' -print) |
+  while IFS= read -r resource; do
+    mkdir -p "$OUT_DIR/$(dirname "$resource")"
+    cp "$SHIM_SRC/$resource" "$OUT_DIR/$resource"
+  done
 
-total=$(wc -c < "$BUNDLE")
+# The VM reads the entries in place, so they are stored, not deflated.
+rm -f "$BUNDLE"
+jar --create --no-manifest --no-compress --file "$BUNDLE" -C "$OUT_DIR" .
+
+count=$(find "$OUT_DIR" -name '*.class' | wc -l | tr -d ' ')
+total=$(wc -c < "$BUNDLE" | tr -d ' ')
 echo "Bundled $count shim classes → $BUNDLE ($total bytes)"

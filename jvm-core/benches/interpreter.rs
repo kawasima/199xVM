@@ -166,7 +166,7 @@ fn bench_lazy_jar_load_and_run(c: &mut Criterion) {
     c.bench_function("lazy_jar_load_and_run_entry", |b| {
         b.iter(|| {
             let mut vm = jvm_core::interpreter::Vm::new();
-            jvm_core::load_boot_bundle(&mut vm, shim_bundle());
+            vm.load_boot_jar(shim_bundle()).expect("load the shim");
             vm.load_jar(jar_loader_test_jar()).expect("load test jar");
             let result = vm.invoke_static_threaded("JarTestEntry", "run", "()Ljava/lang/String;", vec![]);
             match result {
@@ -198,7 +198,7 @@ fn bench_classloader_get_resource_as_stream(c: &mut Criterion) {
     c.bench_function("classloader_get_resource_as_stream_100x", |b| {
         b.iter(|| {
             let mut vm = jvm_core::interpreter::Vm::new();
-            jvm_core::load_boot_bundle(&mut vm, shim_bundle());
+            vm.load_boot_jar(shim_bundle()).expect("load the shim");
             vm.load_jar(jar_loader_test_jar()).expect("load test jar");
 
             let class_loader = match vm

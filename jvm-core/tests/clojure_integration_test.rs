@@ -145,7 +145,7 @@ fn clojure_smoke() {
     }
 
     let mut vm = jvm_core::interpreter::Vm::new();
-    jvm_core::load_boot_bundle(&mut vm, shim_bundle());
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
 
     let smoke_data = std::fs::read(smoke_jar).expect("read smoke.jar");
     vm.load_jar(&smoke_data).expect("load smoke.jar");

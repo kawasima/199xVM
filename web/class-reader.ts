@@ -411,7 +411,12 @@ export async function readJar(jarBytes: Uint8Array): Promise<Map<string, Uint8Ar
   return result;
 }
 
-/** Convert a map of class files to bundle.bin format: [u32 length][bytes] × N */
+/** Parse the class files of a JAR (ZIP), such as the shim bundle jdk-shim/bundle.bin. */
+export async function parseJarMeta(jarBytes: Uint8Array): Promise<ClassMeta[]> {
+  return [...(await readJar(jarBytes)).values()].map(parseClassMeta);
+}
+
+/** Convert a map of class files to the flat bundle format: [u32 length][bytes] × N */
 export function classFilesToBundle(classFiles: Map<string, Uint8Array>): Uint8Array {
   let totalSize = 0;
   for (const data of classFiles.values()) {

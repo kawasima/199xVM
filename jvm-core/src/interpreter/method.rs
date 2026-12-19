@@ -444,7 +444,7 @@ mod tests {
             .unwrap();
         value.access_flags = access_flags;
         let mut vm = Vm::new();
-        crate::load_boot_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
         vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap()).unwrap();
         vm.load_class(sub).unwrap();
         vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap()).unwrap();
@@ -463,7 +463,7 @@ mod tests {
         let target = include_bytes!("../../../test-classes/RedefineTarget.class");
         let caller = include_bytes!("../../../test-classes/RedefineCaller.class");
         let mut vm = Vm::new();
-        crate::load_boot_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
         vm.load_class(parse(target).unwrap()).unwrap();
         vm.load_class(parse(caller).unwrap()).unwrap();
         let call = |vm: &mut Vm| vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap();
@@ -479,7 +479,7 @@ mod tests {
         let target = include_bytes!("../../../test-classes/RedefineTarget.class");
         let caller = include_bytes!("../../../test-classes/RedefineCaller.class");
         let mut vm = Vm::new();
-        crate::load_boot_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
         vm.load_class(parse(target).unwrap()).unwrap();
         vm.load_class(parse(caller).unwrap()).unwrap();
         assert!(matches!(vm.invoke_static("RedefineCaller", "call", "()I", vec![]).unwrap(), JValue::Int(1)));
@@ -497,7 +497,7 @@ mod tests {
     fn redefinition_changes_only_method_bodies() {
         let target = || parse(include_bytes!("../../../test-classes/RedefineTarget.class")).unwrap();
         let mut vm = Vm::new();
-        crate::load_boot_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
         vm.load_class(target()).unwrap();
 
         let mut with_field = target();
@@ -531,7 +531,7 @@ mod tests {
     fn redefinition_keeps_the_class_hierarchy() {
         let sub = || parse(include_bytes!("../../../test-classes/SelectSub.class")).unwrap();
         let mut vm = Vm::new();
-        crate::load_boot_bundle(&mut vm, include_bytes!("../../../jdk-shim/bundle.bin"));
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
         vm.load_class(parse(include_bytes!("../../../test-classes/SelectBase.class")).unwrap()).unwrap();
         vm.load_class(sub()).unwrap();
         vm.load_class(parse(include_bytes!("../../../test-classes/SelectCaller.class")).unwrap()).unwrap();

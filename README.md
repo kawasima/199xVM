@@ -47,7 +47,7 @@ It is **not** a full implementation of `javac` or HotSpot, and it should not cur
 │   │   └── method-registry.ts
 │   └── javac.test.ts            # compiler tests
 ├── jdk-shim/                    # Java standard library shims (pure Java, JDK 25 based)
-│   └── bundle.bin               # compiled shim class bundle (~815 classes)
+│   └── bundle.bin               # the shim bundle: a JAR of the compiled shim classes and resources
 ├── build-shim.sh
 ├── build-test-bundle.sh
 ├── build-clj-smoke.sh           # Clojure validation bundle builder
@@ -99,6 +99,8 @@ Status labels:
 ## JAR loader
 
 199xVM can load classes directly from JAR files at runtime via `Vm::load_jar()`. The Rust `zip` crate (WASM-compatible) parses the ZIP central directory up front, but individual class/resource entries are decompressed only on first access. Non-class resources remain addressable through `ClassLoader.getResourceAsStream()`.
+
+The JDK shim, `jdk-shim/bundle.bin`, is itself an uncompressed JAR that `Vm::load_boot_jar()` loads the same way for the bootstrap class loader. Its non-class entries are the resources of `java.base` (for example the ICU normalization data under `jdk/internal/icu/impl/data/`), which `build-shim.sh` takes from the files beside the shim sources, and which are read only when a class asks for them.
 
 The frontend also exposes a `jar_to_bundle()` WASM export that converts JAR bytes to the flat bundle format, falling back to the JS-side `readJar()` when WASM is not available.
 

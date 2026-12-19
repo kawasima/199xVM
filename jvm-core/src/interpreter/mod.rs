@@ -1160,12 +1160,6 @@ impl Vm {
         self.load_lazy_with_loader(LoaderId::SYSTEM, name, bytes);
     }
 
-    /// Register class bytes the bootstrap class loader defines: the Java SE
-    /// platform classes, whose `getClassLoader()` is null.
-    pub fn load_boot_lazy(&mut self, name: String, bytes: Vec<u8>) {
-        self.load_lazy_with_loader(LoaderId::BOOTSTRAP, name, bytes);
-    }
-
     pub(crate) fn load_lazy_with_loader(
         &mut self,
         defining_loader: LoaderId,
@@ -1179,23 +1173,40 @@ impl Vm {
         class_id
     }
 
-    fn load_lazy_jar_entry(&mut self, name: String, entry: JarEntryRef) {
-        let class_id = self.register_defined_class(LoaderId::SYSTEM, name);
+    fn load_lazy_jar_entry(&mut self, defining_loader: LoaderId, name: String, entry: JarEntryRef) {
+        let class_id = self.register_defined_class(defining_loader, name);
         self.classes_by_id
             .entry(class_id)
             .or_insert_with(|| LazyClass::PendingJarEntry(entry));
     }
 
+    /// Load classes and resources of the class path from a JAR: the system
+    /// (application) class loader defines its classes.
+    /// Returns the number of classes loaded.
+    pub fn load_jar(&mut self, jar_bytes: &[u8]) -> Result<usize, String> {
+        self.load_jar_with_loader(LoaderId::SYSTEM, jar_bytes)
+    }
+
+    /// Load the JDK shim, a JAR of the Java SE platform's classes and
+    /// resources: the bootstrap class loader defines its classes, whose
+    /// `getClassLoader()` is null.
+    /// Returns the number of classes loaded.
+    pub fn load_boot_jar(&mut self, jar_bytes: &[u8]) -> Result<usize, String> {
+        self.load_jar_with_loader(LoaderId::BOOTSTRAP, jar_bytes)
+    }
+
     /// Load classes and resources from a JAR (ZIP) byte array.
     /// `.class` entries are registered lazily from their ZIP entry metadata; all other
     /// non-directory entries are recorded and decompressed only on first access.
+    /// A resource name that a JAR loaded earlier already has keeps that JAR's
+    /// resource, as a class loader finds the bootstrap loader's resources
+    /// first and then the class path in order.
     ///
     /// The ZIP entry path is treated as the canonical class name (`pkg/Foo.class` -> `pkg/Foo`).
     /// We intentionally do not scan class bodies to recover mismatched internal names:
     /// such JARs are nonstandard, and keeping that fallback would add decompression and
     /// parsing work to ordinary lazy-loading paths.
-    /// Returns the number of classes loaded.
-    pub fn load_jar(&mut self, jar_bytes: &[u8]) -> Result<usize, String> {
+    fn load_jar_with_loader(&mut self, defining_loader: LoaderId, jar_bytes: &[u8]) -> Result<usize, String> {
         use std::io::Cursor;
         let reader = Cursor::new(jar_bytes.to_vec());
         let mut archive = zip::ZipArchive::new(reader)
@@ -1220,11 +1231,12 @@ impl Vm {
         }
         self.jar_archives.push(archive);
         for (class_name, entry) in class_entries {
-            self.load_lazy_jar_entry(class_name, entry);
+            self.load_lazy_jar_entry(defining_loader, class_name, entry);
         }
         for (name, entry) in resource_entries {
-            self.resources.remove(&name);
-            self.pending_resources.insert(name, entry);
+            if !self.has_resource(&name) {
+                self.pending_resources.insert(name, entry);
+            }
         }
         Ok(count)
     }

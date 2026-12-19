@@ -45,7 +45,8 @@ impl JvmProcess {
         stderr: StdioMode,
     ) -> Result<Self, String> {
         let mut vm = Vm::new();
-        crate::load_boot_bundle(&mut vm, shim_bundle);
+        vm.load_boot_jar(shim_bundle)
+            .map_err(|e| format!("launchClasspathMain failed to load the shim bundle: {e}"))?;
         crate::load_jars(&mut vm, jar_data)
             .map_err(|e| format!("launchClasspathMain failed during classpath load: {e}"))?;
         vm.set_stdio_modes(stdin, stdout, stderr);

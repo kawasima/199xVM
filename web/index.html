@@ -485,7 +485,7 @@
 
   <script type="module">
     const _javacVer = (typeof "__BUILD_TIMESTAMP__" === "string" && "__BUILD_TIMESTAMP__".startsWith("__")) ? Date.now() : "__BUILD_TIMESTAMP__";
-    const { compile, disassemble, parseBundleMeta, buildMethodRegistry, buildClassInfo, setMethodRegistry, setKnownClassOwners, setClassInfo, readJar, classFilesToBundle, getKnownClassNames, getKnownClassesByPackage, getMethodsForClass, hasKnownMethodOwnerPrefix } = await import(`./javac.js?v=${_javacVer}`);
+    const { compile, disassemble, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, setMethodRegistry, setKnownClassOwners, setClassInfo, readJar, classFilesToBundle, getKnownClassNames, getKnownClassesByPackage, getMethodsForClass, hasKnownMethodOwnerPrefix } = await import(`./javac.js?v=${_javacVer}`);
     const { launchClasspathMain } = await import(`./launcher.js?v=${_javacVer}`);
 
     // CodeMirror 6
@@ -1693,7 +1693,7 @@ public class JvmInterfaceDefault implements Describable {
         shimBundleBytes = new Uint8Array(await shimResp.arrayBuffer());
         shimBundleReady = true;
         shimBundleLoadError = null;
-        const classMetas = parseBundleMeta(shimBundleBytes);
+        const classMetas = await parseJarMeta(shimBundleBytes);
         setKnownClassOwners(classMetas.map((meta) => meta.name));
         const registry = buildMethodRegistry(classMetas);
         setMethodRegistry(registry);

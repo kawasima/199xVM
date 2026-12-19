@@ -25,11 +25,11 @@ use interpreter::Vm;
 ///
 /// # Arguments
 ///
-/// * `shim_bundle` — the JDK shim classes, which the bootstrap loader
+/// * `shim_bundle` — the JDK shim, a JAR of the classes and resources of
+///   the bootstrap loader.
+/// * `class_bundle` — the application classes, which the system loader
 ///   defines, as concatenated raw `.class` bytes (each class preceded by a
 ///   4-byte big-endian length).
-/// * `class_bundle` — the application classes, which the system loader
-///   defines, in the same format.
 /// * `main_class` — internal class name of the entry point (e.g.
 ///   `"net/unit8/raoh/Decoders"`).
 /// * `method_name` — static method to invoke (e.g. `"run"`).
@@ -53,7 +53,8 @@ pub fn run_static(
 
 /// Load a shim bundle + application JARs and invoke a static method.
 ///
-/// * `shim_bundle` — JDK shim classes in flat bundle format.
+/// * `shim_bundle` — the JDK shim, a JAR of the classes and resources of
+///   the bootstrap loader.
 /// * `jar_data` — concatenated JAR files, each preceded by a 4-byte big-endian
 ///   length (`[u32 len][jar bytes] × N`).  Pass an empty slice if no JARs.
 #[wasm_bindgen]
@@ -105,7 +106,9 @@ pub fn run_static_native(
     descriptor: &str,
 ) -> String {
     let mut vm = Vm::new();
-    load_boot_bundle(&mut vm, shim_bundle);
+    if let Err(e) = vm.load_boot_jar(shim_bundle) {
+        return format!("ERROR: shim bundle: {e}");
+    }
     load_bundle(&mut vm, class_bundle);
     invoke_and_collect(&mut vm, main_class, method_name, descriptor)
 }
@@ -119,7 +122,9 @@ pub fn run_with_jars_native(
     descriptor: &str,
 ) -> String {
     let mut vm = Vm::new();
-    load_boot_bundle(&mut vm, shim_bundle);
+    if let Err(e) = vm.load_boot_jar(shim_bundle) {
+        return format!("ERROR: shim bundle: {e}");
+    }
     if let Err(e) = load_jars(&mut vm, jar_data) {
         return format!("ERROR: {e}");
     }
@@ -361,19 +366,9 @@ fn invoke_and_collect(
 /// Each class's raw bytes are registered under its internal class name.
 /// The class is not parsed until it is first accessed during execution,
 /// matching standard ClassLoader lazy-loading semantics.
+/// Each class in the bundle is a 4-byte big-endian length followed by its
+/// class file.
 pub fn load_bundle(vm: &mut Vm, class_bundle: &[u8]) {
-    for_each_bundle_class(class_bundle, |name, bytes| vm.load_lazy(name, bytes));
-}
-
-/// Register the classes of a bundle as the bootstrap class loader's: the
-/// JDK shim, whose classes are the Java SE platform.
-pub fn load_boot_bundle(vm: &mut Vm, shim_bundle: &[u8]) {
-    for_each_bundle_class(shim_bundle, |name, bytes| vm.load_boot_lazy(name, bytes));
-}
-
-/// Call `register` with the name and bytes of each class in a bundle: each
-/// class is a 4-byte big-endian length followed by its class file.
-fn for_each_bundle_class(class_bundle: &[u8], mut register: impl FnMut(String, Vec<u8>)) {
     let mut pos = 0usize;
     while pos + 4 <= class_bundle.len() {
         let len = u32::from_be_bytes([
@@ -391,7 +386,7 @@ fn for_each_bundle_class(class_bundle: &[u8], mut register: impl FnMut(String, V
         let name = parse_class_name(class_bytes)
             .or_else(|| parse(class_bytes).ok().map(|cf| cf.constant_pool.class_name(cf.this_class).to_owned()));
         match name {
-            Some(name) => register(name, class_bytes.to_vec()),
+            Some(name) => vm.load_lazy(name, class_bytes.to_vec()),
             None => eprintln!("Warning: skipping class with unreadable name"),
         }
     }
