@@ -30,10 +30,20 @@ export interface Wildcard {
   bound?: Type;
 }
 
-/** A declared type parameter `name extends bounds[0] & ...` (JLS 4.4). */
+/**
+ * A declared type parameter `name extends bounds[0] & ...` (JLS 4.4), or a
+ * type variable the compiler makes: by capture conversion, with a lower bound
+ * for `? super` (JLS 5.1.10), or by resolving an inference variable (JLS
+ * 18.4). An inference variable is one too, told apart by the bound set that
+ * holds it (JLS 18.1.1).
+ */
 export interface TypeParam {
   name: string;
   bounds: Type[];
+  /** The lower bound of a capture variable (JLS 4.10.2, 5.1.10). */
+  lower?: Type;
+  /** Made by the compiler, not declared: what upward projection removes (JLS 4.10.5). */
+  synthetic?: boolean;
 }
 
 export interface ClassDecl {
