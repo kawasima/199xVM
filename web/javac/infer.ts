@@ -213,8 +213,8 @@ export class BoundSet {
     if (t === "null") return this.fail();
     if (this.varOf(s) || this.varOf(t)) return this.addBound({ kind: "<:", s, t });
     if (typeof t !== "object") return this.fail();
+    const sa = arrayComponent(arraySupertype(s));
     if ("array" in t) {
-      const sa = arrayComponent(s);
       if (sa === undefined) return this.fail();
       if (isPrimitive(sa) || isPrimitive(t.array)) return sa === t.array || this.fail();
       return this.subtype(sa, t.array);
@@ -225,7 +225,7 @@ export class BoundSet {
       return t.typeVar.lower !== undefined ? this.subtype(s, t.typeVar.lower) : this.fail();
     }
     if (t.bounds) return t.bounds.every(b => this.subtype(s, b));
-    if (arrayComponent(s) !== undefined) return ARRAY_SUPERTYPES.includes(t.className) && !t.typeArgs?.length || this.fail();
+    if (sa !== undefined) return ARRAY_SUPERTYPES.includes(t.className) && !t.typeArgs?.length || this.fail();
     const sc = classTypeOf(s);
     if (!sc) return this.fail();
     const view = asSuper(this.env, this.isProper(sc) ? capture(this.env, sc) as ClassType : sc, t.className);
@@ -574,6 +574,20 @@ function typeParamsIn(b: Bound): Set<TypeParam> {
   mentions(b.s, add);
   mentions(b.t, add);
   return out;
+}
+
+/**
+ * The most specific array type among the supertypes of `s` (JLS 18.2.3):
+ * itself, or one a type variable or an intersection has as a bound.
+ */
+function arraySupertype(s: Type): Type {
+  if (arrayComponent(s) !== undefined) return s;
+  const c = classTypeOf(s);
+  for (const b of (c?.typeVar ? c.typeVar.bounds : c?.bounds) ?? []) {
+    const a = arraySupertype(b);
+    if (arrayComponent(a) !== undefined) return a;
+  }
+  return s;
 }
 
 function mentionsVar(b: Bound, v: TypeParam): boolean {
