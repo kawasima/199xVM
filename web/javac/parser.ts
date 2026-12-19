@@ -691,9 +691,9 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     else parseConditional();
   }
 
-  function parseThrows(): string[] {
+  function parseThrows(): ClassType[] {
     if (!match(TokenKind.KwThrows)) return [];
-    return parseClassTypeList().map(t => t.className);
+    return parseClassTypeList();
   }
 
   /** `(T a, final U b, V... rest)` (JLS 8.4.1); a receiver parameter `T this` is skipped. */

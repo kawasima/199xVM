@@ -13,6 +13,7 @@ import type {
   SwitchCase,
   SwitchLabel,
   Type,
+  TypeArg,
   TypeParam,
 } from "./ast.js";
 import {
@@ -29,6 +30,7 @@ import {
   erasureOfParam,
   eraseVars,
   functionTypeArg,
+  isWildcard,
   parseClassSignature,
   parseFieldSignature,
   parseMethodSignature,
@@ -41,7 +43,7 @@ import type { Bindings, GenericClass, GenericEnv, GenericMethod } from "./generi
 import { bindUnit, capturesOf, symOf, typeNameOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
 import { enumConstantCreations, lowerUnit } from "./lower.js";
-import { canCompleteNormally, containsNode, forEachNode, type Node } from "./tree.js";
+import { canCompleteNormally, childrenOf, containsNode, forEachNode, type Node } from "./tree.js";
 import { computeCodeLimits, methodDescriptorSlots } from "./code-limits.js";
 import { checkClassFlow, checkEffectivelyFinal, conditionConstants, exhaustiveSwitches } from "./flow.js";
 
@@ -440,8 +442,6 @@ interface CompileContext extends CompilationUnitState {
   exitActions: ExitAction[];
   /** Fields of the class that an initializer being compiled may not name yet (JLS 8.3.3). */
   forwardFields?: Set<string>;
-  /** The checked exceptions the code compiled so far can throw where no catch clause catches them (JLS 11.2). */
-  thrown: Set<string>;
 }
 
 const CLASS_INIT: MethodDecl = { name: "<clinit>", returnType: "void", params: [], body: [], isStatic: true };
@@ -457,7 +457,6 @@ function classContext(decl: ClassDecl, unit: CompilationUnitState): CompileConte
     staticImports: decl.staticImports,
     method: CLASS_INIT,
     vars: new Map(),
-    thrown: new Set(),
     nextSlot: 0,
     ownerIsStatic: true,
     jumpTargets: [],
@@ -467,7 +466,7 @@ function classContext(decl: ClassDecl, unit: CompilationUnitState): CompileConte
 
 /** The scope of `method`'s body: its class's scope with the local variables `vars` (its parameters) in it. */
 function methodContext(classCtx: CompileContext, method: MethodDecl, vars: Map<LocalSym, LocalVar>, nextSlot: number): CompileContext {
-  return { ...classCtx, method, vars, nextSlot, ownerIsStatic: method.isStatic, outerSlot: undefined, jumpTargets: [], exitActions: [], thrown: new Set() };
+  return { ...classCtx, method, vars, nextSlot, ownerIsStatic: method.isStatic, outerSlot: undefined, jumpTargets: [], exitActions: [] };
 }
 
 function isRefType(t: Type): boolean {
@@ -486,6 +485,47 @@ function sameType(a: Type, b: Type): boolean {
     if ("array" in a && "array" in b) return sameType(a.array, b.array);
   }
   return false;
+}
+
+/** Whether `a` and `b` are the same type or type argument, type arguments included (JLS 4.3.4). */
+function identicalTypes(a: TypeArg, b: TypeArg): boolean {
+  const norm = (t: TypeArg): TypeArg => t === "String" ? { className: "java/lang/String" } : t;
+  a = norm(a);
+  b = norm(b);
+  if (typeof a !== "object" || typeof b !== "object") return a === b;
+  if (isWildcard(a) || isWildcard(b)) {
+    return isWildcard(a) && isWildcard(b) && a.wildcard === b.wildcard
+      && (a.bound === undefined ? b.bound === undefined : b.bound !== undefined && identicalTypes(a.bound, b.bound));
+  }
+  if ("array" in a || "array" in b) return "array" in a && "array" in b && identicalTypes(a.array, b.array);
+  const aArgs = a.typeArgs ?? [];
+  const bArgs = b.typeArgs ?? [];
+  return a.className === b.className && a.typeVar === b.typeVar && aArgs.length === bArgs.length && aArgs.every((x, i) => identicalTypes(x, bArgs[i]));
+}
+
+/**
+ * Whether a cast from `type` to `target` is checked, so that testing the
+ * erasure decides it (JLS 5.1.6.1, 4.7): `target` is reifiable, a supertype
+ * of `type`, or the one parameterization of its class that the type
+ * arguments of `type` determine.
+ */
+function isCheckedCast(ctx: CompileContext, target: Type, type: Type): boolean {
+  if (typeof target !== "object") return true;
+  if ("array" in target) return isCheckedCast(ctx, target.array, typeof type === "object" && "array" in type ? type.array : { className: "java/lang/Object" });
+  if (isSubtypeOf(ctx, target, type)) return true;
+  if (target.typeVar) return false;
+  const args = target.typeArgs ?? [];
+  const unbounded = (a: TypeArg) => isWildcard(a) && a.wildcard === "any";
+  if (args.every(unbounded)) return true;
+  const source = classTypeOf(type);
+  const params = genericClassOf(ctx, target.className)?.typeParams ?? [];
+  const view = source?.typeArgs && asSuper(genericEnv(ctx), { className: target.className, typeArgs: params.map(typeVarType) }, source.className);
+  const determined = new Map<string, TypeArg>();
+  view?.typeArgs?.forEach((a, i) => {
+    const s = source!.typeArgs![i];
+    if (typeof a === "object" && "typeVar" in a && a.typeVar && !isWildcard(s)) determined.set(a.typeVar, s);
+  });
+  return params.every((p, i) => unbounded(args[i]) || (determined.has(p.name) && identicalTypes(determined.get(p.name)!, args[i])));
 }
 
 function isKnownClass(ctx: CompileContext, cls: string): boolean {
@@ -713,7 +753,7 @@ function instantiateMethod(
   receiver: Type | undefined,
   argTypes: Type[],
   args: Expr[],
-): { paramTypes: Type[]; resultType: Type } {
+): { paramTypes: Type[]; resultType: Type; throwsTypes?: ClassType[] } {
   const isCtor = m.name === "<init>";
   const recv = receiver ? classTypeOf(receiver) : undefined;
   const ownerParams = genericClassOf(ctx, m.owner)?.typeParams ?? [];
@@ -731,13 +771,17 @@ function instantiateMethod(
     const params = invocationParamTypes(m, argTypes.length, varargs).map(p => substitute(p, bindings));
     inferTypeArgs(ctx, params, argTypes, args, vars, bindings);
   }
+  // A type variable that only the throws clause constrains is RuntimeException (JLS 18.1.3, 18.4).
+  for (const t of m.throwsTypes ?? []) {
+    if (t.typeVar && vars.has(t.typeVar) && !bindings.has(t.typeVar)) bindings.set(t.typeVar, { className: "java/lang/RuntimeException" });
+  }
   const keep = (name: string) => !vars.has(name) || bindings.has(name);
   const inst = (t: Type) => substitute(eraseVars(t, keep), bindings);
   const resultType: Type = !isCtor ? inst(m.returnType)
     : ownerParams.length > 0 && (diamond || recv?.typeArgs?.length)
       ? { className: m.owner, typeArgs: ownerParams.map(p => bindings.get(p.name) ?? erasureOfParam(p)) }
       : { className: m.owner };
-  return { paramTypes: m.paramTypes.map(inst), resultType };
+  return { paramTypes: m.paramTypes.map(inst), resultType, throwsTypes: m.throwsTypes?.map(t => inst(t) as ClassType) };
 }
 
 function inferTypeArgs(
@@ -759,7 +803,14 @@ function inferTypeArgs(
     const arg = args[i];
     if (!arg || !isFunctionalArg(arg)) return;
     const fn = functionTypeOf(ctx, substitute(p, inferred));
-    if (!fn || fn.returnType === "void") return;
+    if (!fn) return;
+    // A type variable its method throws is what the lambda body throws (JLS 18.2.5).
+    for (const t of fn.throwsTypes ?? []) {
+      if (!t.typeVar || !vars.has(t.typeVar) || inferred.has(t.typeVar) || arg.kind !== "lambda") continue;
+      const thrown = lambdaThrown(ctx, arg, fn.params);
+      if (thrown.length > 0) inferred.set(t.typeVar, { className: thrown.reduce((a, b) => commonSuperclass(ctx, a, b)) });
+    }
+    if (fn.returnType === "void") return;
     const result = functionalArgResultType(ctx, arg, fn.params);
     if (result && result !== "void") unify(env, fn.returnType, result, vars, inferred);
   });
@@ -772,6 +823,8 @@ interface FunctionType {
   sam: MethodOverload;
   params: Type[];
   returnType: Type;
+  /** What the function type's method may throw (JLS 9.9). */
+  throwsTypes?: ClassType[];
 }
 
 function functionTypeOf(ctx: CompileContext, t: Type): FunctionType | undefined {
@@ -787,7 +840,7 @@ function functionTypeOf(ctx: CompileContext, t: Type): FunctionType | undefined 
   const ownerVars = classTypeVarNames(ctx, sam.owner);
   const keep = (name: string) => !ownerVars.includes(name) || fnBindings.has(name);
   const inst = (x: Type) => substitute(eraseVars(x, keep), fnBindings);
-  return { iface, sam, params: sam.paramTypes.map(inst), returnType: inst(sam.returnType) };
+  return { iface, sam, params: sam.paramTypes.map(inst), returnType: inst(sam.returnType), throwsTypes: sam.throwsTypes?.map(x => inst(x) as ClassType) };
 }
 
 const OBJECT_PUBLIC_INSTANCE_METHODS = new Set([
@@ -840,6 +893,21 @@ function functionalArgResultType(ctx: CompileContext, arg: Expr, params: Type[])
     return undefined;
   }
   return undefined;
+}
+
+/** The checked exceptions the body of `lambda` can throw, its parameters having the types `params`; none if it cannot be typed yet. */
+function lambdaThrown(ctx: CompileContext, lambda: Expr & { kind: "lambda" }, params: Type[]): string[] {
+  try {
+    return [...thrownBy(lambdaBodyContext(ctx, lambda, params), lambda.bodyExpr ? [lambda.bodyExpr] : lambda.bodyStmts ?? [])];
+  } catch {
+    return [];
+  }
+}
+
+/** The closest class that is a superclass of both `a` and `b`, or one of them. */
+function commonSuperclass(ctx: CompileContext, a: string, b: string): string {
+  for (let c: string | undefined = a; c; c = superClassOf(ctx.classSupers, c)) if (isClassSupertype(ctx, c, b)) return c;
+  return "java/lang/Throwable";
 }
 
 /** The context in which the body of `lambda` is typed, its parameters having the types `params`. */
@@ -931,8 +999,8 @@ interface ResolvedMethodCandidate {
   resultType?: Type;
   /** A signature polymorphic method (JVMS 2.9.3): its descriptor returns what the context of the call needs. */
   isSignaturePolymorphic?: boolean;
-  /** The classes of the method's throws clause (JLS 8.4.6). */
-  throwsTypes?: string[];
+  /** The throws clause, with the type arguments of this invocation substituted (JLS 15.12.2.6). */
+  throwsTypes?: ClassType[];
 }
 
 /**
@@ -953,8 +1021,8 @@ interface MethodOverload {
   isVarargs: boolean;
   isSignaturePolymorphic?: boolean;
   decl?: MethodDecl;
-  /** The classes of the throws clause (JLS 8.4.6). */
-  throwsTypes?: string[];
+  /** The throws clause, which may name type variables (JLS 8.4.6). */
+  throwsTypes?: ClassType[];
 }
 
 function ownerSearchOrder(ctx: CompileContext, startOwner: string): string[] {
@@ -1041,12 +1109,6 @@ function emitInvoke(
   else if (isInterface) emitter.emitInvoke(0xb9, mRef);
   else emitter.emitInvoke(0xb6, mRef);
   if (hasReturn && target.resultType) emitGenericCast(ctx, emitter, target.returnType, target.resultType);
-  addThrown(ctx, target.throwsTypes);
-}
-
-/** Note that the code can throw `classes`, those that are checked exceptions (JLS 11.1.1). */
-function addThrown(ctx: CompileContext, classes: Iterable<string> = []): void {
-  for (const cls of classes) if (isCheckedException(ctx, cls)) ctx.thrown.add(cls);
 }
 
 function isCheckedException(ctx: CompileContext, cls: string): boolean {
@@ -1055,6 +1117,93 @@ function isCheckedException(ctx: CompileContext, cls: string): boolean {
 
 /** The exceptions a rethrown catch parameter can throw: those of its try block that it catches (JLS 11.2.2). */
 const preciseRethrows = new WeakMap<LocalSym, string[]>();
+
+/**
+ * The checked exception classes `nodes` can throw (JLS 11.2.1, 11.2.2): what
+ * the methods and constructors they invoke declare and what their throw
+ * statements throw, less what their try statements catch. A lambda body or
+ * class body inside is not entered, but an anonymous class's initializers
+ * are, as creating it runs them.
+ */
+function thrownBy(ctx: CompileContext, nodes: Node[]): Set<string> {
+  const out = new Set<string>();
+  const add = (types: Iterable<string | ClassType> = []) => {
+    for (const t of types) {
+      const cls = typeof t === "string" ? t : t.className;
+      if (isCheckedException(ctx, cls)) out.add(cls);
+    }
+  };
+  const visit = (n: Node): void => {
+    switch (n.kind) {
+      case "lambda": return;
+      case "call": add(resolveCall(ctx, n).method.throwsTypes); break;
+      case "ctorCall": add(constructorTarget(ctx, n.isSuper ? ctx.superClass : ctx.className, n.args).throwsTypes); break;
+      case "newExpr": {
+        add(newExprTarget(ctx, n).target.throwsTypes);
+        if (n.body) add(thrownByInitializers(classContext(n.body, ctx), false));
+        break;
+      }
+      case "throw": {
+        const sym = symOf.get(n.expr);
+        add((sym && preciseRethrows.get(sym)) ?? [classRefOf(ctx, inferType(ctx, n.expr))]);
+        break;
+      }
+      case "tryCatch": {
+        for (const ex of thrownByTry(ctx, n)) out.add(ex);
+        return;
+      }
+    }
+    childrenOf(n).forEach(visit);
+  };
+  nodes.forEach(visit);
+  return out;
+}
+
+/** What a try statement can throw; it notes what each rethrown catch parameter can (JLS 11.2.2). */
+function thrownByTry(ctx: CompileContext, s: Stmt & { kind: "tryCatch" }): Set<string> {
+  const inTry = thrownBy(ctx, s.tryBody);
+  const caught = s.catches.flatMap(c => c.types);
+  const out = new Set([...inTry].filter(ex => !caught.some(t => isClassSupertype(ctx, t, ex))));
+  s.catches.forEach((c, i) => {
+    const sym = symOf.get(c)!;
+    if (sym.isFinal || !containsNode(c.body, n => n.kind === "assign" && symOf.get(n.target) === sym)) {
+      preciseRethrows.set(sym, caughtBy(ctx, inTry, c.types, s.catches.slice(0, i).flatMap(e => e.types)));
+    }
+    for (const ex of thrownBy(ctx, c.body)) out.add(ex);
+  });
+  if (!s.finallyBody) return out;
+  // A finally block that cannot complete normally discards what the try and catch blocks throw.
+  const inFinally = thrownBy(ctx, s.finallyBody);
+  return canCompleteNormally(s.finallyBody) ? new Set([...out, ...inFinally]) : inFinally;
+}
+
+/** The static or the instance variable initializers and initializers of `ctx`'s class (JLS 12.4.2, 12.5). */
+function initializerNodes(decl: ClassDecl, isStatic: boolean): Node[] {
+  return decl.initializers.flatMap((init): Node[] => init.isStatic !== isStatic ? [] : "body" in init ? init.body : init.initializer ? [init.initializer] : []);
+}
+
+function thrownByInitializers(classCtx: CompileContext, isStatic: boolean): Set<string> {
+  const init: MethodDecl = isStatic ? CLASS_INIT : { name: "<init>", returnType: "void", params: [], body: [], isStatic: false };
+  return thrownBy(methodContext(classCtx, init, new Map(), isStatic ? 0 : 1), initializerNodes(classCtx.decl, isStatic));
+}
+
+/**
+ * What the body of `method` can throw: for a constructor, with the
+ * constructor it invokes, implicitly `super()`, and the instance
+ * initializers that run after a superclass constructor (JLS 8.8.7, 12.5);
+ * for a class initializer, the static initializers.
+ */
+function thrownByMethod(ctx: CompileContext, classCtx: CompileContext, method: MethodDecl): Set<string> {
+  const thrown = thrownBy(ctx, method.body);
+  if (method.name === "<clinit>") return new Set([...thrown, ...thrownByInitializers(classCtx, true)]);
+  if (method.name !== "<init>") return thrown;
+  const explicit = method.body.find(isConstructorCall);
+  if (!explicit) for (const ex of thrownBy(ctx, [{ kind: "ctorCall", isSuper: true, args: [] }])) thrown.add(ex);
+  if (!explicit || (explicit.kind === "exprStmt" && explicit.expr.kind === "ctorCall" && explicit.expr.isSuper)) {
+    for (const ex of thrownByInitializers(classCtx, false)) thrown.add(ex);
+  }
+  return thrown;
+}
 
 /** The constructor that `new owner(args)` or `super(args)` calls; `created` is the type being instantiated. */
 function constructorTarget(ctx: CompileContext, owner: string, args: Expr[], created?: Type): ResolvedMethodCandidate {
@@ -1166,7 +1315,8 @@ const inferredLocalTypes = new WeakMap<LocalSym, Type>();
 function localType(ctx: CompileContext, sym: LocalSym): Type {
   const known = ctx.vars.get(sym)?.type ?? sym.type ?? inferredLocalTypes.get(sym);
   if (known) return known;
-  // A `var` local in a lambda body typed before the body is compiled.
+  // A `var` local typed before its declaration is compiled, as in a lambda body being inferred.
+  if (sym.iterable) return iterationElementType(ctx, inferType(ctx, sym.iterable));
   return sym.init ? inferType(ctx, sym.init) : OBJECT_TYPE;
 }
 
@@ -1420,7 +1570,7 @@ function resolveMethodCandidateByTypes(
       instParamTypes: inst.paramTypes,
       resultType: inst.resultType,
       isSignaturePolymorphic: m.isSignaturePolymorphic,
-      throwsTypes: m.throwsTypes,
+      throwsTypes: inst.throwsTypes,
     };
   };
   const n = argTypes.length;
@@ -1524,7 +1674,7 @@ function declaredMethods(ctx: CompileContext, owner: string, name?: string): Met
       isInterface: !!sig.isInterface,
       isVarargs: !!sig.isVarargs,
       isSignaturePolymorphic: sig.isSignaturePolymorphic,
-      throwsTypes: sig.throws,
+      throwsTypes: generic?.throwsTypes ?? sig.throws?.map(className => ({ className })),
     };
   });
 }
@@ -1850,27 +2000,55 @@ function constantString(value: Constant, type: Type): string {
 }
 
 /**
- * `value` as Double.toString, or Float.toString with `isFloat`, writes it: the
- * shortest decimal of at least two digits that rounds to it, the closest one
- * of that length, plain from 10^-3 up to 10^7 and in scientific notation
- * otherwise, with at least one digit after the point.
+ * `value` as Double.toString, or Float.toString with `isFloat`, writes it: of
+ * the decimals that round to it, those with the fewest digits, at least two;
+ * of them the closest, or of two the one whose last digit is even; plain from
+ * 10^-3 up to 10^7 and in scientific notation otherwise, with at least one
+ * digit after the point.
  */
 function floatingString(value: number, isFloat: boolean): string {
   if (Number.isNaN(value)) return "NaN";
   if (!Number.isFinite(value)) return value > 0 ? "Infinity" : "-Infinity";
   if (value === 0) return Object.is(value, -0) ? "-0.0" : "0.0";
-  const roundsBack = (decimal: string) => (isFloat ? Math.fround(Number(decimal)) : Number(decimal)) === value;
-  let shortest = value.toExponential(1);
-  for (let digits = 3; !roundsBack(shortest); digits++) shortest = value.toExponential(digits - 1);
-  const [mantissa, exp] = shortest.split("e");
-  const sign = mantissa.startsWith("-") ? "-" : "";
-  const digits = mantissa.replace(/[-.]/g, "").replace(/0+$/, "") || "0";
-  const e = Number(exp);
+  const roundsBack = (d: string, e: number) => {
+    const n = Number(`${d}e${e - d.length + 1}`);
+    return (isFloat ? Math.fround(n) : n) === Math.abs(value);
+  };
+  const exact = exactDecimal(Math.abs(value));
+  let n = 2;
+  let [digits, e] = roundDecimal(exact, n);
+  while (!roundsBack(digits, e)) [digits, e] = roundDecimal(exact, ++n);
+  digits = digits.replace(/0+$/, "") || "0";
+  const sign = value < 0 ? "-" : "";
   const abs = Math.abs(value);
   if (abs < 1e-3 || abs >= 1e7) return `${sign}${digits[0]}.${digits.slice(1) || "0"}E${e}`;
   if (e < 0) return `${sign}0.${"0".repeat(-e - 1)}${digits}`;
   const whole = digits.slice(0, e + 1).padEnd(e + 1, "0");
   return `${sign}${whole}.${digits.slice(e + 1) || "0"}`;
+}
+
+/** The exact decimal value of a positive finite double: its digits, and the exponent of the first. */
+function exactDecimal(value: number): { digits: string; exponent: number } {
+  const bits = new DataView(new Float64Array([value]).buffer).getBigUint64(0, true);
+  const biased = Number(bits >> 52n);
+  const fraction = bits & ((1n << 52n) - 1n);
+  const mantissa = biased === 0 ? fraction : fraction | (1n << 52n);
+  const binaryExponent = (biased === 0 ? 1 : biased) - 1075;
+  // mantissa * 2^e is mantissa * 5^-e / 10^-e when e < 0.
+  const digits = binaryExponent >= 0 ? (mantissa << BigInt(binaryExponent)).toString() : (mantissa * 5n ** BigInt(-binaryExponent)).toString();
+  const scale = binaryExponent >= 0 ? 0 : -binaryExponent;
+  const trimmed = digits.replace(/0+$/, "");
+  return { digits: trimmed, exponent: digits.length - 1 - scale };
+}
+
+/** `exact` rounded to `n` significant digits, half to even: its `n` digits, and the exponent of the first. */
+function roundDecimal(exact: { digits: string; exponent: number }, n: number): [string, number] {
+  const head = exact.digits.slice(0, n).padEnd(n, "0");
+  const rest = exact.digits.slice(n);
+  const up = rest.length > 0 && (rest[0] > "5" || (rest[0] === "5" && (/[1-9]/.test(rest.slice(1)) || Number(head[n - 1]) % 2 === 1)));
+  if (!up) return [head, exact.exponent];
+  const rounded = (BigInt(head) + 1n).toString();
+  return rounded.length > n ? [rounded.slice(0, n), exact.exponent + 1] : [rounded, exact.exponent];
 }
 
 /** `value` converted to `type` as a cast would (JLS 5.1.2, 5.1.3); a String stays a String. */
@@ -2473,32 +2651,36 @@ function emitConstructorCall(ctx: CompileContext, emitter: BytecodeEmitter, owne
   compileCallArgs(ctx, emitter, args, target.paramTypes, target.varargs, target.instParamTypes);
   for (const sym of extras.captures) emitLoadLocal(ctx, emitter, sym);
   emitter.emitInvoke(0xb7, ctx.cp.addMethodref(owner, "<init>", constructorDescriptor(ctx, owner, target.paramTypes)));
-  addThrown(ctx, target.throwsTypes);
 }
 
 /** The constructor of its superclass that an anonymous class's constructor calls, with the argument types it takes (JLS 15.9.5.1). */
 const anonymousSuperConstructors = new WeakMap<ClassDecl, ResolvedMethodCandidate>();
 
 /** `new C(...)`, `outer.new C(...)` or an anonymous class instance creation (JLS 15.9.4). */
-function compileNew(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr & { kind: "newExpr" }): Type {
+/**
+ * The class `expr` creates and the constructor it invokes; an anonymous
+ * class's constructor takes what the superclass constructor the arguments
+ * select takes (JLS 15.9.3, 15.9.5.1).
+ */
+function newExprTarget(ctx: CompileContext, expr: Expr & { kind: "newExpr" }): { cls: string; created: ClassType; target: ResolvedMethodCandidate } {
   const created = newExprType(ctx, expr);
   const anonymous = expr.body;
-  const cls = anonymous ? anonymous.name : created.className;
+  if (!anonymous) return { cls: created.className, created, target: constructorTarget(ctx, created.className, expr.args, created) };
+  const superTarget = anonymous.superClass === "java/lang/Object" && anonymous.interfaces?.length
+    ? constructorTarget(ctx, "java/lang/Object", expr.args)
+    : constructorTarget(ctx, anonymous.superClass, expr.args, created);
+  anonymousSuperConstructors.set(anonymous, superTarget);
+  return { cls: anonymous.name, created, target: { ...superTarget, owner: anonymous.name } };
+}
+
+function compileNew(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr & { kind: "newExpr" }): Type {
+  const { cls, created, target } = newExprTarget(ctx, expr);
+  const anonymous = expr.body;
   const decl = ctx.classDecls.get(created.className);
   if (!anonymous && (decl?.isAbstract || decl?.kind === "interface" || getKnownClassInfo(created.className)?.isInterface)) {
     throw new Error(`${created.className.replace(/\//g, ".")} is abstract; cannot be instantiated`);
   }
   if (decl?.kind === "enum" && !enumConstantCreations.has(expr)) throw new Error("Enum classes may not be instantiated");
-  let target: ResolvedMethodCandidate;
-  if (anonymous) {
-    const superTarget = anonymous.superClass === "java/lang/Object" && anonymous.interfaces?.length
-      ? constructorTarget(ctx, "java/lang/Object", expr.args)
-      : constructorTarget(ctx, anonymous.superClass, expr.args, created);
-    anonymousSuperConstructors.set(anonymous, superTarget);
-    target = { ...superTarget, owner: cls };
-  } else {
-    target = constructorTarget(ctx, cls, expr.args, created);
-  }
   emitter.emit(0xbb); emitter.emitU16(ctx.cp.addClass(cls)); // new
   emitter.emit(0x59); // dup
   emitConstructorCall(ctx, emitter, cls, target, expr.args, expr.outer);
@@ -2515,19 +2697,7 @@ function compileCtorCall(ctx: CompileContext, emitter: BytecodeEmitter, call: Ex
   const owner = call.isSuper ? ctx.superClass : ctx.className;
   emitter.emitAload(0);
   emitConstructorCall(ctx, emitter, owner, constructorTarget(ctx, owner, call.args), call.args, call.outer);
-  if (!call.isSuper) return;
-  for (const init of ctx.decl.initializers) {
-    if ("body" in init) {
-      if (!init.isStatic) compileBlock(ctx, emitter, init.body);
-    } else if (!init.isStatic && init.initializer) {
-      const fieldCtx = { ...ctx, forwardFields: forwardFields(ctx.decl, init) };
-      checkAssignable(fieldCtx, init.type, init.initializer, `field '${init.name}'`);
-      emitter.emitAload(0);
-      compileExpr(fieldCtx, emitter, init.initializer, init.type);
-      emitter.emit(0xb5); // putfield
-      emitter.emitU16(ctx.cp.addFieldref(ctx.className, init.name, typeToDescriptor(init.type)));
-    }
-  }
+  if (call.isSuper) compileInitializers(ctx, emitter, false);
 }
 
 /**
@@ -2557,7 +2727,7 @@ function emitFunctionObject(
   ctx.generatedMethods.push({
     name: implName, returnType: fn.returnType, params: implParams, body, isStatic: !needsThis, isPrivate: true, isSynthetic: true,
     // The body may throw what the function type's method declares (JLS 11.2.3).
-    ...(fn.sam.throwsTypes ? { throwsTypes: fn.sam.throwsTypes } : {}),
+    ...(fn.throwsTypes ? { throwsTypes: fn.throwsTypes } : {}),
   });
   if (needsThis) emitter.emitAload(0);
   for (const sym of captures) emitLoadLocal(ctx, emitter, sym);
@@ -2950,8 +3120,28 @@ function withScopedLocals(ctx: CompileContext, fn: () => void): void {
   ctx.nextSlot = savedNext;
 }
 
-/** What leaving a synchronized or try statement runs: a monitorexit, or the finally block, with the jump targets around the try. */
-type ExitAction = { kind: "monitor"; slot: number } | { kind: "finally"; body: Stmt[]; jumpDepth: number };
+/**
+ * The code a statement's handlers protect: the ranges emitted while its block
+ * is open. Code that a jump out of the block runs on its way, such as an
+ * enclosing finally block, is not in them (JLS 14.20.2, JVMS 3.13).
+ */
+class Guard {
+  readonly ranges: { startPc: number; endPc: number }[] = [];
+  #startPc: number | undefined;
+  constructor(pc: number) { this.#startPc = pc; }
+  suspend(pc: number): void {
+    if (this.#startPc !== undefined && pc > this.#startPc) this.ranges.push({ startPc: this.#startPc, endPc: pc });
+    this.#startPc = undefined;
+  }
+  resume(pc: number): void { this.#startPc = pc; }
+}
+
+/**
+ * A synchronized or try statement that a jump may leave: the guards of the
+ * block the jump is in, and what leaving runs, a monitorexit or the finally
+ * block with the jump targets around the try.
+ */
+type ExitAction = { guards: Guard[] } & ({ kind: "monitor"; slot: number } | { kind: "finally"; body: Stmt[]; jumpDepth: number } | { kind: "try" });
 
 /**
  * Run the exit actions above `minDepth`, innermost first. A finally block
@@ -2961,8 +3151,12 @@ type ExitAction = { kind: "monitor"; slot: number } | { kind: "finally"; body: S
  */
 function emitPendingExitActions(ctx: CompileContext, emitter: BytecodeEmitter, minDepth = 0): void {
   const actions = ctx.exitActions;
+  const left: Guard[] = [];
   for (let i = actions.length - 1; i >= minDepth; i--) {
     const action = actions[i];
+    for (const guard of action.guards) guard.suspend(emitter.pc);
+    left.push(...action.guards);
+    if (action.kind === "try") continue;
     if (action.kind === "monitor") {
       emitter.emitAload(action.slot);
       emitter.emit(0xc3); // monitorexit
@@ -2974,11 +3168,12 @@ function emitPendingExitActions(ctx: CompileContext, emitter: BytecodeEmitter, m
     ctx.jumpTargets.push(...targets);
     actions.push(...exits);
   }
+  for (const guard of left) guard.resume(emitter.pc);
 }
 
 /** Run the exit actions above `depth` keeping the value of `type` on the stack, in a local while they run. */
 function emitExitActionsKeeping(ctx: CompileContext, emitter: BytecodeEmitter, depth: number, type: Type): void {
-  if (ctx.exitActions.length <= depth) return;
+  if (ctx.exitActions.slice(depth).every(a => a.kind === "try")) return;
   if (type === "void") {
     emitPendingExitActions(ctx, emitter, depth);
     return;
@@ -3285,6 +3480,8 @@ function compileSwitch(ctx: CompileContext, emitter: BytecodeEmitter, selector: 
     emitStoreLocalByType(emitter, slot, selectorType);
     const reachable = emitter.emitting;
     withJumpTarget(ctx, emitter, label, false, target => {
+      // The previous group can complete normally, and the jump to the next group's statements.
+      let fallsThrough = false;
       let fallThrough = -1;
       let defaultPc = -1;
       for (const c of cases) {
@@ -3296,20 +3493,22 @@ function compileSwitch(ctx: CompileContext, emitter: BytecodeEmitter, selector: 
           if (isDefault) defaultPc = bodyPc;
           emitter.patchBranch(matches, bodyPc);
           const guardFail = c.guard ? emitCondJump(ctx, emitter, c.guard, false) : [];
-          if (fallThrough !== -1 && c.labels.some(l => l.kind === "pattern" && declaresVariables(l.pattern))) {
+          if (fallsThrough && c.labels.some(l => l.kind === "pattern" && declaresVariables(l.pattern))) {
             throw new Error("Illegal fall-through to a pattern");
           }
           emitter.patchBranch(fallThrough, emitter.pc);
+          fallsThrough = false;
           fallThrough = -1;
           if (c.expr && result) {
             compileExpr(ctx, emitter, c.expr, result);
           } else {
-            if (c.expr) compileStmt(ctx, emitter, { kind: "exprStmt", expr: c.expr });
+            if (c.expr) compileForEffect(ctx, emitter, c.expr);
             for (const s of c.stmts ?? []) compileStmt(ctx, emitter, s);
             if (result && !c.isGroup && emitter.alive) throw new Error("switch rule completes without providing a value");
           }
           if (c.isGroup && !c.expr) {
-            if (emitter.alive) fallThrough = emitter.emitBranch(0xa7);
+            fallsThrough = emitter.alive;
+            if (fallsThrough) fallThrough = emitter.emitBranch(0xa7);
           } else {
             target.breaks.push(emitter.emitBranch(0xa7));
           }
@@ -3327,7 +3526,7 @@ function compileSwitch(ctx: CompileContext, emitter: BytecodeEmitter, selector: 
         emitter.emitInvoke(0xb7, ctx.cp.addMethodref("java/lang/MatchException", "<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V"));
         emitter.emitAthrow();
       }
-      if (result && fallThrough !== -1) throw new Error("switch expression completes without providing a value");
+      if (result && fallsThrough) throw new Error("switch expression completes without providing a value");
       target.breaks.push(fallThrough);
     }, result === undefined, result);
   });
@@ -3499,6 +3698,10 @@ function checkPattern(ctx: CompileContext, pattern: Pattern, type: Type): void {
   if (target && !isCastable(ctx, target, type)) {
     throw new Error(`Incompatible types: ${typeToDescriptor(type)} cannot be converted to ${typeToDescriptor(target)}`);
   }
+  // The test is of the erasure, so it must decide the type arguments too (JLS 14.30.3).
+  if (target && !isCheckedCast(ctx, target, type)) {
+    throw new Error(`${typeToDescriptor(type)} cannot be safely cast to ${typeToDescriptor(target)} with its type arguments`);
+  }
   if (pattern.kind !== "record") return;
   const record = pattern.type.className;
   const components = recordComponentsOf(ctx, record);
@@ -3603,6 +3806,18 @@ function compileBlock(ctx: CompileContext, emitter: BytecodeEmitter, stmts: Stmt
 }
 
 /** Compile `stmt`; `label` is the label it carries, which a loop or switch takes as its own jump target. */
+/** Evaluate `expr` and discard its value, as an expression statement or a for update does (JLS 14.8, 14.14.1). */
+function compileForEffect(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr): void {
+  if (expr.kind === "assign") {
+    compileAssign(ctx, emitter, expr, false);
+  } else if (expr.kind === "ctorCall") {
+    compileCtorCall(ctx, emitter, expr);
+  } else {
+    const type = expr.kind === "call" ? compileCall(ctx, emitter, expr, "void") : compileExpr(ctx, emitter, expr);
+    if (type !== "void") emitter.emit(slotSize(type) === 2 ? 0x58 : 0x57); // pop2 / pop
+  }
+}
+
 function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, label?: string): void {
   // Code generation leaves out what cannot run, as JLS 14.22 decides it.
   if (!emitter.alive) throw new Error("Unreachable statement");
@@ -3629,18 +3844,9 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
     }
     case "localClass":
       break;
-    case "exprStmt": {
-      const expr = stmt.expr;
-      if (expr.kind === "assign") {
-        compileAssign(ctx, emitter, expr, false);
-      } else if (expr.kind === "ctorCall") {
-        compileCtorCall(ctx, emitter, expr);
-      } else {
-        const type = expr.kind === "call" ? compileCall(ctx, emitter, expr, "void") : compileExpr(ctx, emitter, expr);
-        if (type !== "void") emitter.emit(slotSize(type) === 2 ? 0x58 : 0x57); // pop2 / pop
-      }
+    case "exprStmt":
+      compileForEffect(ctx, emitter, stmt.expr);
       break;
-    }
     case "return": {
       if (ctx.jumpTargets.some(t => t.result !== undefined)) throw new Error("return outside of enclosing switch expression");
       const type = ctx.method.returnType;
@@ -3684,7 +3890,8 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
         compileLoop(ctx, emitter, label,
           () => stmt.cond ? emitCondJump(ctx, emitter, stmt.cond, false) : [],
           () => compileBlock(ctx, emitter, stmt.body),
-          () => { for (const e of stmt.update) compileStmt(ctx, emitter, { kind: "exprStmt", expr: e }); });
+          // The update is not a statement: it is checked, but emits nothing where the body cannot complete normally.
+          () => { for (const e of stmt.update) compileForEffect(ctx, emitter, e); });
         patternSlotsEnd = ctx.nextSlot;
       });
       // The pattern variables of the condition stay in scope after the loop (JLS 6.3.2.5).
@@ -3768,9 +3975,6 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
       if (!isSubtypeOf(ctx, THROWABLE_TYPE, thrownType)) {
         throw new Error(`Incompatible types: ${typeToDescriptor(thrownType)} cannot be converted to java.lang.Throwable`);
       }
-      const sym = symOf.get(stmt.expr);
-      const precise = sym && preciseRethrows.get(sym);
-      addThrown(ctx, precise ?? [classRefOf(ctx, thrownType)]);
       compileExpr(ctx, emitter, stmt.expr);
       emitter.emitAthrow();
       break;
@@ -3786,47 +3990,55 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
         emitter.emitAload(monSlot);
         emitter.emit(0xc2); // monitorenter
 
-        const syncStart = emitter.pc;
+        const guard = new Guard(emitter.pc);
         const exitActions = ctx.exitActions;
-        exitActions.push({ kind: "monitor", slot: monSlot });
+        exitActions.push({ kind: "monitor", slot: monSlot, guards: [guard] });
         withScopedLocals(ctx, () => {
           for (const s of stmt.body) compileStmt(ctx, emitter, s);
         });
         exitActions.pop();
         emitter.emitAload(monSlot);
         emitter.emit(0xc3); // monitorexit
-        const syncEnd = emitter.pc;
+        guard.suspend(emitter.pc);
         const patchEnd = emitter.emitBranch(0xa7); // goto end
 
-        const handlerPc = emitter.startTarget(syncEnd > syncStart);
+        const handlerPc = emitter.startTarget(guard.ranges.length > 0);
         const exSlot = newTemp(ctx, THROWABLE_TYPE);
         emitter.emitAstore(exSlot);
         emitter.emitAload(monSlot);
         emitter.emit(0xc3); // monitorexit
         emitter.emitAload(exSlot);
         emitter.emitAthrow();
-        emitter.exceptionTable.push({ startPc: syncStart, endPc: syncEnd, handlerPc, catchType: 0 });
+        for (const r of guard.ranges) emitter.exceptionTable.push({ ...r, handlerPc, catchType: 0 });
         emitter.patchBranch(patchEnd, emitter.pc);
       });
       break;
     }
     case "tryCatch": {
       // A finally block is emitted after the try block and each catch block, and in a handler for any exception (JVMS 3.13).
-      const tryStart = emitter.pc;
       const exitActions = ctx.exitActions;
-      if (stmt.finallyBody) exitActions.push({ kind: "finally", body: stmt.finallyBody, jumpDepth: ctx.jumpTargets.length });
-      const outerThrown = ctx.thrown;
-      const tryThrown = ctx.thrown = new Set();
+      const tryGuard = new Guard(emitter.pc);
+      const exit: ExitAction = stmt.finallyBody
+        ? { kind: "finally", body: stmt.finallyBody, jumpDepth: ctx.jumpTargets.length, guards: [tryGuard] }
+        : { kind: "try", guards: [tryGuard] };
+      exitActions.push(exit);
+      const tryThrown = thrownBy(ctx, stmt.tryBody);
       compileBlock(ctx, emitter, stmt.tryBody);
-      const catchThrown = ctx.thrown = new Set();
-      const tryEnd = emitter.pc;
+      tryGuard.suspend(emitter.pc);
+      if (!stmt.finallyBody) exitActions.pop();
       const ends: number[] = [emitter.emitBranch(0xa7)];
       const exceptionTable: { startPc: number; endPc: number; handlerPc: number; catchType: number }[] = [];
-      const catchRanges: { startPc: number; endPc: number }[] = [];
+      // A finally block's handler protects the catch blocks too.
+      const catchGuards: Guard[] = [];
       for (const c of stmt.catches) {
-        const handlerPc = emitter.startTarget(tryEnd > tryStart);
-        for (const t of c.types) exceptionTable.push({ startPc: tryStart, endPc: tryEnd, handlerPc, catchType: ctx.cp.addClass(t) });
-        const catchStart = emitter.pc;
+        const handlerPc = emitter.startTarget(tryGuard.ranges.length > 0);
+        for (const t of c.types) {
+          const catchType = ctx.cp.addClass(t);
+          for (const r of tryGuard.ranges) exceptionTable.push({ ...r, handlerPc, catchType });
+        }
+        const catchGuard = new Guard(emitter.pc);
+        catchGuards.push(catchGuard);
+        exit.guards = [catchGuard];
         for (const t of c.types) {
           if (isCheckedException(ctx, t) && !isClassSupertype(ctx, t, "java/lang/Exception") && ![...tryThrown].some(ex => isClassSupertype(ctx, t, ex) || isClassSupertype(ctx, ex, t))) {
             throw new Error(`exception ${t.replace(/\//g, ".")} is never thrown in body of corresponding try statement`);
@@ -3834,22 +4046,11 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
         }
         withScopedLocals(ctx, () => {
           const type = catchParameterType(ctx, c.types);
-          const sym = symOf.get(c)!;
-          if (sym.isFinal || !containsNode(c.body, n => n.kind === "assign" && symOf.get(n.target) === sym)) {
-            preciseRethrows.set(sym, caughtBy(ctx, tryThrown, c.types, stmt.catches.slice(0, stmt.catches.indexOf(c)).flatMap(e => e.types)));
-          }
-          emitter.emitAstore(declareLocal(ctx, sym, type).slot);
+          emitter.emitAstore(declareLocal(ctx, symOf.get(c)!, type).slot);
           for (const s of c.body) compileStmt(ctx, emitter, s);
         });
-        catchRanges.push({ startPc: catchStart, endPc: emitter.pc });
+        catchGuard.suspend(emitter.pc);
         ends.push(emitter.emitBranch(0xa7));
-      }
-      // A try statement whose finally block cannot complete normally throws nothing from its try block and catches (JLS 11.2.2).
-      ctx.thrown = outerThrown;
-      if (!stmt.finallyBody || canCompleteNormally(stmt.finallyBody)) {
-        const caught = stmt.catches.flatMap(c => c.types);
-        for (const ex of tryThrown) if (!caught.some(t => isClassSupertype(ctx, t, ex))) outerThrown.add(ex);
-        for (const ex of catchThrown) outerThrown.add(ex);
       }
       if (stmt.finallyBody) {
         exitActions.pop();
@@ -3857,7 +4058,8 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
         // Run after the try block or a catch block completes normally, if either can.
         if (emitter.alive) compileBlock(ctx, emitter, stmt.finallyBody);
         const afterFinally = emitter.emitBranch(0xa7);
-        const handlerPc = emitter.startTarget(tryEnd > tryStart || catchRanges.some(r => r.endPc > r.startPc));
+        const guarded = [tryGuard, ...catchGuards].flatMap(g => g.ranges);
+        const handlerPc = emitter.startTarget(guarded.length > 0);
         withScopedLocals(ctx, () => {
           const exSlot = newTemp(ctx, THROWABLE_TYPE);
           emitter.emitAstore(exSlot);
@@ -3865,13 +4067,12 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
           emitter.emitAload(exSlot);
           emitter.emitAthrow();
         });
-        exceptionTable.push({ startPc: tryStart, endPc: tryEnd, handlerPc, catchType: 0 });
-        for (const r of catchRanges) exceptionTable.push({ ...r, handlerPc, catchType: 0 });
+        for (const r of guarded) exceptionTable.push({ ...r, handlerPc, catchType: 0 });
         emitter.patchBranch(afterFinally, emitter.pc);
       } else {
         emitter.patchBranch(ends, emitter.pc);
       }
-      emitter.exceptionTable.push(...exceptionTable.filter(e => e.startPc < e.endPc));
+      emitter.exceptionTable.push(...exceptionTable);
       break;
     }
     case "break": {
@@ -3976,13 +4177,13 @@ function compileMethod(classCtx: CompileContext, method: MethodDecl): CompiledCo
   } else if (method.name === "<clinit>") {
     compileInitializers(ctx, emitter, true);
   }
-  for (const stmt of method.body) compileStmt(ctx, emitter, stmt);
-  for (const ex of ctx.thrown) {
-    if (!(method.throwsTypes ?? []).some(t => isClassSupertype(ctx, t, ex))) {
+  for (const ex of thrownByMethod(ctx, classCtx, method)) {
+    if (!(method.throwsTypes ?? []).some(t => isClassSupertype(ctx, t.className, ex))) {
       const where = method.isSynthetic ? "a lambda body" : `${classCtx.className.replace(/\//g, ".")}.${method.name}`;
       throw new Error(`Unhandled checked exception ${ex.replace(/\//g, ".")} in ${where}: it must be caught or declared to be thrown`);
     }
   }
+  for (const stmt of method.body) compileStmt(ctx, emitter, stmt);
   if (emitter.alive) {
     if (method.returnType !== "void") throw new Error(`Missing return statement in ${classCtx.className.replace(/\//g, ".")}.${method.name}`);
     emitter.emitReturn("void");
@@ -4034,7 +4235,9 @@ function anonymousConstructor(ctx: CompileContext): MethodDecl {
     symOf.set(p, sym);
     return p;
   });
-  return { name: "<init>", returnType: "void", params, isStatic: false, ...(target.throwsTypes ? { throwsTypes: target.throwsTypes } : {}), body: [{ kind: "exprStmt", expr: { kind: "ctorCall", isSuper: true, args: syms.map(syntheticIdent) } }] };
+  // It throws what the superclass constructor and its initializers throw (JLS 15.9.5.1, 11.2.3).
+  const throwsTypes = [...(target.throwsTypes ?? []), ...[...thrownByInitializers(ctx, false)].map(className => ({ className }))];
+  return { name: "<init>", returnType: "void", params, isStatic: false, ...(throwsTypes.length ? { throwsTypes } : {}), body: [{ kind: "exprStmt", expr: { kind: "ctorCall", isSuper: true, args: syms.map(syntheticIdent) } }] };
 }
 
 /** The access flags of a member as declared (JVMS 4.5, 4.6). */
@@ -4177,7 +4380,7 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): Uint8Array {
       | (m.isVarargs ? 0x0080 : 0) | (isAbstract ? 0x0400 : 0) | (m.isSynthetic ? 0x1000 : 0);
     const attributes: number[][] = [];
     if (!isAbstract) attributes.push(codeAttribute(descriptor, m.isStatic, compileMethod(ctx, m)));
-    if (m.throwsTypes?.length) attributes.push(attribute(cp, "Exceptions", counted(m.throwsTypes.map(t => u2(cp.addClass(t))))));
+    if (m.throwsTypes?.length) attributes.push(attribute(cp, "Exceptions", counted(m.throwsTypes.map(t => u2(cp.addClass(t.className))))));
     method(flags, m.name, descriptor, attributes);
     queue.push(...generatedMethods.splice(0).map(g => (ctx.allMethods.push(g), g)));
   }

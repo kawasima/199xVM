@@ -299,17 +299,6 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
   return result;
 }
 
-/**
- * The classes a method's throws clause names. One that the Signature
- * attribute gives as a type variable, as `<X extends Throwable> T
- * orElseThrow(Supplier<? extends X>)` does, is left out: what it throws is
- * the type argument of each invocation (JLS 8.4.6).
- */
-function classThrows(m: MethodMeta): string[] {
-  const generic = m.signature?.split("^").slice(1) ?? [];
-  return m.exceptions!.filter((_, i) => !generic[i]?.startsWith("T"));
-}
-
 export function buildMethodRegistry(classes: ClassMeta[]): Record<string, MethodSig> {
   const registry: Record<string, MethodSig> = {};
   for (const cls of classes) {
@@ -348,7 +337,7 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
         ...(isVarargs ? { isVarargs: true } : {}),
         ...(isSignaturePolymorphic ? { isSignaturePolymorphic: true } : {}),
         ...(m.signature ? { signature: m.signature } : {}),
-        ...(m.exceptions ? { throws: classThrows(m) } : {}),
+        ...(m.exceptions ? { throws: m.exceptions } : {}),
         isAbstract,
       };
     }

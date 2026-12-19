@@ -80,10 +80,10 @@ function completesNormally(s: Stmt): boolean {
   switch (s.kind) {
     case "return": case "throw": case "yield": case "break": case "continue": return false;
     case "block": return canCompleteNormally(s.stmts);
-    case "labeled": return completesNormally(s.stmt) || breaksOut(s.stmt, s.label);
+    case "labeled": return completesNormally(s.stmt) || breaksTo(s.stmt, s.label);
     case "if": return !s.else_ || canCompleteNormally(s.then) || canCompleteNormally(s.else_);
-    case "while": case "for": return !alwaysTrue(s.cond) || breaksOut(s);
-    case "doWhile": return (canCompleteNormally(s.body) && !alwaysTrue(s.cond)) || breaksOut(s);
+    case "while": case "for": return !alwaysTrue(s.cond) || breaksTo(s);
+    case "doWhile": return (canCompleteNormally(s.body) && !alwaysTrue(s.cond)) || breaksTo(s);
     case "synchronized": return canCompleteNormally(s.body);
     case "tryCatch":
       return (canCompleteNormally(s.tryBody) || s.catches.some(c => canCompleteNormally(c.body)))
@@ -91,7 +91,7 @@ function completesNormally(s: Stmt): boolean {
     case "switch": {
       const exhaustive = s.cases.some(c => c.labels.some(l => l.kind === "default" || l.kind === "pattern"));
       const last = s.cases[s.cases.length - 1];
-      return !exhaustive || !last || breaksOut(s)
+      return !exhaustive || !last || breaksTo(s)
         || s.cases.some(c => !c.isGroup && (c.expr !== undefined || canCompleteNormally(c.stmts ?? [])))
         || (last.isGroup === true && canCompleteNormally(last.stmts ?? []));
     }
@@ -99,13 +99,30 @@ function completesNormally(s: Stmt): boolean {
   }
 }
 
-/** Whether a break in `target` leaves it: an unlabeled one not inside a nested loop or switch, or `break label`. */
-export function breaksOut(target: Stmt, label?: string): boolean {
-  const search = (n: Node, nested: boolean): boolean => {
-    if (n.kind === "break") return n.label === undefined ? !nested : n.label === label;
+const BREAKABLE = new Set<string>(["while", "doWhile", "for", "forEach", "switch"]);
+
+/**
+ * Whether `target` has a break whose target is it: `break label` for the
+ * statement `label` labels, or, for a loop or switch, an unlabeled break not
+ * inside a nested one (JLS 14.15).
+ */
+export function breaksTo(target: Stmt, label?: string): boolean {
+  return hasBreak(target, (b, nested) => b.label === undefined ? BREAKABLE.has(target.kind) && !nested : b.label === label);
+}
+
+/** Whether `s` has a break whose target contains `s`, which leaves it (JLS 6.3.2). */
+export function breaksOutOf(s: Stmt): boolean {
+  return hasBreak(s, (b, nested, labels) => b.label === undefined ? !nested : !labels.has(b.label));
+}
+
+/** Whether a break in `root` satisfies `test`, given whether a loop or switch inside `root` encloses it and the labels inside `root` around it. */
+function hasBreak(root: Stmt, test: (b: Stmt & { kind: "break" }, nested: boolean, labels: Set<string>) => boolean): boolean {
+  const search = (n: Node, nested: boolean, labels: Set<string>): boolean => {
+    if (n.kind === "break") return test(n, nested, labels);
     if (n.kind === "lambda" || n.kind === "switchExpr") return false;
-    const inner = nested || (n !== target && ["while", "doWhile", "for", "forEach", "switch"].includes(n.kind));
-    return childrenOf(n).some(c => search(c, inner));
+    const inner = nested || (n !== root && BREAKABLE.has(n.kind));
+    const within = n.kind === "labeled" ? new Set(labels).add(n.label) : labels;
+    return childrenOf(n).some(c => search(c, inner, within));
   };
-  return search(target, false);
+  return search(root, false, new Set());
 }

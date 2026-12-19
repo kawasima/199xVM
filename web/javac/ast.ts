@@ -112,7 +112,8 @@ export interface MethodDecl {
   isSynthetic?: boolean;
   /** The last parameter is a variable arity parameter (JLS 8.4.1). */
   isVarargs?: boolean;
-  throwsTypes?: string[];
+  /** The types of the throws clause, which may be type variables (JLS 8.4.6). */
+  throwsTypes?: ClassType[];
   isCompactConstructor?: boolean;
   typeParams?: TypeParam[];
 }

@@ -9,7 +9,7 @@ import type {
   CatchClause, ClassDecl, ClassType, Expr, LambdaParam, MethodDecl, ParamDecl, Pattern, Stmt, SwitchCase, Type, TypeArg,
 } from "./ast.js";
 import { getKnownClassInfo, hasKnownMethodOwnerPrefix } from "./method-registry.js";
-import { breaksOut, canCompleteNormally } from "./tree.js";
+import { breaksOutOf, breaksTo, canCompleteNormally } from "./tree.js";
 
 /** A local variable, parameter, exception parameter or pattern variable (JLS 4.12.3). */
 export interface LocalSym {
@@ -19,6 +19,8 @@ export interface LocalSym {
   isFinal: boolean;
   /** The initializer of a local variable declaration, which a `var` takes its type from. */
   init?: Expr;
+  /** The array or Iterable of an enhanced for, whose elements a `var` takes its type from (JLS 14.14.2). */
+  iterable?: Expr;
   /** The method, lambda or initializer body that declares it. */
   frame: Frame;
 }
@@ -194,7 +196,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       for (const p of m.typeParams ?? []) p.bounds = p.bounds.map(b => resolveType(own, b));
       m.returnType = resolveType(own, m.returnType);
       for (const p of m.params) p.type = resolveType(own, p.type);
-      m.throwsTypes = m.throwsTypes?.map(t => resolveClassName(own, t));
+      m.throwsTypes = m.throwsTypes?.map(t => resolveType(own, t));
     }
     for (const nested of decl.nestedClasses) if (!nested.isLocal) enterMembers(nested, own);
   };
@@ -470,12 +472,12 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       case "while": {
         const c = expr(s.cond, scope, frame);
         block(s.body, withVars(scope, c.whenTrue), frame);
-        return breaksOut(s) ? scope : withVars(scope, c.whenFalse);
+        return breaksOutOf(s) ? scope : withVars(scope, c.whenFalse);
       }
       case "doWhile": {
         block(s.body, scope, frame);
         const c = expr(s.cond, scope, frame);
-        return breaksOut(s) ? scope : withVars(scope, c.whenFalse);
+        return breaksOutOf(s) ? scope : withVars(scope, c.whenFalse);
       }
       case "for": {
         const inFor: Scope = { parent: scope };
@@ -484,13 +486,14 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         const inBody = withVars(inFor, c.whenTrue);
         block(s.body, inBody, frame);
         exprs(s.update, inBody, frame);
-        return breaksOut(s) ? scope : withVars(scope, c.whenFalse);
+        return breaksOutOf(s) ? scope : withVars(scope, c.whenFalse);
       }
       case "forEach": {
         expr(s.iterable, scope, frame);
         const inLoop: Scope = { parent: scope };
         if (s.varType) s.varType = resolveType(scope, s.varType);
-        newSym(inLoop, frame, s, s.varName, s.varType, !!s.isFinal);
+        const sym = newSym(inLoop, frame, s, s.varName, s.varType, !!s.isFinal);
+        if (!s.varType) sym.iterable = s.iterable;
 
         block(s.body, inLoop, frame);
         return scope;
@@ -509,7 +512,10 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         if (s.finallyBody) block(s.finallyBody, scope, frame);
         return scope;
       }
-      case "labeled": stmt(s.stmt, scope, frame); return scope;
+      case "labeled": {
+        const after = stmt(s.stmt, scope, frame);
+        return breaksTo(s.stmt, s.label) ? scope : after;
+      }
       case "block": block(s.stmts, scope, frame); return scope;
       default: return scope;
     }

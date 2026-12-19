@@ -22,6 +22,8 @@ export interface GenericMethod {
   typeParams: TypeParam[];
   params: Type[];
   returnType: Type;
+  /** The throws clause, when it names a type variable (JVMS 4.7.9.1). */
+  throwsTypes?: ClassType[];
 }
 
 /** What the generic algorithms need to know about classes. */
@@ -232,7 +234,12 @@ export function parseMethodSignature(signature: string, classVars: Map<string, s
   while (r.peek() !== ")") params.push(r.javaType());
   r.expect(")");
   const returnType = r.peek() === "V" ? (r.expect("V"), "void" as Type) : r.javaType();
-  return { typeParams, params, returnType };
+  const throwsTypes: ClassType[] = [];
+  while (r.peek() === "^") {
+    r.expect("^");
+    throwsTypes.push(r.javaType() as ClassType);
+  }
+  return { typeParams, params, returnType, ...(throwsTypes.length ? { throwsTypes } : {}) };
 }
 
 /** Parse a field signature. */
