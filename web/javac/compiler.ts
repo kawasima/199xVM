@@ -1824,8 +1824,8 @@ function inferType(ctx: CompileContext, expr: Expr): Type {
       if (typeof arrType === "object" && "array" in arrType) return arrType.array;
       return "int"; // fallback
     }
-    case "arrayLit": return { array: expr.elemType };
-    case "newArray": return { array: expr.elemType };
+    case "arrayInit":
+    case "newArray": return resolveTypeNames(ctx, expr.type);
     case "superCall": return "void";
     case "ternary": return mergeTernaryType(inferType(ctx, expr.thenExpr), inferType(ctx, expr.elseExpr));
     case "switchExpr": {
@@ -1889,11 +1889,27 @@ function emitArrayOf(ctx: CompileContext, emitter: BytecodeEmitter, elemType: Ty
   emitIntConst(ctx, emitter, elements.length);
   emitNewArray(ctx, emitter, elemType);
   elements.forEach((element, i) => {
-    emitter.emit(0x59); // dup
+    emitter.emitPush(0x59); // dup
     emitIntConst(ctx, emitter, i);
     compileExpr(ctx, emitter, element, elemType);
     emitter.emit(arrayStoreOpcode(elemType));
+    emitter.adjustStack(-3);
   });
+}
+
+function emitArrayCreation(ctx: CompileContext, emitter: BytecodeEmitter, type: Type, dims: Expr[]): void {
+  for (const dim of dims) {
+    ensureAssignable(ctx, "int", inferType(ctx, dim), "array dimension");
+    compileExpr(ctx, emitter, dim, "int");
+  }
+  if (dims.length === 1) {
+    emitNewArray(ctx, emitter, (type as { array: Type }).array);
+    return;
+  }
+  emitter.emit(0xc5); // multianewarray
+  emitter.emitU16(ctx.cp.addClass(typeToDescriptor(type)));
+  emitter.emit(dims.length);
+  emitter.adjustStack(1 - dims.length);
 }
 
 function emitIntConst(ctx: CompileContext, emitter: BytecodeEmitter, value: number): void {
@@ -2355,12 +2371,15 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
       break;
     }
     case "newArray": {
-      compileExpr(ctx, emitter, expr.size);
-      emitNewArray(ctx, emitter, expr.elemType);
+      emitArrayCreation(ctx, emitter, resolveTypeNames(ctx, expr.type), expr.dims);
       break;
     }
-    case "arrayLit": {
-      emitArrayOf(ctx, emitter, expr.elemType, expr.elements);
+    case "arrayInit": {
+      const elemType = (resolveTypeNames(ctx, expr.type) as { array: Type }).array;
+      for (const element of expr.elements) {
+        ensureAssignable(ctx, elemType, inferType(ctx, element), "array element");
+      }
+      emitArrayOf(ctx, emitter, elemType, expr.elements);
       break;
     }
     case "arrayAccess": {
@@ -2979,8 +2998,8 @@ function collectExprIdentifiers(expr: Expr, out: Set<string>): void {
     case "preIncrement": collectExprIdentifiers(expr.operand, out); break;
     case "instanceof": collectExprIdentifiers(expr.expr, out); break;
     case "arrayAccess": collectExprIdentifiers(expr.array, out); collectExprIdentifiers(expr.index, out); break;
-    case "arrayLit": for (const e of expr.elements) collectExprIdentifiers(e, out); break;
-    case "newArray": collectExprIdentifiers(expr.size, out); break;
+    case "arrayInit": for (const e of expr.elements) collectExprIdentifiers(e, out); break;
+    case "newArray": for (const d of expr.dims) collectExprIdentifiers(d, out); break;
     case "superCall": for (const a of expr.args) collectExprIdentifiers(a, out); break;
     case "ternary":
       collectExprIdentifiers(expr.cond, out);
@@ -3183,11 +3202,11 @@ function collectAssignedInExpr(expr: Expr, out: Set<string>): void {
       collectAssignedInExpr(expr.array, out);
       collectAssignedInExpr(expr.index, out);
       break;
-    case "arrayLit":
+    case "arrayInit":
       for (const e of expr.elements) collectAssignedInExpr(e, out);
       break;
     case "newArray":
-      collectAssignedInExpr(expr.size, out);
+      for (const d of expr.dims) collectAssignedInExpr(d, out);
       break;
     case "ternary":
       collectAssignedInExpr(expr.cond, out);
@@ -3641,11 +3660,7 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt):
       const slot = addLocal(ctx, stmt.name, declType);
       if (emitter.maxLocals <= slot) emitter.maxLocals = slot + 1;
       if (stmt.init) {
-        // If we have a { ... } array literal, patch the elemType from the declared type
-        let init = stmt.init;
-        if (init.kind === "arrayLit" && typeof declType === "object" && "array" in declType) {
-          init = { ...init, elemType: declType.array };
-        }
+        const init = stmt.init;
         const initType = inferType(ctx, init);
         ensureAssignable(ctx, declType, initType, `local '${stmt.name}'`);
         compileExpr(ctx, emitter, init, declType);
@@ -4338,8 +4353,8 @@ function exprHasSuperCall(expr: Expr): boolean {
     case "preIncrement": return exprHasSuperCall(expr.operand);
     case "instanceof": return exprHasSuperCall(expr.expr);
     case "arrayAccess": return exprHasSuperCall(expr.array) || exprHasSuperCall(expr.index);
-    case "arrayLit": return expr.elements.some(exprHasSuperCall);
-    case "newArray": return exprHasSuperCall(expr.size);
+    case "arrayInit": return expr.elements.some(exprHasSuperCall);
+    case "newArray": return expr.dims.some(exprHasSuperCall);
     case "ternary": return exprHasSuperCall(expr.cond) || exprHasSuperCall(expr.thenExpr) || exprHasSuperCall(expr.elseExpr);
     case "switchExpr":
       return exprHasSuperCall(expr.selector)
@@ -4557,11 +4572,11 @@ function collectExprCheckedExceptions(
       merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.array, localTypes, ownerIsStatic));
       merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.index, localTypes, ownerIsStatic));
       break;
-    case "arrayLit":
+    case "arrayInit":
       for (const e of expr.elements) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, e, localTypes, ownerIsStatic));
       break;
     case "newArray":
-      merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.size, localTypes, ownerIsStatic));
+      for (const d of expr.dims) merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, d, localTypes, ownerIsStatic));
       break;
     case "ternary":
       merge(collectExprCheckedExceptions(classDecl, classDecls, classSupers, expr.cond, localTypes, ownerIsStatic));

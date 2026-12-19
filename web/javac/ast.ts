@@ -149,8 +149,8 @@ export type Expr =
   | { kind: "instanceof"; expr: Expr; checkType: string; bindVar?: string; recordBindVars?: string[] }
   | { kind: "staticField"; className: string; field: string }
   | { kind: "arrayAccess"; array: Expr; index: Expr }
-  | { kind: "arrayLit"; elemType: Type; elements: Expr[] }
-  | { kind: "newArray"; elemType: Type; size: Expr }
+  | { kind: "newArray"; type: Type; dims: Expr[] }
+  | { kind: "arrayInit"; type: Type; elements: Expr[] }
   | { kind: "superCall"; args: Expr[] }
   | { kind: "ternary"; cond: Expr; thenExpr: Expr; elseExpr: Expr }
   | { kind: "switchExpr"; selector: Expr; cases: SwitchCase[] }

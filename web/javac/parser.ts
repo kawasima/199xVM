@@ -1015,7 +1015,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       // Field
       let init: Expr | undefined;
       if (match(TokenKind.Assign)) {
-        init = parseExpr();
+        init = parseVariableInitializer(retType);
       }
       expect(TokenKind.Semi);
       const inRecord = ownerKind === "record";
@@ -1044,6 +1044,16 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   }
 
   function parseType(): Type {
+    let base = parseNonArrayType();
+    // Array suffixes: Type[] or Type[][]
+    while (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) {
+      advance(); advance();
+      base = { array: base };
+    }
+    return base;
+  }
+
+  function parseNonArrayType(): Type {
     let base: Type;
     if (match(TokenKind.KwInt)) base = "int";
     else if (match(TokenKind.KwLong)) base = "long";
@@ -1063,12 +1073,47 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       const t = peek();
       throw new Error(`Unmatched '>' in generic type at line ${t.line}:${t.col}`);
     }
-    // Array suffixes: Type[] or Type[][]
+    return base;
+  }
+
+  function parseVariableInitializer(type: Type | undefined): Expr {
+    if (!at(TokenKind.LBrace)) return parseExpr();
+    if (type === undefined) {
+      const t = peek();
+      throw new Error(`Array initializer needs an explicit target type at line ${t.line}:${t.col}`);
+    }
+    return parseArrayInitializer(type);
+  }
+
+  function parseArrayInitializer(arrayType: Type): Expr {
+    const open = expect(TokenKind.LBrace);
+    if (typeof arrayType !== "object" || !("array" in arrayType)) {
+      throw new Error(`Array initializer for non-array type at line ${open.line}:${open.col}`);
+    }
+    const elements: Expr[] = [];
+    while (!at(TokenKind.RBrace)) {
+      elements.push(at(TokenKind.LBrace) ? parseArrayInitializer(arrayType.array) : parseExpr());
+      if (!match(TokenKind.Comma)) break;
+    }
+    expect(TokenKind.RBrace);
+    return { kind: "arrayInit", type: arrayType, elements };
+  }
+
+  function parseArrayCreation(elemType: Type): Expr {
+    const dims: Expr[] = [];
+    while (at(TokenKind.LBracket) && tokens[pos + 1]?.kind !== TokenKind.RBracket) {
+      advance();
+      dims.push(parseExpr());
+      expect(TokenKind.RBracket);
+    }
+    let type: Type = elemType;
+    for (let i = 0; i < dims.length; i++) type = { array: type };
     while (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) {
       advance(); advance();
-      base = { array: base };
+      type = { array: type };
     }
-    return base;
+    if (dims.length > 0) return { kind: "newArray", type, dims };
+    return parseArrayInitializer(type);
   }
 
   function parseBlock(): Stmt[] {
@@ -1620,14 +1665,14 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       advance();
       const name = expect(TokenKind.Ident).value;
       expect(TokenKind.Assign);
-      const init = parseExpr();
+      const init = parseVariableInitializer(undefined);
       // Multi-decl: var a = 1, b = 2;
       if (at(TokenKind.Comma)) {
         const stmts: Stmt[] = [{ kind: "varDecl", name, type: inferLocalVarType(init), init, isVar: true }];
         while (match(TokenKind.Comma)) {
           const n2 = expect(TokenKind.Ident).value;
           expect(TokenKind.Assign);
-          const i2 = parseExpr();
+          const i2 = parseVariableInitializer(undefined);
           stmts.push({ kind: "varDecl", name: n2, type: inferLocalVarType(i2), init: i2, isVar: true });
         }
         expect(TokenKind.Semi);
@@ -1640,14 +1685,14 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       const type = parseType();
       const name = expect(TokenKind.Ident).value;
       let init: Expr | undefined;
-      if (match(TokenKind.Assign)) init = parseExpr();
+      if (match(TokenKind.Assign)) init = parseVariableInitializer(type);
       // Multi-decl: int a = 1, b = 2;
       if (at(TokenKind.Comma)) {
         const stmts: Stmt[] = [{ kind: "varDecl", name, type, init }];
         while (match(TokenKind.Comma)) {
           const n2 = expect(TokenKind.Ident).value;
           let i2: Expr | undefined;
-          if (match(TokenKind.Assign)) i2 = parseExpr();
+          if (match(TokenKind.Assign)) i2 = parseVariableInitializer(type);
           stmts.push({ kind: "varDecl", name: n2, type, init: i2 });
         }
         expect(TokenKind.Semi);
@@ -1683,14 +1728,14 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       advance();
       const name = expect(TokenKind.Ident).value;
       expect(TokenKind.Assign);
-      const init = parseExpr();
+      const init = parseVariableInitializer(undefined);
       return { kind: "varDecl", name, type: inferLocalVarType(init), init, isVar: true };
     }
     if (isTypeStart() && isVarDecl()) {
       const type = parseType();
       const name = expect(TokenKind.Ident).value;
       let init: Expr | undefined;
-      if (match(TokenKind.Assign)) init = parseExpr();
+      if (match(TokenKind.Assign)) init = parseVariableInitializer(type);
       return { kind: "varDecl", name, type, init };
     }
     const expr = parseExpr();
@@ -1703,6 +1748,31 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       return { kind: "assign", target: expr, value: { kind: "binary", op: "-", left: expr, right: { kind: "intLit", value: 1 } } };
     }
     return { kind: "exprStmt", expr };
+  }
+
+  function isArrayCreation(): boolean {
+    const saved = pos;
+    try {
+      if (at(TokenKind.KwInt) || at(TokenKind.KwLong) || at(TokenKind.KwShort) || at(TokenKind.KwByte)
+          || at(TokenKind.KwChar) || at(TokenKind.KwFloat) || at(TokenKind.KwDouble)
+          || at(TokenKind.KwBoolean) || at(TokenKind.KwVoid) || at(TokenKind.KwString)) {
+        return true;
+      }
+      if (!at(TokenKind.Ident)) return false;
+      advance();
+      while (at(TokenKind.Dot) && tokens[pos + 1]?.kind === TokenKind.Ident) { advance(); advance(); }
+      if (at(TokenKind.Lt)) {
+        let depth = 1; advance();
+        while (depth > 0 && !at(TokenKind.EOF)) {
+          const nextDepth = consumeGenericAngleToken(depth);
+          if (nextDepth !== undefined) depth = nextDepth;
+          else advance();
+        }
+      }
+      return at(TokenKind.LBracket);
+    } finally {
+      pos = saved;
+    }
   }
 
   function isTypeStart(): boolean {
@@ -1722,8 +1792,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
           || at(TokenKind.KwChar) || at(TokenKind.KwFloat) || at(TokenKind.KwDouble)
           || at(TokenKind.KwBoolean) || at(TokenKind.KwVoid) || at(TokenKind.KwString)) {
         advance();
-        // Skip array suffix []
-        if (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) { advance(); advance(); }
+
       } else if (at(TokenKind.Ident) || at(TokenKind.KwString)) {
         // Qualified type name: a.b.C
         advance();
@@ -1747,7 +1816,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       // If the "type" name was followed by '(' it's a method call, not a type
       if (at(TokenKind.LParen)) return false;
       // Skip array brackets
-      if (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) {
+      while (at(TokenKind.LBracket) && tokens[pos + 1]?.kind === TokenKind.RBracket) {
         advance(); advance();
       }
       // Must be followed by an identifier (the variable name)
@@ -1865,8 +1934,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       case "charLit": return "char";
       case "boolLit": return "boolean";
       case "stringLit": return "String";
-      case "newArray": return { array: init.elemType };
-      case "arrayLit": return { array: init.elemType };
+      case "newArray": return init.type;
+      case "arrayInit": return init.type;
       case "newExpr": return { className: init.className };
       case "cast": return init.type;
       default: return { className: "java/lang/Object" };
@@ -2210,36 +2279,18 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       expect(TokenKind.RParen);
       return { kind: "superCall", args };
     }
-    // Array initializer: { expr, expr, ... }
-    if (at(TokenKind.LBrace)) {
-      advance();
-      const elements: Expr[] = [];
-      if (!at(TokenKind.RBrace)) {
-        do { elements.push(parseExpr()); } while (match(TokenKind.Comma));
-      }
-      expect(TokenKind.RBrace);
-      return { kind: "arrayLit", elemType: "int", elements };
-    }
     // new
     if (at(TokenKind.KwNew)) {
       advance();
-      // new int[n] or new SomeType[n]
-      if (at(TokenKind.KwInt) || at(TokenKind.KwBoolean)) {
-        const elemType: Type = at(TokenKind.KwInt) ? "int" : "boolean";
-        advance();
-        expect(TokenKind.LBracket);
-        const size = parseExpr();
-        expect(TokenKind.RBracket);
-        return { kind: "newArray", elemType, size };
+      if (isArrayCreation()) {
+        const newTok = peek();
+        const elemType = parseNonArrayType();
+        if (elemType === "void" || (typeof elemType === "object" && "className" in elemType && (elemType.typeArgs || elemType.typeVar))) {
+          throw new Error(`Cannot create a generic or void array at line ${newTok.line}:${newTok.col}`);
+        }
+        return parseArrayCreation(elemType);
       }
       const cls = expect(TokenKind.Ident).value;
-      // new ClassName[n]
-      if (at(TokenKind.LBracket)) {
-        advance();
-        const size = parseExpr();
-        expect(TokenKind.RBracket);
-        return { kind: "newArray", elemType: { className: cls }, size };
-      }
       const typeArgs = parseTypeArgs();
       expect(TokenKind.LParen);
       const args: Expr[] = [];

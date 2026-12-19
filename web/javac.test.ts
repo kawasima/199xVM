@@ -4443,3 +4443,47 @@ public class T { public static String run() { Function<Map.Entry<String,Integer>
     });
   }
 });
+
+describe("Array creation and initializers", () => {
+  const cases: [string, string, string][] = [
+    ["an array creation with an initializer as a for-each source", `public class T { public static String run() {
+  long sum = 0; for (long v : new long[] { 1L, 2L }) sum += v; return "" + sum; } }`, "3"],
+    ["an array creation with an initializer as an argument", `public class T { public static String run() {
+  return String.join(",", new String[] { "a", "b" }); } }`, "a,b"],
+    ["an array initializer on a field", `public class T { static String[] S = { "a", "b", }; int[] n = { 4 };
+  public static String run() { return S[1] + new T().n[0]; } }`, "b4"],
+    ["nested array initializers take the component type", `public class T { public static String run() {
+  String[][] s = { { "x", "y" }, {} }; int[][] n = new int[][] { { 1 }, { 2, 3 } };
+  return s[0][1] + s[1].length + n[1][1]; } }`, "y03"],
+    ["a primitive array of every width", `public class T { public static String run() {
+  long[] l = new long[2]; double[] d = new double[1]; char[] c = { 'a', 66 }; byte[] b = { 1, 2 };
+  return "" + l.length + d[0] + c[1] + b[1]; } }`, "20.0B2"],
+    ["a multi-dimensional array creation", `public class T { public static String run() {
+  int[][] a = new int[2][3]; a[1][2] = 7; int[][][] p = new int[4][][];
+  return "" + a.length + a[1].length + a[1][2] + p.length + (p[0] == null); } }`, "2374true"],
+    ["an array creation of a qualified type", `public class T { public static String run() {
+  java.util.List<?>[] a = new java.util.List[2]; Object[] o = new java.lang.Object[] { "q" }; return "" + a.length + o[0]; } }`, "2q"],
+    ["an array initializer of lambdas", `import java.util.function.*; public class T { public static String run() {
+  Supplier<String>[] f = new Supplier[] { () -> "s" }; IntUnaryOperator[] g = { x -> x + 1 };
+  return f.length + "" + g[0].applyAsInt(1); } }`, "12"],
+  ];
+  for (const [name, source, expected] of cases) {
+    test(name, async () => {
+      assert.equal(await runSnippet(source, "T"), expected);
+    });
+  }
+
+  const errors: [string, string, RegExp][] = [
+    ["an array initializer in an assignment", `int[] a; a = { 1 };`, /Unexpected token: \{/],
+    ["an array initializer as an argument", `String.valueOf({ 1 });`, /Unexpected token: \{/],
+    ["an array initializer for var", `var a = { 1 };`, /explicit target type/],
+    ["an array initializer for a non-array type", `int a = { 1 };`, /non-array type/],
+    ["an element not assignable to the component type", `int[] a = { "x" };`, /array element/],
+    ["a generic array creation", `Object o = new java.util.List<String>[2];`, /generic or void array/],
+  ];
+  for (const [name, body, message] of errors) {
+    test(`rejects ${name}`, () => {
+      assert.throws(() => compile(`public class T { static void m() { ${body} } }`), message);
+    });
+  }
+});
