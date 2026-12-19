@@ -841,8 +841,9 @@ impl super::Vm {
                         .cloned()
                         .unwrap_or_else(|| default_value_for_descriptor(&desc))
                 } else {
+                    let key = self.instance_field_key(owner, &name);
                     match _args.first().and_then(|v| v.as_ref()) {
-                        Some(target) => target.borrow().fields.get(&name).cloned().unwrap_or_else(|| default_value_for_descriptor(&desc)),
+                        Some(target) => target.borrow().fields.get(&key).cloned().unwrap_or_else(|| default_value_for_descriptor(&desc)),
                         None => {
                             self.throw_null_pointer("Cannot get an instance field of null");
                             return Some(JValue::Void);
@@ -868,7 +869,8 @@ impl super::Vm {
                     }
                     self.set_static_field(owner, &name, adapted);
                 } else if let Some(target) = _args.first().and_then(|v| v.as_ref()) {
-                    target.borrow_mut().fields.insert(name, adapted);
+                    let key = self.instance_field_key(owner, &name);
+                    target.borrow_mut().fields.insert(key, adapted);
                 } else {
                     self.throw_null_pointer("Cannot set an instance field of null");
                 }

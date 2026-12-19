@@ -38,6 +38,9 @@ pub(super) struct ResolvedFieldTarget {
     pub owner_class_id: ClassId,
     pub owner_class: String,
     pub name: String,
+    /// Where an object holds the value of this instance field (see
+    /// [`Vm::instance_field_key`]).
+    pub key: String,
     pub descriptor: String,
     pub access_flags: u16,
     /// Set once the owner class has been initialized for a static access,
@@ -2000,6 +2003,29 @@ impl Vm {
         Ok(obj)
     }
 
+    /// Where an object holds the instance field `name` that `owner`
+    /// declares. An object holds every instance field of its class and
+    /// superclasses, and a field that hides a superclass's field of the same
+    /// name is another field (JLS 8.3), so such a field is held under its
+    /// declaring class's name too; every other field under its own name,
+    /// which is how the VM reads the fields of platform classes.
+    pub(in crate::interpreter) fn instance_field_key(&mut self, owner: ClassId, name: &str) -> String {
+        let mut current = self.superclass_id(owner);
+        while let Some(id) = current {
+            let declares = self.get_class_by_id(id).is_some_and(|class| {
+                class.fields.iter().any(|field| {
+                    field.access_flags & ACC_STATIC == 0 && class.constant_pool.utf8(field.name_index) == name
+                })
+            });
+            if declares {
+                let owner_name = self.class_record(owner).map(|record| record.internal_name.as_str()).unwrap_or_default();
+                return format!("{owner_name}.{name}");
+            }
+            current = self.superclass_id(id);
+        }
+        name.to_owned()
+    }
+
     fn instance_field_count(&mut self, class_id: ClassId) -> usize {
         if let Some(count) = self.class_runtime.get(&class_id).and_then(|state| state.instance_field_count) {
             return count;
@@ -2153,12 +2179,15 @@ impl Vm {
             let desc = class.constant_pool.utf8(field.descriptor_index);
             if name == field_name && desc == descriptor {
                 let owner_class = class.constant_pool.class_name(class.this_class).to_owned();
+                let (name, descriptor, access_flags) = (name.to_owned(), desc.to_owned(), field.access_flags);
+                let key = self.instance_field_key(class_id, &name);
                 return Some(ResolvedFieldTarget {
                     owner_class_id: class_id,
                     owner_class,
-                    name: name.to_owned(),
-                    descriptor: desc.to_owned(),
-                    access_flags: field.access_flags,
+                    name,
+                    key,
+                    descriptor,
+                    access_flags,
                     owner_initialized: std::cell::Cell::new(false),
                 });
             }

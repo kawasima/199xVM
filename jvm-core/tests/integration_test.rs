@@ -977,6 +977,13 @@ fn a_class_that_is_its_own_supertype_fails_with_class_circularity_error() {
 
 // Expected values from JDK 25.
 #[test]
+fn a_field_that_hides_another_is_its_own() {
+    let result = run_jar_test("HiddenFieldTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "11,2,base,derived,base,derived,base2,derived;1:a 2:b 3:c 4:d [k][1]true");
+}
+
+// Expected values from JDK 25.
+#[test]
 fn a_failed_resolution_keeps_failing() {
     let result = run_jar_test("ResolutionErrorTest", "run", "()Ljava/lang/String;");
     let ncdfe = "java.lang.NoClassDefFoundError: phase0/MissingDependency <- java.lang.ClassNotFoundException: phase0.MissingDependency";

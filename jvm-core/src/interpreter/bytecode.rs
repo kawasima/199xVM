@@ -1043,7 +1043,7 @@ impl Vm {
         match obj_ref.as_ref() {
             Some(r) => {
                 let default = default_value_for_descriptor(&target.descriptor);
-                Ok(r.borrow().fields.get(&target.name).cloned().unwrap_or(default))
+                Ok(r.borrow().fields.get(&target.key).cloned().unwrap_or(default))
             }
             None => Err(format!("NullPointerException: getfield {}", target.name)),
         }
@@ -1057,7 +1057,7 @@ impl Vm {
     ) -> Result<(), String> {
         match obj_ref.as_ref() {
             Some(r) => {
-                r.borrow_mut().fields.insert(target.name.clone(), val);
+                r.borrow_mut().fields.insert(target.key.clone(), val);
                 Ok(())
             }
             None => Err(format!("NullPointerException: putfield {}", target.name)),
