@@ -42,7 +42,28 @@ public final class Integer extends Number implements Comparable<Integer> {
         this.value = parseInt(s);
     }
 
+    private static final class IntegerCache {
+        static final int low = -128;
+        static final int high = 127;
+
+        static final Integer[] cache;
+
+        static {
+            int size = (high - low) + 1;
+            Integer[] c = new Integer[size];
+            int j = low;
+            for (int i = 0; i < size; i++) {
+                c[i] = new Integer(j++);
+            }
+            cache = c;
+        }
+
+        private IntegerCache() {}
+    }
+
     public static Integer valueOf(int i) {
+        if (i >= IntegerCache.low && i <= IntegerCache.high)
+            return IntegerCache.cache[i + (-IntegerCache.low)];
         return new Integer(i);
     }
 

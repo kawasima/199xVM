@@ -31,7 +31,30 @@ public final class Short extends Number implements Comparable<Short> {
     public static final Class<Short> TYPE = Class.getPrimitiveClass("short");
     private final short value;
     public Short(short value) { this.value = value; }
-    public static Short valueOf(short s) { return new Short(s); }
+    private static final class ShortCache {
+        private ShortCache() {}
+
+        static final Short[] cache;
+
+        static {
+            int size = -(-128) + 127 + 1;
+            Short[] c = new Short[size];
+            short value = -128;
+            for(int i = 0; i < size; i++) {
+                c[i] = new Short(value++);
+            }
+            cache = c;
+        }
+    }
+
+    public static Short valueOf(short s) {
+        final int offset = 128;
+        int sAsInt = s;
+        if (sAsInt >= -128 && sAsInt <= 127) { // must cache
+            return ShortCache.cache[sAsInt + offset];
+        }
+        return new Short(s);
+    }
     @Override public int intValue() { return value; }
     @Override public long longValue() { return value; }
     @Override public float floatValue() { return value; }
