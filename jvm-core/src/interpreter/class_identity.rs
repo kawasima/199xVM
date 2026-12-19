@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 /// VM-internal identity for a defining or initiating class loader.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -73,11 +73,11 @@ pub(crate) enum DefineClassError {
 impl ClassIdentityRegistry {
     pub(crate) fn new() -> Self {
         Self {
-            defined_classes: HashMap::new(),
-            primitive_classes: HashMap::new(),
-            array_classes: HashMap::new(),
-            class_records: HashMap::new(),
-            initiating_classes: HashMap::new(),
+            defined_classes: HashMap::default(),
+            primitive_classes: HashMap::default(),
+            array_classes: HashMap::default(),
+            class_records: HashMap::default(),
+            initiating_classes: HashMap::default(),
             next_class_id: 0,
         }
     }
