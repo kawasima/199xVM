@@ -47,7 +47,5 @@ public enum AccessFlag {
     ANNOTATION,
     ENUM,
     MANDATED,
-    MODULE,
-    RECORD,
-    DEPRECATED
+    MODULE
 }
