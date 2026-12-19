@@ -42,7 +42,27 @@ public final class Long extends Number implements Comparable<Long> {
         this.value = parseLong(s);
     }
 
+    private static final class LongCache {
+        private LongCache() {}
+
+        static final Long[] cache;
+
+        static {
+            int size = -(-128) + 127 + 1;
+            Long[] c = new Long[size];
+            long value = -128;
+            for(int i = 0; i < size; i++) {
+                c[i] = new Long(value++);
+            }
+            cache = c;
+        }
+    }
+
     public static Long valueOf(long l) {
+        final int offset = 128;
+        if (l >= -128 && l <= 127) { // will cache
+            return LongCache.cache[(int)l + offset];
+        }
         return new Long(l);
     }
 

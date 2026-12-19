@@ -4,7 +4,7 @@
 // bundle, eliminating the need for a hand-maintained lookup table.
 
 import type { Type } from "./javac/ast.js";
-import type { KnownClassInfo } from "./javac/method-registry.js";
+import type { KnownClassInfo, MethodSig } from "./javac/method-registry.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -19,6 +19,8 @@ export interface ClassMeta {
   methods: MethodMeta[];
   /** Signature attribute (JVMS 4.7.9): type parameters and generic supertypes. */
   signature?: string;
+  /** PermittedSubclasses attribute (JVMS 4.7.31): the class is sealed. */
+  permittedSubclasses?: string[];
 }
 
 export interface FieldMeta {
@@ -26,6 +28,8 @@ export interface FieldMeta {
   descriptor: string;
   accessFlags: number;
   signature?: string;
+  /** ConstantValue attribute (JVMS 4.7.2). */
+  constant?: number | bigint | string;
 }
 
 export interface MethodMeta {
@@ -33,13 +37,8 @@ export interface MethodMeta {
   descriptor: string;     // "(ILjava/lang/Object;)Ljava/lang/Object;"
   accessFlags: number;
   signature?: string;
-}
-
-export interface MethodSig {
-  owner: string;
-  returnType: Type;
-  paramTypes: Type[];
-  isInterface?: boolean;
+  /** Exceptions attribute (JVMS 4.7.5): the classes of the throws clause. */
+  exceptions?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -63,13 +62,21 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
   // Constant pool (1-based)
   const cpCount = u16();
   const cp: (string | null)[] = [null];
+  const numbers = new Map<number, number | bigint>();
   for (let i = 1; i < cpCount; i++) {
     const tag = u8();
     switch (tag) {
       case 1: { // Utf8
         const len = u16();
+        const end = pos + len;
         let s = "";
-        for (let j = 0; j < len; j++) s += String.fromCharCode(u8());
+        // Modified UTF-8 (JVMS 4.4.7): one to three bytes per UTF-16 code unit.
+        while (pos < end) {
+          const a = u8();
+          if (a < 0x80) s += String.fromCharCode(a);
+          else if (a < 0xe0) s += String.fromCharCode(((a & 0x1f) << 6) | (u8() & 0x3f));
+          else s += String.fromCharCode(((a & 0x0f) << 12) | ((u8() & 0x3f) << 6) | (u8() & 0x3f));
+        }
         cp.push(s);
         break;
       }
@@ -80,10 +87,10 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
       case 11: { cp.push(`#imeth:${u16()}:${u16()}`); break; }
       case 12: { cp.push(`#nat:${u16()}:${u16()}`); break; }
       case 18: { cp.push(`#indy:${u16()}:${u16()}`); break; }
-      case 3:  { skip(4); cp.push(null); break; } // Integer
-      case 4:  { skip(4); cp.push(null); break; } // Float
-      case 5:  { skip(8); cp.push(null); cp.push(null); i++; break; } // Long (2 slots)
-      case 6:  { skip(8); cp.push(null); cp.push(null); i++; break; } // Double (2 slots)
+      case 3:  { numbers.set(i, dv.getInt32(pos)); skip(4); cp.push(null); break; } // Integer
+      case 4:  { numbers.set(i, dv.getFloat32(pos)); skip(4); cp.push(null); break; } // Float
+      case 5:  { numbers.set(i, dv.getBigInt64(pos)); skip(8); cp.push(null); cp.push(null); i++; break; } // Long (2 slots)
+      case 6:  { numbers.set(i, dv.getFloat64(pos)); skip(8); cp.push(null); cp.push(null); i++; break; } // Double (2 slots)
       case 15: { skip(3); cp.push(null); break; } // MethodHandle
       case 16: { skip(2); cp.push(null); break; } // MethodType
       case 17: { skip(4); cp.push(null); break; } // Dynamic
@@ -112,17 +119,25 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     interfaces.push(resolveClass(u16()));
   }
 
-  /** Read an attribute table, returning the Signature attribute's value if present. */
-  function readSignature(): string | undefined {
-    let signature: string | undefined;
+  /** Read an attribute table, keeping the Signature, ConstantValue and Exceptions attributes. */
+  function readAttributes(): { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[] } {
+    const attrs: { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[] } = {};
     const attrCount = u16();
     for (let a = 0; a < attrCount; a++) {
       const attrName = cp[u16()];
       const len = u32();
-      if (attrName === "Signature" && len === 2) signature = cp[u16()] ?? undefined;
-      else skip(len);
+      if (attrName === "Signature" && len === 2) attrs.signature = cp[u16()] ?? undefined;
+      else if (attrName === "ConstantValue" && len === 2) {
+        const index = u16();
+        const str = cp[index]?.match(/^#str:(\d+)$/);
+        attrs.constant = str ? cp[+str[1]] ?? undefined : numbers.get(index);
+      } else if (attrName === "Exceptions") {
+        attrs.exceptions = Array.from({ length: u16() }, () => resolveClass(u16()));
+      } else if (attrName === "PermittedSubclasses") {
+        attrs.permitted = Array.from({ length: u16() }, () => resolveClass(u16()));
+      } else skip(len);
     }
-    return signature;
+    return attrs;
   }
 
   // Fields
@@ -134,8 +149,7 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     const fDescIdx = u16();
     const fName = cp[fNameIdx] ?? "";
     const fDesc = cp[fDescIdx] ?? "";
-    const fSignature = readSignature();
-    fields.push({ name: fName, descriptor: fDesc, accessFlags: fFlags, ...(fSignature ? { signature: fSignature } : {}) });
+    fields.push({ name: fName, descriptor: fDesc, accessFlags: fFlags, ...readAttributes() });
   }
 
   // Methods
@@ -147,10 +161,10 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     const mDescIdx = u16();
     const mName = cp[mNameIdx] ?? "";
     const mDesc = cp[mDescIdx] ?? "";
-    const mSignature = readSignature();
-    methods.push({ name: mName, descriptor: mDesc, accessFlags: mFlags, ...(mSignature ? { signature: mSignature } : {}) });
+    const { signature: mSignature, exceptions } = readAttributes();
+    methods.push({ name: mName, descriptor: mDesc, accessFlags: mFlags, ...(mSignature ? { signature: mSignature } : {}), ...(exceptions?.length ? { exceptions } : {}) });
   }
-  const classSignature = readSignature();
+  const { signature: classSignature, permitted } = readAttributes();
 
   return {
     name: thisClassName,
@@ -160,6 +174,7 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     fields,
     methods,
     ...(classSignature ? { signature: classSignature } : {}),
+    ...(permitted ? { permittedSubclasses: permitted } : {}),
   };
 }
 
@@ -266,15 +281,21 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
       fields[f.name] = {
         descriptor: f.descriptor,
         isStatic: (f.accessFlags & 0x0008) !== 0,
+        ...(f.accessFlags & 0x0010 ? { isFinal: true } : {}),
         ...(f.signature ? { signature: f.signature } : {}),
+        ...(f.constant !== undefined ? { constant: f.constant } : {}),
+        ...(f.accessFlags & 0x4000 ? { isEnumConstant: true } : {}),
       };
     }
     result[cls.name] = {
       isInterface: (cls.accessFlags & 0x0200) !== 0,
+      ...(cls.accessFlags & 0x0010 ? { isFinal: true } : {}),
+      ...(cls.accessFlags & 0x0400 ? { isAbstract: true } : {}),
       ...(cls.superClass ? { superClass: cls.superClass } : {}),
       interfaces: cls.interfaces,
       fields,
       ...(cls.signature ? { signature: cls.signature } : {}),
+      ...(cls.permittedSubclasses ? { permittedSubclasses: cls.permittedSubclasses } : {}),
     };
   }
   return result;
@@ -302,6 +323,9 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
 
       const isStatic = (m.accessFlags & 0x0008) !== 0;
       const isPrivate = (m.accessFlags & 0x0002) !== 0;
+      const isPublic = (m.accessFlags & 0x0001) !== 0;
+      const isProtected = (m.accessFlags & 0x0004) !== 0;
+      const isFinal = (m.accessFlags & 0x0010) !== 0;
       const isAbstract = (m.accessFlags & 0x0400) !== 0;
       const isVarargs = (m.accessFlags & 0x0080) !== 0;
       // JVMS 2.9.3: a native varargs method taking Object[] in MethodHandle or VarHandle.
@@ -315,9 +339,13 @@ export function buildMethodRegistry(classes: ClassMeta[]): Record<string, Method
         ...(isInterface ? { isInterface: true } : {}),
         ...(isStatic ? { isStatic: true } : {}),
         ...(isPrivate ? { isPrivate: true } : {}),
+        ...(isPublic ? { isPublic: true } : {}),
+        ...(isProtected ? { isProtected: true } : {}),
+        ...(isFinal ? { isFinal: true } : {}),
         ...(isVarargs ? { isVarargs: true } : {}),
         ...(isSignaturePolymorphic ? { isSignaturePolymorphic: true } : {}),
         ...(m.signature ? { signature: m.signature } : {}),
+        ...(m.exceptions ? { throws: m.exceptions } : {}),
         isAbstract,
       };
     }

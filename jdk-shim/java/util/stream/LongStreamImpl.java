@@ -44,7 +44,7 @@ import java.util.function.LongUnaryOperator;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Supplier;
 
-public class LongStreamImpl implements LongStream {
+class LongStreamImpl implements LongStream {
     private long[] elements;
     private final Spliterator.OfLong lazySpliterator;
     private boolean parallel;

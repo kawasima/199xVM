@@ -23,7 +23,6 @@ export enum TokenKind {
   KwFloat = "float",
   KwDouble = "double",
   KwBoolean = "boolean",
-  KwString = "String",
   KwReturn = "return",
   KwNew = "new",
   KwIf = "if",
@@ -33,8 +32,6 @@ export enum TokenKind {
   KwSwitch = "switch",
   KwCase = "case",
   KwDefault = "default",
-  KwYield = "yield",
-  KwWhen = "when",
   KwThis = "this",
   KwSuper = "super",
   KwExtends = "extends",
@@ -45,21 +42,7 @@ export enum TokenKind {
   KwProtected = "protected",
   KwFinal = "final",
   KwAbstract = "abstract",
-  KwVar = "var",
   KwInstanceof = "instanceof",
-  KwRecord = "record",
-  KwModule = "module",
-  KwOpen = "open",
-  KwRequires = "requires",
-  KwTransitive = "transitive",
-  KwExports = "exports",
-  KwOpens = "opens",
-  KwTo = "to",
-  KwUses = "uses",
-  KwProvides = "provides",
-  KwWith = "with",
-  KwSealed = "sealed",
-  KwPermits = "permits",
   KwNonSealed = "non-sealed",
   KwInterface = "interface",
   KwEnum = "enum",
@@ -233,7 +216,6 @@ const KEYWORDS: Record<string, TokenKind> = {
   float: TokenKind.KwFloat,
   double: TokenKind.KwDouble,
   boolean: TokenKind.KwBoolean,
-  String: TokenKind.KwString,
   return: TokenKind.KwReturn,
   new: TokenKind.KwNew,
   if: TokenKind.KwIf,
@@ -243,8 +225,6 @@ const KEYWORDS: Record<string, TokenKind> = {
   switch: TokenKind.KwSwitch,
   case: TokenKind.KwCase,
   default: TokenKind.KwDefault,
-  yield: TokenKind.KwYield,
-  when: TokenKind.KwWhen,
   this: TokenKind.KwThis,
   super: TokenKind.KwSuper,
   true: TokenKind.BoolLiteral,
@@ -258,21 +238,7 @@ const KEYWORDS: Record<string, TokenKind> = {
   protected: TokenKind.KwProtected,
   final: TokenKind.KwFinal,
   abstract: TokenKind.KwAbstract,
-  var: TokenKind.KwVar,
   instanceof: TokenKind.KwInstanceof,
-  record: TokenKind.KwRecord,
-  module: TokenKind.KwModule,
-  open: TokenKind.KwOpen,
-  requires: TokenKind.KwRequires,
-  transitive: TokenKind.KwTransitive,
-  exports: TokenKind.KwExports,
-  opens: TokenKind.KwOpens,
-  to: TokenKind.KwTo,
-  uses: TokenKind.KwUses,
-  provides: TokenKind.KwProvides,
-  with: TokenKind.KwWith,
-  sealed: TokenKind.KwSealed,
-  permits: TokenKind.KwPermits,
   "non-sealed": TokenKind.KwNonSealed,
   interface: TokenKind.KwInterface,
   enum: TokenKind.KwEnum,
@@ -397,11 +363,12 @@ export function lex(source: string): Token[] {
       throw new Error(`Malformed octal literal at line ${startLine}:${startCol}`);
     }
 
-    if (/[fF]/.test(last)) best.kind = TokenKind.FloatLiteral;
-    else if (/[dD]/.test(last)) best.kind = TokenKind.DoubleLiteral;
-    else if (/[lL]/.test(last)) best.kind = TokenKind.LongLiteral;
-    else if (best.kind === TokenKind.IntLiteral) best.kind = TokenKind.IntLiteral;
-    else best.kind = TokenKind.DoubleLiteral;
+    // A suffix names the type; the last digit of a hexadecimal integer may be f or d.
+    if (best.kind === TokenKind.IntLiteral) {
+      if (/[lL]/.test(last)) best.kind = TokenKind.LongLiteral;
+    } else {
+      best.kind = /[fF]/.test(last) ? TokenKind.FloatLiteral : TokenKind.DoubleLiteral;
+    }
     return { kind: best.kind, value: matched, len: matched.length };
   }
 

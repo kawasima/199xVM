@@ -41,7 +41,7 @@ import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
 import java.util.function.ToDoubleFunction;
 
-public class StreamImpl<T> implements Stream<T> {
+class StreamImpl<T> implements Stream<T> {
     private List<T> elements;
     private final Spliterator<T> lazySpliterator;
     private boolean parallel;

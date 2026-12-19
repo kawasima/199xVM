@@ -3,12 +3,16 @@ import type { Type } from "./ast.js";
 /** Class shape the compiler needs to emit valid member references. */
 export interface KnownClassInfo {
   isInterface: boolean;
+  isFinal?: boolean;
+  isAbstract?: boolean;
   superClass?: string;
   interfaces: string[];
-  /** Field name → declared descriptor, static flag and generic signature. */
-  fields: Record<string, { descriptor: string; isStatic: boolean; signature?: string }>;
+  /** Field name → declared descriptor, static flag, generic signature, ConstantValue and ACC_ENUM. */
+  fields: Record<string, { descriptor: string; isStatic: boolean; isFinal?: boolean; signature?: string; constant?: number | bigint | string; isEnumConstant?: boolean }>;
   /** Class Signature attribute: type parameters and generic supertypes (JVMS 4.7.9.1). */
   signature?: string;
+  /** A sealed class's PermittedSubclasses attribute (JVMS 4.7.31). */
+  permittedSubclasses?: string[];
 }
 
 export interface MethodSig {
@@ -19,6 +23,9 @@ export interface MethodSig {
   isStatic?: boolean;
   /** Private methods are not inherited (JLS 8.4.8). */
   isPrivate?: boolean;
+  isPublic?: boolean;
+  isProtected?: boolean;
+  isFinal?: boolean;
   isAbstract?: boolean;
   /** ACC_VARARGS: the last parameter is an array that a call may fill from trailing arguments. */
   isVarargs?: boolean;
@@ -26,6 +33,8 @@ export interface MethodSig {
   isSignaturePolymorphic?: boolean;
   /** Method Signature attribute: type parameters and generic parameter and return types. */
   signature?: string;
+  /** The classes of the throws clause (JVMS 4.7.5). */
+  throws?: string[];
 }
 
 // VM-specific methods that are not in jdk-shim/bundle.bin.

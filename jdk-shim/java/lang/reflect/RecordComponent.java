@@ -58,10 +58,6 @@ public final class RecordComponent implements AnnotatedElement {
         return null;
     }
 
-    public String getSignature() {
-        return null;
-    }
-
     public AnnotatedType getAnnotatedType() {
         return null;
     }

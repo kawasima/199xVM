@@ -93,7 +93,7 @@ shim: jdk-shim/bundle.bin
 # ============================================================
 # test-bundle — compile test Java classes → test-classes/bundle.bin
 # ============================================================
-test-classes/bundle.bin: build-test-bundle.sh web/javac.js $(shell find test-sources -name '*.java' 2>/dev/null)
+test-classes/bundle.bin: build-test-bundle.sh compile-compact.mjs web/javac.js jdk-shim/bundle.bin $(shell find test-sources -name '*.java' 2>/dev/null)
 	./build-test-bundle.sh
 
 test-bundle: test-classes/bundle.bin
