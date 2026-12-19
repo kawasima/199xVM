@@ -66,7 +66,7 @@ const ENDS_FLOW = new Set([0xa7, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1,
  * field, method or invokedynamic constant; `paramSlots` counts `this` too.
  */
 export function computeCodeLimits(
-  code: number[],
+  code: readonly number[],
   handlers: ExceptionHandler[],
   descriptorOf: (cpIndex: number) => string,
   paramSlots: number,
@@ -82,7 +82,13 @@ export function computeCodeLimits(
 
   while (work.length > 0) {
     let [pc, depth] = work.pop()!;
-    while (pc < code.length && !depthAt.has(pc)) {
+    while (pc < code.length) {
+      const seen = depthAt.get(pc);
+      if (seen !== undefined) {
+        // Every path into an instruction must bring the same stack depth (JVMS 4.10.2.2).
+        if (seen !== depth) throw new Error(`Stack depth ${depth} differs from ${seen} at ${pc}`);
+        break;
+      }
       depthAt.set(pc, depth);
       maxStack = Math.max(maxStack, depth);
       const op = code[pc];

@@ -926,7 +926,7 @@ describe("Parser", () => {
     }`)));
   });
 
-  test("instanceof with parenthesized pattern parses", () => {
+  test("instanceof rejects a parenthesized pattern, as javac does since Java 21", () => {
     const src = `public class InstParen {
       public static String run(Object v) {
         if (v instanceof (String s)) {
@@ -935,8 +935,7 @@ describe("Parser", () => {
         return "x";
       }
     }`;
-    const cls = parse(lex(src));
-    assert.equal(cls.methods[0].body[0].kind, "if");
+    assert.throws(() => parse(lex(src)), /Illegal start of type/);
   });
 
   test("switch with record pattern parses", () => {
@@ -1474,7 +1473,8 @@ describe("Code generator", () => {
   test("string concatenation uses StringBuilder", () => {
     const bytes = compile(`public class Concat {
       public static String run() {
-        return "a" + "b" + "c";
+        String a = "a";
+        return a + "b" + "c";
       }
     }`);
     assertValidClassFile(bytes);
@@ -2496,7 +2496,7 @@ public class VarInfer {
         missing += 1;
         return 0;
       }
-    }`), /compound assignment target not found/);
+    }`), /Cannot find symbol: variable missing/);
   });
 
   test("compound assignment rejects non-lvalue target", () => {
@@ -2507,7 +2507,7 @@ public class VarInfer {
         (a + b) += 3;
         return 0;
       }
-    }`), /Unsupported compound assignment target/);
+    }`), /Invalid assignment target: not a variable/);
   });
 
   test("an array index of type long is rejected (JLS 15.10.3)", () => {
@@ -4646,12 +4646,187 @@ describe("Typing, conversions and control flow as javac compiles them", () => {
   }
 });
 
+describe("Programs as javac 25 compiles them", () => {
+  // The expected value is what HotSpot prints for the class javac compiles; a RegExp marks a program javac rejects.
+  const programs: [string, string, string | RegExp][] = [
+    ["const int to long return", "public class T { static long m() { final int n = 1; return n; } public static String run() { return \"\" + m(); } }", "1"],
+    ["const int to float", "public class T {  public static String run() { final int n = 1; float f = n; return \"\" + f; } }", "1.0"],
+    ["const int to Object", "public class T {  public static String run() { final int n = 1; Object o = n; return \"\" + o + o.getClass().getSimpleName(); } }", "1Integer"],
+    ["const int to long arg", "public class T { static String g(long x) { return \"L\" + x; } public static String run() { final int n = 1; return g(n); } }", "L1"],
+    ["const int in long[] init", "public class T {  public static String run() { final int n = 1; long[] a = new long[] { n }; return \"\" + a[0]; } }", "1"],
+    ["const char to int arithmetic", "public class T {  public static String run() { final char c = 'a'; int x = c + 1; return \"\" + x; } }", "98"],
+    ["static const field to double", "public class T { static final int K = 3; public static String run() { double d = K; return \"\" + d; } }", "3.0"],
+    ["library const to long", "public class T {  public static String run() { long x = Integer.MAX_VALUE; return \"\" + (x + 1); } }", "2147483648"],
+    ["const byte to Integer? (boxing of byte const to Object)", "public class T {  public static String run() { final byte b = 5; Object o = b; return o.getClass().getSimpleName(); } }", "Byte"],
+    ["const in ternary to long", "public class T {  public static String run() { final int n = 1; boolean t = true; long l = t ? n : 2L; return \"\" + l; } }", "1"],
+    ["const String concat", "public class T { static final String S = \"a\"; public static String run() { final String t = S + 1; return t + (t == \"a1\"); } }", "a1true"],
+    ["const in compound assign", "public class T {  public static String run() { final int n = 2; long x = 5; x += n; return \"\" + x; } }", "7"],
+    ["const as switch selector long target", "public class T {  public static String run() { final int n = 1; long r = switch (n) { case 1 -> n; default -> 0; }; return \"\" + r; } }", "1"],
+    ["field const uses its own scope (local shadow)", "public class T { static final int K = 1; static final int C = K + 1; static int m() { final int K = 8; return C; } public static String run() { return \"\" + m(); } }", "2"],
+    ["nested class const scope", "public class T { static final int K = 8; static class A { static final int K = 1; static final int C = K + 1; } static int m() { return A.C; } public static String run() { return \"\" + m(); } }", "2"],
+    ["const via inherited interface", "public class T { interface I { int K = 4; } static class B implements I { static int m() { return K * 2; } } public static String run() { return \"\" + B.m(); } }", "8"],
+    ["const field forward self ref not const", "public class T { static final int A = B + 1; static final int B = 2; public static String run() { return \"\" + A; } }", /Illegal forward reference to 'B'/],
+    ["final Integer not constant", "public class T { static Integer m() { final Integer n = 1; return n; } public static String run() { return \"\" + m(); } }", "1"],
+    ["final Object not constant", "public class T {  public static String run() { final Object o = 1; return \"\" + o; } }", "1"],
+    ["static final Integer field", "public class T { static final Integer F = 7; public static String run() { Object o = F; return \"\" + o; } }", "7"],
+    ["final long from int const", "public class T {  public static String run() { final long n = 1; Object o = n; return o.getClass().getSimpleName() + n; } }", "Long1"],
+    ["try return finally", "public class T { static int m() { try { return 1; } finally { int n = 2; } } public static String run() { return \"\" + m(); } }", "1"],
+    ["try return -1 finally", "public class T { static int m() { try { return -1; } finally { int n = -1; } } public static String run() { return \"\" + m(); } }", "-1"],
+    ["Boolean ternary", "public class T { static int m(Boolean b) { return b ? 1 : 2; } public static String run() { return \"\" + m(true) + m(false); } }", "12"],
+    ["Boolean while", "public class T { static int m(Boolean b) { while (b) { return 1; } return 2; } public static String run() { return \"\" + m(true) + m(false); } }", "12"],
+    ["Boolean if", "public class T { static int m(Boolean b) { if (b) return 1; return 2; } public static String run() { return \"\" + m(true) + m(false); } }", "12"],
+    ["Boolean for", "public class T { static int m(Boolean b) { for (; b; ) return 1; return 2; } public static String run() { return \"\" + m(true); } }", "1"],
+    ["Boolean do", "public class T { static int m(Boolean b) { int i = 0; do { i++; } while (b && i < 3); return i; } public static String run() { return \"\" + m(true); } }", "3"],
+    ["Boolean !", "public class T {  public static String run() { Boolean b = false; return \"\" + !b; } }", "true"],
+    ["Boolean &&", "public class T {  public static String run() { Boolean a = true, b = false; return \"\" + (a && b) + (a || b); } }", "falsetrue"],
+    ["Boolean assert", "public class T {  public static String run() { Boolean b = true; assert b; return \"ok\"; } }", "ok"],
+    ["Boolean guard", "public class T {  public static String run() { Object o = \"s\"; Boolean t = true; return switch (o) { case String s when t -> \"y\"; default -> \"n\"; }; } }", "y"],
+    ["ternary poly arg", "public class T { interface I {} static class A implements I {} static class B implements I {} static int f(I x) { return 2; } static int m(boolean b) { return f(b ? new A() : new B()); } public static String run() { return \"\" + m(true); } }", "2"],
+    ["switch poly arg", "public class T { interface I {} static class A implements I {} static class B implements I {} static int f(I x) { return 2; } static int m(int i) { return f(switch (i) { case 1 -> new A(); default -> new B(); }); } public static String run() { return \"\" + m(1); } }", "2"],
+    ["null-null ternary overload", "public class T { static int f(Object x) { return 1; } static int f(String x) { return 2; } public static String run() { return \"\" + f(true ? null : null); } }", "2"],
+    ["null arg overload", "public class T { static int f(Object x) { return 1; } static int f(String x) { return 2; } public static String run() { return \"\" + f(null); } }", "2"],
+    ["ternary int/long arg overload", "public class T { static String f(long x) { return \"L\"; } static String f(Object x) { return \"O\"; } public static String run() { boolean t = true; return f(t ? 1 : 2L); } }", "L"],
+    ["ternary boxed arg", "public class T { static String f(Integer x) { return \"I\"; } public static String run() { boolean t = true; return f(t ? 1 : null); } }", "I"],
+    ["const narrowing in invocation is not allowed", "public class T { static String f(byte b) { return \"b\"; } public static String run() { return f(1); } }", /Cannot find symbol: method T\.f\(I\)/],
+    ["poly ternary to generic param", "public class T { static <X> X id(X x) { return x; } public static String run() { boolean t = true; Object o = id(t ? \"a\" : 1); return \"\" + o; } }", "a"],
+    ["yield const narrowed", "public class T { static byte m(int i) { return switch (i) { default -> { final int X = 1; yield X; } }; } public static String run() { return \"\" + m(0); } }", "1"],
+    ["yield local in nested block", "public class T { static long m(int i) { return switch (i) { default -> { int x = 2; { int y = x; yield y; } } }; } public static String run() { return \"\" + m(0); } }", "2"],
+    ["yield pattern var from instanceof", "public class T { static int m(Object o) { return switch (1) { default -> { if (o instanceof String s) yield s.length(); yield 0; } }; } public static String run() { return \"\" + m(\"abc\"); } }", "3"],
+    ["unconditional + default", "public class T { static int m(Object o) { return switch (o) { case Object x -> 1; default -> 2; }; } public static String run() { return \"\" + m(1); } }", /switch has both an unconditional pattern and a default label/],
+    ["incompatible pattern", "public class T { static int m(String s) { return switch (s) { case Integer i -> 1; default -> 2; }; } public static String run() { return \"\" + m(\"a\"); } }", /Incompatible types: Ljava\/lang\/String; cannot be converted to Ljava\/lang\/Integer;/],
+    ["guard true dominates", "public class T { static int m(Object o) { return switch (o) { case String s when true -> 1; case String t -> 2; default -> 3; }; } public static String run() { return \"\" + m(\"a\"); } }", /dominated switch label pattern: java\/lang\/String/],
+    ["return in switch expr", "public class T { static int m(int i) { return switch (i) { default -> { return 1; } }; } public static String run() { return \"\" + m(0); } }", /return outside of enclosing switch expression/],
+    ["continue in switch expr", "public class T { static int m(int i) { for (;;) { int x = switch (i) { default -> { continue; } }; } } public static String run() { return \"x\"; } }", /continue outside of loop/],
+    ["default + total pattern stmt", "public class T { static int m(Object o) { switch (o) { case Object x: return 1; default: return 2; } } public static String run() { return \"\" + m(1); } }", /switch has both an unconditional pattern and a default label/],
+    ["guard false", "public class T { static int m(Object o) { return switch (o) { case String s when false -> 1; default -> 3; }; } public static String run() { return \"\" + m(\"a\"); } }", /A case label guard must not be the constant false/],
+    ["pattern after default", "public class T { static int m(Object o) { return switch (o) { default -> 3; case String s -> 1; }; } public static String run() { return \"\" + m(\"a\"); } }", /switch label is dominated by a preceding default label/],
+    ["constant after pattern of wrapper type", "public class T { static int m(Integer o) { return switch (o) { case Integer i -> 1; case 2 -> 2; }; } public static String run() { return \"\" + m(2); } }", /switch label is dominated by a preceding unconditional pattern/],
+    ["return in finally overrides", "public class T { static int m() { try { return 1; } finally { return 2; } } public static String run() { return \"\" + m(); } }", "2"],
+    ["finally discards checked exception", "public class T { static int m() { try { throw new Exception(); } finally { return 2; } } public static String run() { return \"\" + m(); } }", "2"],
+    ["break in finally", "public class T { static int m() { int r = 0; for (int i = 0; i < 3; i++) { try { r += 10; continue; } finally { r++; if (i == 1) break; } } return r; } public static String run() { return \"\" + m(); } }", "22"],
+    ["nested finally return", "public class T { static StringBuilder sb = new StringBuilder(); static int m() { try { try { return 1; } finally { sb.append(\"a\"); } } finally { sb.append(\"b\"); } } public static String run() { return \"\" + m() + sb; } }", "1ab"],
+    ["throw in finally replaces return", "public class T { static int m() { try { return 1; } finally { if (true) throw new RuntimeException(\"x\"); } } public static String run() { try { m(); return \"no\"; } catch (RuntimeException e) { return e.getMessage(); } } }", "x"],
+    ["finally with catch rethrow checked discarded", "public class T { static int m() throws Exception { try { throw new java.io.IOException(); } catch (java.io.IOException e) { throw new Exception(); } finally { return 3; } } public static String run() { try { return \"\" + m(); } catch (Exception e) { return \"e\"; } } }", "3"],
+    ["finally returns long value", "public class T { static long m() { long x = 1; try { return x; } finally { x = 5; } } public static String run() { return \"\" + m(); } }", "1"],
+    ["yield through finally", "public class T { static int m(int i) { return switch (i) { default -> { try { yield 1; } finally { i = 9; } } }; } public static String run() { return \"\" + m(0); } }", "1"],
+    ["case string+double", "public class T { static int m(String s) { return switch (s) { case \"value\" + 1.0 -> 1; default -> 2; }; } public static String run() { return \"\" + m(\"value1.0\"); } }", "1"],
+    ["qualified String const field", "public class T { static final java.lang.String S = \"a\" + \"b\"; static int m(String s) { return switch (s) { case S -> 1; default -> 2; }; } public static String run() { return \"\" + m(\"ab\"); } }", "1"],
+    ["float const concat", "public class T { static final String S = \"\" + 1.5f + 1e7 + 1e-4 + 100.0; public static String run() { return S + (S == (\"\" + 1.5f + 1e7 + 1e-4 + 100.0)); } }", "1.51.0E71.0E-4100.0true"],
+    ["char const concat", "public class T { static final String S = \"x\" + 'c' + 1L + true; public static String run() { return S + (S == \"xc1true\"); } }", "xc1truetrue"],
+    ["string const identity", "public class T { static final String A = \"a\"; static final String B = A + \"b\"; public static String run() { String ab = \"ab\"; return \"\" + (B == ab); } }", "true"],
+    ["hex float min", "public class T {  public static String run() { double d = 0x10p-1078; return \"\" + (d == Double.MIN_VALUE); } }", "true"],
+    ["hex float subnormal float", "public class T {  public static String run() { float f = 0x1p-149f; return \"\" + (f == Float.MIN_VALUE); } }", "true"],
+    ["decimal float double rounding", "public class T {  public static String run() { float f = 1.00000017881393432617187499f; return \"\" + f; } }", "1.0000001"],
+    ["float max", "public class T {  public static String run() { float f = 3.4028235e38f; return \"\" + f; } }", "3.4028235E38"],
+    ["double min literal", "public class T {  public static String run() { double d = 4.9e-324; return \"\" + d; } }", "4.9E-324"],
+    ["float rounds up to max", "public class T {  public static String run() { float f = 3.4028235677973366e38f; return \"\" + f; } }", "3.4028235E38"],
+    ["outer static field from nested", "public class T { static int n = 5; static class A { static int m() { return n; } } public static String run() { return \"\" + A.m(); } }", "5"],
+    ["assign outer static from nested", "public class T { static int n = 5; static class A { static void m() { n = 7; n += 1; n++; } } public static String run() { A.m(); return \"\" + n; } }", "9"],
+    ["inherited field inc and compound", "public class T { static class P { int count; } static class C extends P { int go() { count++; count += 2; ++count; return count; } } public static String run() { return \"\" + new C().go(); } }", "4"],
+    ["generic inherited field", "public class T { static class Box<X> { X v; } static class SB extends Box<String> { int len() { v = \"abc\"; return v.length(); } } public static String run() { return \"\" + new SB().len(); } }", "3"],
+    ["instance field from static method rejected", "public class T { int f = 1; static int m() { return f; } public static String run() { return \"\" + m(); } }", /Non-static variable 'f' cannot be referenced from a static context/],
+    ["local shadows field", "public class T { int f = 1; int m() { int f = 2; return f * 10 + this.f; } public static String run() { return \"\" + new T().m(); } }", "21"],
+    ["interface non-constant field by simple name", "public class T { interface I { java.util.List<String> L = new java.util.ArrayList<>(); } static class B implements I { static int m() { L.add(\"x\"); return L.size(); } } public static String run() { return \"\" + B.m(); } }", "1"],
+    ["instance forward ref rejected", "public class T { int a = b + 1; int b = 2; public static String run() { return \"\" + new T().a; } }", /Illegal forward reference to 'b'/],
+    ["instance forward ref qualified ok", "public class T { int a = this.b + 1; int b = 2; public static String run() { return \"\" + new T().a; } }", "1"],
+    ["constant through another class", "public class T { static class B { static final int C = 21; } static final int A = B.C * 2; public static String run() { return \"\" + A; } }", "42"],
+    ["constant cycle across classes", "public class T { static class X { static final int A = Y.B + 1; } static class Y { static final int B = X.A + 1; } public static String run() { return X.A + \",\" + Y.B; } }", "2,1"],
+    ["byte compound narrows", "public class T { public static String run() { byte b = 10; b += 300; short s = 1; s *= 40000; return b + \",\" + s; } }", "54,-25536"],
+    ["char and boxed incdec", "public class T { public static String run() { char c = 'a'; c++; Integer i = 5; i++; i += 2; Long l = 1L; l--; return \"\" + c + i + l; } }", "b80"],
+    ["boxed array element incdec", "public class T { public static String run() { Integer[] a = {1, 2}; a[0]++; a[1] += 5; int k = 0; a[k++] *= 3; return a[0] + \",\" + a[1] + \",\" + k; } }", "6,7,1"],
+    ["switch result to Object boxes each", "public class T { static Object m(int x) { return switch (x) { case 1 -> 1; default -> 2L; }; } public static String run() { return m(1).getClass().getSimpleName() + m(2).getClass().getSimpleName(); } }", "IntegerLong"],
+    ["numeric ternary to Object promotes", "public class T { static Object m(boolean b) { return b ? 1 : 2L; } public static String run() { return m(true).getClass().getSimpleName() + m(true); } }", "Long1"],
+    ["mixed ternary to Object", "public class T { static Object m(boolean b) { return b ? 1 : \"s\"; } public static String run() { return m(true).getClass().getSimpleName() + m(false); } }", "Integers"],
+    ["ternary with null unboxes", "public class T { static int m(boolean b) { return b ? 1 : null; } public static String run() { try { return \"\" + m(true) + m(false); } catch (NullPointerException e) { return \"npe\"; } } }", "npe"],
+    ["not instanceof or", "public class T { static String m(Object o) { if (!(o instanceof String s) || s.isEmpty()) return \"e\"; return s; } public static String run() { return m(\"ab\") + m(\"\") + m(3); } }", "abee"],
+    ["while instanceof and", "public class T { public static String run() { Object o = 0; while (o instanceof Integer i && i < 10) o = i + 3; return \"\" + o; } }", "12"],
+    ["nested ternary patterns", "public class T { static int m(Object o) { return o instanceof String s ? s.length() : o instanceof Integer i ? i : -1; } public static String run() { return m(\"abc\") + \",\" + m(7) + \",\" + m(1.0); } }", "3,7,-1"],
+    ["pattern captured in lambda inside and", "public class T { static boolean m(Object o) { return o instanceof String s && java.util.List.of(1, 2, 3).stream().anyMatch(x -> s.length() == x); } public static String run() { return m(\"ab\") + \",\" + m(\"abcd\") + \",\" + m(1); } }", "true,false,false"],
+    ["for introduces after", "public class T { public static String run() { Object o = 1; for (; !(o instanceof String s); ) o = \"x\" + o; return s; } }", "x1"],
+    ["do while introduces after", "public class T { public static String run() { Object o = 1; do { o = \"y\" + o; } while (!(o instanceof String s)); return s; } }", "y1"],
+    ["same pattern name twice", "public class T { static String m(Object o) { String r = \"\"; if (o instanceof String s) r += s; if (o instanceof String s) r += s.length(); return r; } public static String run() { return m(\"ab\"); } }", "ab2"],
+    ["guard introduces binding", "public class T { static String m(Object o) { return switch (o) { case Object x when x instanceof String s && s.length() > 1 -> s; default -> \"-\"; }; } public static String run() { return m(\"abc\") + m(\"a\") + m(1); } }", "abc--"],
+    ["pattern var yielded", "public class T { static String m(Object o, int k) { return switch (k) { case 1 -> { if (o instanceof String s) yield s; yield \"n\"; } default -> \"d\"; }; } public static String run() { return m(\"q\", 1) + m(2, 1) + m(\"q\", 2); } }", "qnd"],
+    ["pattern scope ends after if", "public class T { static String m(Object o) { if (o instanceof String s) { } return s; } public static String run() { return m(\"a\"); } }", /Cannot find symbol: variable s/],
+    ["pattern not in scope when false", "public class T { static String m(Object o) { if (o instanceof String s) return \"t\"; else return s; } public static String run() { return m(\"a\"); } }", /Cannot find symbol: variable s/],
+    ["instanceof primitive rejected", "public class T { public static String run() { int i = 1; return \"\" + (i instanceof Integer); } }", /Unexpected type: I where a reference is required/],
+    ["nested finally return", "public class T { static int m() { try { try { return 1; } finally { return 2; } } finally { } } public static String run() { return \"\" + m(); } }", "2"],
+    ["continue in finally", "public class T { static int m() { int n = 0; for (int i = 0; i < 3; i++) { try { if (i == 1) break; n += 10; } finally { n++; continue; } } return n; } public static String run() { return \"\" + m(); } }", "23"],
+    ["try inside finally", "public class T { static String m() { StringBuilder b = new StringBuilder(); try { b.append(\"t\"); return b.toString(); } finally { try { b.append(\"f\"); throw new RuntimeException(); } catch (RuntimeException e) { b.append(\"c\"); } } } public static String run() { return m(); } }", "t"],
+    ["return value kept across finally", "public class T { static int x; static int m() { x = 1; try { return x; } finally { x = 2; } } public static String run() { return m() + \",\" + x; } }", "1,2"],
+    ["synchronized with finally return", "public class T { static final Object L = new Object(); static int m() { synchronized (L) { try { return 1; } finally { if (L != null) return 3; } } } public static String run() { return \"\" + m(); } }", "3"],
+    ["labeled break through finally counts", "public class T { static String m() { StringBuilder b = new StringBuilder(); out: for (int i = 0; i < 3; i++) { for (int j = 0; j < 3; j++) { try { if (j == 1) break out; b.append(i).append(j); } finally { b.append(\"f\"); } } } return b.toString(); } public static String run() { return m(); } }", "00ff"],
+    ["boolean ops values", "public class T { static boolean m(boolean a, boolean b, boolean c) { return !(a && b) || c; } public static String run() { int x = 1, y = -1; return \"\" + m(true, true, false) + m(false, true, false) + (x > 0 == y > 0) + (x > 0 ^ y > 0); } }", "falsetruefalsetrue"],
+    ["Boolean operands in and or", "public class T { public static String run() { Boolean a = true, b = false; boolean r = a && !b || b; return \"\" + r + (a & b) + (a | b); } }", "truefalsetrue"],
+    ["overload boxing most specific", "public class T { static int f(Object o) { return 1; } static int f(Integer i) { return 2; } public static String run() { boolean b = true; return \"\" + f(b ? 1 : 2); } }", "2"],
+    ["overload strict before loose", "public class T { static int f(long x) { return 1; } static int f(Integer x) { return 2; } public static String run() { return \"\" + f(5); } }", "1"],
+    ["generic method with switch arg", "public class T { static <X> X id(X x) { return x; } public static String run() { int k = 2; Object o = id(switch (k) { case 1 -> \"a\"; default -> 3; }); return \"\" + o; } }", "3"],
+    ["char const narrowing", "public class T { public static String run() { char c = 'a' + 1; byte b = 'a'; final int k = 100; byte d = k; return \"\" + c + b + d + ('a' + 1) + (char) ('a' + 2); } }", "b9710098c"],
+    ["string const of char and int", "public class T { static final String S = \"\" + 'a' + 1 + 2L + true + 1.5f; public static String run() { return S + (S == \"a12true1.5\"); } }", "a12true1.5true"],
+    ["final long const to Object", "public class T { public static String run() { final long n = 1; Object o = n; final char c = 'x'; Object p = c; return o.getClass().getSimpleName() + p.getClass().getSimpleName(); } }", "LongCharacter"],
+    ["constant float division", "public class T { static final double D = 1.0 / 0; static final float F = -0.0f; public static String run() { return D + \",\" + F + \",\" + (1 / 3.0f) + \",\" + (0.1 + 0.2); } }", "Infinity,-0.0,0.33333334,0.30000000000000004"],
+    ["long shift and int overflow constants", "public class T { static final long L = 1L << 63; static final int I = Integer.MAX_VALUE + 1; public static String run() { return L + \",\" + I + \",\" + (-2147483648 / -1) + \",\" + (5 % -3) + \",\" + (-5.5 % 2); } }", "-9223372036854775808,-2147483648,-2147483648,2,-1.5"],
+    ["switch on string constant field", "public class T { static final String A = \"a\"; static final String B = A + \"b\"; static int m(String s) { switch (s) { case A: return 1; case B: return 2; default: return 3; } } public static String run() { return \"\" + m(\"a\") + m(\"ab\") + m(\"b\"); } }", "123"],
+    ["lambda value compatible ends in throw", "public class T { static int call(java.util.function.Supplier<Integer> s) { return s.get(); } public static String run() { return \"\" + call(() -> { if (true) return 1; throw new IllegalStateException(); }); } }", "1"],
+    ["lambda with while true", "public class T { static int call(java.util.function.Supplier<Integer> s) { return s.get(); } public static String run() { return \"\" + call(() -> { int i = 0; while (true) { if (++i > 3) return i; } }); } }", "4"],
+    ["record pattern in if with and (top-level record)", "public class T { static int m(Object o) { if (o instanceof P(int x, int y) && x < y) return y - x; return 0; } public static String run() { return m(new P(1, 5)) + \",\" + m(new P(5, 1)); } }\nrecord P(int x, int y) {}", "4,0"],
+    ["record pattern negated", "public class T { static int m(Object o) { if (!(o instanceof P(int x, int y))) return -1; return x * y; } public static String run() { return m(new P(3, 5)) + \",\" + m(\"s\"); } }\nrecord P(int x, int y) {}", "15,-1"],
+  ];
+  for (const [name, source, expected] of programs) {
+    if (expected instanceof RegExp) {
+      test(`rejects: ${name}`, () => { assert.throws(() => compile(source), expected); });
+    } else {
+      test(name, async () => { assert.equal(await runSnippet(source, "T"), expected); });
+    }
+  }
+});
+
+describe("Constant variables in each conversion context", () => {
+  // Each program uses one constant in every context; the expected value is what it prints when javac compiles it.
+  const constants: [string, string, string, string][] = [
+    ["a final int local", "final int K = 7;", "", "K"],
+    ["a final char local", "final char K = 'A';", "", "K"],
+    ["a final short local", "final short K = 3;", "", "K"],
+    ["a static final field", "", "static final int K = 7;", "K"],
+    ["a constant of a nested class", "", "static class H { static final int K = 9; }", "H.K"],
+    ["a constant of a library class", "", "", "Byte.MAX_VALUE"],
+    ["a constant expression of constants", "final int A = 2; final char B = 'a';", "", "(B - A * 45)"],
+  ];
+  const contexts: [string, (k: string) => string][] = [
+    ["assignment", k => `long a = ${k}; float b = ${k}; double c = ${k}; Object o = ${k}; return "" + a + b + c + o + o.getClass().getSimpleName();`],
+    ["invocation", k => `return L(${k}) + D(${k}) + O(${k});`],
+    ["return", k => `return "" + R(${k});`],
+    ["array initializer", k => `long[] a = { ${k} }; Object[] o = { ${k} }; return a[0] + "" + o[0].getClass().getSimpleName();`],
+    ["conditional", k => `boolean t = true; long x = t ? ${k} : 2L; Object y = t ? ${k} : "s"; Object z = t ? ${k} : 2L; return "" + x + y + y.getClass().getSimpleName() + z.getClass().getSimpleName();`],
+    ["switch result", k => `int s = 1; long x = switch (s) { case 1 -> ${k}; default -> 0L; }; Object y = switch (s) { case 1 -> ${k}; default -> "z"; }; return "" + x + y.getClass().getSimpleName();`],
+    ["string concatenation", k => `String s = "v" + ${k}; return s + (s == ("v" + ${k}));`],
+    ["compound assignment", k => `long acc = 10; acc += ${k}; byte b = 1; b += ${k}; return "" + acc + b;`],
+    ["narrowing", k => `byte b = ${k}; Short s = ${k}; char c = ${k}; return "" + b + s + (int) c;`],
+  ];
+  const expected: Record<string, string> = {
+    "a final int local": "77.07.07Integer|L7D7.0O7Integer|7|7Integer|77IntegerLong|7Integer|v7true|178|777",
+    "a final char local": "6565.065.0ACharacter|L65D65.0OACharacter|65|65Character|65ACharacterLong|65Character|vAtrue|7566|656565",
+    "a final short local": "33.03.03Short|L3D3.0O3Short|3|3Short|33ShortLong|3Short|v3true|134|333",
+    "a static final field": "77.07.07Integer|L7D7.0O7Integer|7|7Integer|77IntegerLong|7Integer|v7true|178|777",
+    "a constant of a nested class": "99.09.09Integer|L9D9.0O9Integer|9|9Integer|99IntegerLong|9Integer|v9true|1910|999",
+    "a constant of a library class": "127127.0127.0127Byte|L127D127.0O127Byte|127|127Byte|127127ByteLong|127Byte|v127true|137-128|127127127",
+    "a constant expression of constants": "77.07.07Integer|L7D7.0O7Integer|7|7Integer|77IntegerLong|7Integer|v7true|178|777",
+  };
+  for (const [name, local, members, k] of constants) {
+    test(name, async () => {
+      const methods = contexts.map(([, body], i) => `static String c${i}() { ${local} ${body(k)} }`).join(" ");
+      const source = `public class T { ${members} static String L(long x) { return "L" + x; } static String D(double x) { return "D" + x; } static String O(Object x) { return "O" + x + x.getClass().getSimpleName(); } static long R(long x) { return x; } ${methods} public static String run() { return ${contexts.map((_, i) => `c${i}()`).join(' + "|" + ')}; } }`;
+      assert.equal(await runSnippet(source, "T"), expected[name]);
+    });
+  }
+});
+
 describe("Class files", () => {
   // VerifyClasses.java uses the Class-File API, final since JDK 24.
   const java = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", "java") : "java";
   const javaVersion = Number(/version "(\d+)/.exec(spawnSync(java, ["-version"], { encoding: "utf8" }).stderr ?? "")?.[1] ?? 0);
 
-  test("every compiled class passes the JDK verifier", { skip: javaVersion < 24 && "needs JDK 24 or later" }, async () => {
+  test("classes compiled by the tests above have frames large enough and load through the HotSpot verifier", { skip: javaVersion < 24 && "needs JDK 24 or later" }, async () => {
     const root = await mkdtemp(join(tmpdir(), "javac-verify-"));
     const dirs: string[] = [];
     for (const [i, files] of compilations.entries()) {

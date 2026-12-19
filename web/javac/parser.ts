@@ -1,5 +1,5 @@
 import { TokenKind, type Token } from "./lexer.js";
-import type { ArrayType, ClassDecl, ClassType, Expr, FieldDecl, MethodDecl, NonEmptyArray, Stmt, Type, TypeArg, TypeParam } from "./ast.js";
+import type { ArrayType, ClassDecl, ClassType, Expr, FieldDecl, MethodDecl, NonEmptyArray, ParamDecl, Stmt, SwitchCase, SwitchLabel, Type, TypeArg, TypeParam } from "./ast.js";
 import { hasKnownMethodOwnerPrefix } from "./method-registry.js";
 import { binaryTypeName, importedTypeName } from "./type-names.js";
 
@@ -36,16 +36,24 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     const value = BigInt.asIntN(bits, negated ? -BigInt.asIntN(bits, magnitude) : magnitude);
     return isLong ? { kind: "longLit", value } : { kind: "intLit", value: Number(value) };
   }
-  /** A float or double literal (JLS 3.10.2), decimal or hexadecimal, rounded to its type. */
+  /**
+   * A float or double literal (JLS 3.10.2), decimal or hexadecimal: its exact
+   * value rounded once to the nearest value of its type, ties to even, with
+   * subnormals (IEEE 754). A nonzero literal that rounds to zero or infinity is an error.
+   */
   function floatingLiteral(token: Token): Expr {
     const raw = token.value.replace(/_/g, "").replace(/[fFdD]$/, "");
     const hex = raw.match(/^0[xX]([0-9a-fA-F]*)\.?([0-9a-fA-F]*)[pP]([+-]?\d+)$/);
-    const digits = hex ? hex[1] + hex[2] : raw.split(/[eE]/)[0];
-    let value = hex ? Number(BigInt("0x" + (digits || "0"))) * 2 ** (Number(hex[3]) - 4 * hex[2].length) : Number(raw);
-    if (token.kind === TokenKind.FloatLiteral) value = Math.fround(value);
-    if (!Number.isFinite(value)) throw new Error(`Floating-point number too large: ${token.value} at line ${token.line}:${token.col}`);
-    if (value === 0 && /[1-9a-fA-F]/.test(digits)) throw new Error(`Floating-point number too small: ${token.value} at line ${token.line}:${token.col}`);
-    return { kind: token.kind === TokenKind.FloatLiteral ? "floatLit" : "doubleLit", value };
+    const dec = raw.match(/^(\d*)\.?(\d*)(?:[eE]([+-]?\d+))?$/)!;
+    const [whole, fraction, exp] = hex ? hex.slice(1) : dec.slice(1);
+    const significand = BigInt((hex ? "0x" : "") + (whole + fraction || "0"));
+    const isFloat = token.kind === TokenKind.FloatLiteral;
+    const value = hex
+      ? roundToBinary(significand, Number(exp) - 4 * fraction.length, 2n, isFloat)
+      : roundToBinary(significand, Number(exp ?? 0) - fraction.length, 10n, isFloat);
+    if (value === Infinity) throw new Error(`Floating-point number too large: ${token.value} at line ${token.line}:${token.col}`);
+    if (value === 0 && significand !== 0n) throw new Error(`Floating-point number too small: ${token.value} at line ${token.line}:${token.col}`);
+    return { kind: isFloat ? "floatLit" : "doubleLit", value };
   }
   function isNameSegmentToken(kind: TokenKind): boolean {
     return kind === TokenKind.Ident || kind === TokenKind.KwString;
@@ -1267,10 +1275,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         labels.push(parseSwitchLabel());
         while (match(TokenKind.Comma)) labels.push(parseSwitchLabel());
       }
-      let guard: Expr | undefined;
-      if (match(TokenKind.KwWhen)) {
-        guard = parseExpr();
-      }
+      // A guard is a conditional expression, so `when t -> e` does not read as a lambda (JLS 14.11.1).
+      const guard = match(TokenKind.KwWhen) ? parseConditional() : undefined;
       // Colon syntax: "case X:" — collect statements until next case/default/}
       if (at(TokenKind.Colon)) {
         advance(); // consume ':'
@@ -1555,7 +1561,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       while (at(TokenKind.KwCatch)) {
         advance();
         expect(TokenKind.LParen);
-        const exType = expect(TokenKind.Ident).value;
+        const exType = parseQualifiedName();
         const varName = expect(TokenKind.Ident).value;
         expect(TokenKind.RParen);
         expect(TokenKind.LBrace);
@@ -1889,11 +1895,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
           return expect(TokenKind.Ident).value;
         }
         function parseInstanceofPattern(): { typeName: string; bindVar?: string; recordBindVars?: string[] } {
-          if (match(TokenKind.LParen)) {
-            const inner = parseInstanceofPattern();
-            expect(TokenKind.RParen);
-            return inner;
-          }
+          // A pattern is not parenthesized (JLS 14.30.1).
+          if (at(TokenKind.LParen)) throw new Error(`Illegal start of type: ( at line ${peek().line}:${peek().col}`);
           let typeName: string;
           if (at(TokenKind.KwString)) {
             advance();
@@ -2203,4 +2206,28 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
 
     throw new Error(`Unexpected token: ${peek().kind} ("${peek().value}") at line ${peek().line}:${peek().col}`);
   }
+}
+
+/** `significand` × `base`^`exp` rounded to the nearest float or double, ties to even; Infinity when it overflows. */
+function roundToBinary(significand: bigint, exp: number, base: bigint, isFloat: boolean): number {
+  if (significand === 0n) return 0;
+  const [precision, minUlp, maxExp] = isFloat ? [24, -149, 128] : [53, -1074, 1024];
+  const bitLength = (x: bigint) => x.toString(2).length;
+  // Far outside the range, skip the exact arithmetic: the value is surely infinite or zero.
+  const log2 = base === 2n ? bitLength(significand) + exp : (significand.toString().length + exp) * Math.log2(10);
+  if (log2 > maxExp + 64) return Infinity;
+  if (log2 < minUlp - 64) return 0;
+  const scale = base ** BigInt(Math.abs(exp));
+  const [num, den] = exp >= 0 ? [significand * scale, 1n] : [significand, scale];
+  // 2^e <= num/den < 2^(e+1)
+  let e = bitLength(num) - bitLength(den);
+  if (e >= 0 ? num < den << BigInt(e) : num << BigInt(-e) < den) e--;
+  const ulp = Math.max(e - (precision - 1), minUlp);
+  const [n, d] = ulp >= 0 ? [num, den << BigInt(ulp)] : [num << BigInt(-ulp), den];
+  let m = n / d;
+  const twiceRest = (n - m * d) * 2n;
+  if (twiceRest > d || (twiceRest === d && (m & 1n) === 1n)) m++;
+  if (m === 0n) return 0;
+  if (ulp + bitLength(m) > maxExp) return Infinity;
+  return Number(m) * 2 ** ulp;
 }
