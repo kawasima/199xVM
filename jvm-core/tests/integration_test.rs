@@ -1777,3 +1777,13 @@ fn io_println() {
     );
     assert_eq!(result, "ok");
 }
+
+// Expected values from JDK 25.
+#[test]
+fn string_builder_code_points_pair_surrogates() {
+    let result = run_jar_test("StringBuilderCodePointTest", "run", "()Ljava/lang/String;");
+    let line = "at0=61 before0!StringIndexOutOfBoundsException at1=1d15e before1=61 \
+                at2=dd5e before2=d834 at3=62 before3=1d15e at4!StringIndexOutOfBoundsException \
+                before4=62 count=3 offset+2=3 offset-1=1 offset5!IndexOutOfBoundsException";
+    assert_eq!(result, format!("builder: {line}\nbuffer: {line}\n"));
+}

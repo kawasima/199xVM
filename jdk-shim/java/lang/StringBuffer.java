@@ -377,19 +377,33 @@ public final class StringBuffer
     }
 
     public synchronized int codePointAt(int index) {
-        return (int) value[index];
+        if ((index < 0) || (index >= count)) {
+            throw new StringIndexOutOfBoundsException(index);
+        }
+        return Character.codePointAtImpl(value, index, count);
     }
 
     public synchronized int codePointBefore(int index) {
-        return (int) value[index - 1];
+        int i = index - 1;
+        if ((i < 0) || (i >= count)) {
+            throw new StringIndexOutOfBoundsException(index);
+        }
+        return Character.codePointBeforeImpl(value, index, 0);
     }
 
     public synchronized int codePointCount(int beginIndex, int endIndex) {
-        return endIndex - beginIndex;
+        if (beginIndex < 0 || endIndex > count || beginIndex > endIndex) {
+            throw new IndexOutOfBoundsException();
+        }
+        return Character.codePointCountImpl(value, beginIndex, endIndex-beginIndex);
     }
 
     public synchronized int offsetByCodePoints(int index, int codePointOffset) {
-        return index + codePointOffset;
+        if (index < 0 || index > count) {
+            throw new IndexOutOfBoundsException();
+        }
+        return Character.offsetByCodePointsImpl(value, 0, count,
+                                                index, codePointOffset);
     }
 
     @Override

@@ -297,13 +297,33 @@ public final class StringBuilder implements CharSequence, Appendable {
     }
 
     public int codePointAt(int index) {
-        return (int) value[index];
+        if ((index < 0) || (index >= count)) {
+            throw new StringIndexOutOfBoundsException(index);
+        }
+        return Character.codePointAtImpl(value, index, count);
+    }
+
+    public int codePointBefore(int index) {
+        int i = index - 1;
+        if ((i < 0) || (i >= count)) {
+            throw new StringIndexOutOfBoundsException(index);
+        }
+        return Character.codePointBeforeImpl(value, index, 0);
     }
 
     public int codePointCount(int beginIndex, int endIndex) {
-        // Simple implementation: each char is one code point
-        // (does not handle surrogate pairs)
-        return endIndex - beginIndex;
+        if (beginIndex < 0 || endIndex > count || beginIndex > endIndex) {
+            throw new IndexOutOfBoundsException();
+        }
+        return Character.codePointCountImpl(value, beginIndex, endIndex-beginIndex);
+    }
+
+    public int offsetByCodePoints(int index, int codePointOffset) {
+        if (index < 0 || index > count) {
+            throw new IndexOutOfBoundsException();
+        }
+        return Character.offsetByCodePointsImpl(value, 0, count,
+                                                index, codePointOffset);
     }
 
     public StringBuilder repeat(char c, int count) {
