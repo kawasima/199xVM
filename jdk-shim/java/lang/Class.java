@@ -493,6 +493,99 @@ public final class Class<T> implements Type {
         throw new NoSuchMethodException(name);
     }
 
+    /**
+     * Creates a new instance of the class represented by this {@code Class}
+     * object.  The class is instantiated as if by a {@code new}
+     * expression with an empty argument list.  The class is initialized if it
+     * has not already been initialized.
+     *
+     * @deprecated This method propagates any exception thrown by the
+     * nullary constructor, including a checked exception.  Use of
+     * this method effectively bypasses the compile-time exception
+     * checking that would otherwise be performed by the compiler.
+     * The {@link
+     * java.lang.reflect.Constructor#newInstance(java.lang.Object...)
+     * Constructor.newInstance} method avoids this problem by wrapping
+     * any exception thrown by the constructor in a (checked) {@link
+     * java.lang.reflect.InvocationTargetException}.
+     *
+     * <p>The call
+     *
+     * {@snippet lang="java" :
+     * clazz.newInstance()
+     * }
+     *
+     * can be replaced by
+     *
+     * {@snippet lang="java" :
+     * clazz.getDeclaredConstructor().newInstance()
+     * }
+     *
+     * The latter sequence of calls is inferred to be able to throw
+     * the additional exception types {@link
+     * InvocationTargetException} and {@link
+     * NoSuchMethodException}. Both of these exception types are
+     * subclasses of {@link ReflectiveOperationException}.
+     *
+     * @return  a newly allocated instance of the class represented by this
+     *          object.
+     * @throws  IllegalAccessException  if the class or its nullary
+     *          constructor is not accessible.
+     * @throws  InstantiationException
+     *          if this {@code Class} represents an abstract class,
+     *          an interface, an array class, a primitive type, or void;
+     *          or if the class has no nullary constructor;
+     *          or if the instantiation fails for some other reason.
+     * @throws  ExceptionInInitializerError if the initialization
+     *          provoked by this method fails.
+     */
+    @Deprecated(since="9")
+    public T newInstance()
+        throws InstantiationException, IllegalAccessException
+    {
+        // Constructor lookup
+        Constructor<T> tmpConstructor = cachedConstructor;
+        if (tmpConstructor == null) {
+            if (this == Class.class) {
+                throw new IllegalAccessException(
+                    "Can not call newInstance() on the Class for java.lang.Class"
+                );
+            }
+            try {
+                // 199xVM: the declared nullary constructor, in place of
+                // ReflectionFactory.copyConstructor(getConstructor0(...)).
+                final Constructor<T> c = getDeclaredConstructor();
+                // Disable accessibility checks on the constructor
+                // access check is done with the true caller
+                c.setAccessible(true);
+                cachedConstructor = tmpConstructor = c;
+            } catch (NoSuchMethodException e) {
+                throw (InstantiationException)
+                    new InstantiationException(getName()).initCause(e);
+            }
+        }
+
+        try {
+            // 199xVM: the VM does not report the caller's class, so the
+            // constructor is not checked for access by the caller.
+            return tmpConstructor.newInstance();
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            // 199xVM: in place of Unsafe.throwException.
+            Class.<RuntimeException>throwException(e.getTargetException());
+            // Not reached
+            return null;
+        }
+    }
+
+    private transient volatile Constructor<T> cachedConstructor;
+
+    // 199xVM: stands in for Unsafe.throwException, which throws any
+    // throwable, a checked exception included, without declaring it.
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void throwException(Throwable t) throws E {
+        throw (E) t;
+    }
+
     @SuppressWarnings("unchecked")
     public Constructor<T> getDeclaredConstructor(Class<?>... parameterTypes) throws NoSuchMethodException {
         Constructor<?>[] ctors = getDeclaredConstructors();

@@ -1244,6 +1244,16 @@ fn net_test() {
     assert_eq!(result, "hello+world|hello world|example.com");
 }
 
+// Expected values from JDK 25.
+#[test]
+fn class_new_instance() {
+    let result = run_jar_test("ClassNewInstanceTest", "run", "()Ljava/lang/String;");
+    assert_eq!(
+        result,
+        "java.util.ArrayList|java.io.IOException: boom|java.lang.InstantiationException|java.lang.InstantiationException"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // java.net.URL: parsing and URI.toURL() round-trip
 // ---------------------------------------------------------------------------
