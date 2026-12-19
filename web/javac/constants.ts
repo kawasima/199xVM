@@ -5,7 +5,7 @@
 // answer.
 
 import type { Expr, FieldDecl, Type } from "./ast.js";
-import { fieldOf, prepareInitializer, symOf, type FieldRef } from "./bind.js";
+import { fieldOf, prepareInitializer, symOf, typeNameOf, type FieldRef } from "./bind.js";
 import { getKnownClassInfo } from "./method-registry.js";
 
 /** A value of a constant expression: char and the int-like types as numbers, long as a bigint. */
@@ -24,7 +24,12 @@ function constantType(t: Type | undefined): ConstantType | undefined {
   return t !== undefined && CONSTANT_TYPES.has(t) ? t as ConstantType : undefined;
 }
 
-/** The value and type of `e` when it is a constant expression. */
+/**
+ * The value and type of `e` when it is a constant expression (JLS 15.29):
+ * literals, and names of constant variables, a simple name or a type's
+ * field `T.x`, combined by casts to a primitive type or String and by the
+ * operators other than assignment, increment and decrement.
+ */
 export function constantOf(e: Expr): Typed | undefined {
   switch (e.kind) {
     case "intLit": return { value: e.value, type: "int" };
@@ -34,10 +39,14 @@ export function constantOf(e: Expr): Typed | undefined {
     case "charLit": return { value: e.value, type: "char" };
     case "boolLit": return { value: e.value, type: "boolean" };
     case "stringLit": return { value: e.value, type: "String" };
-    case "ident": case "fieldAccess": {
-      const sym = e.kind === "ident" ? symOf.get(e) : undefined;
+    case "ident": {
+      const sym = symOf.get(e);
       if (sym) return sym.isFinal && sym.init ? variable(sym.type, sym.init) : undefined;
       const field = fieldOf.get(e);
+      return field ? fieldConstant(field) : undefined;
+    }
+    case "fieldAccess": {
+      const field = typeNameOf.has(e.object) ? fieldOf.get(e) : undefined;
       return field ? fieldConstant(field) : undefined;
     }
     case "cast": {
@@ -146,7 +155,10 @@ function conditionalType(a: Typed, b: Typed): ConstantType | undefined {
 
 function binary(op: string, l: Typed, r: Typed): Typed | undefined {
   if (l.type === "String" || r.type === "String") {
-    return op === "+" ? { value: constantString(l.value, l.type) + constantString(r.value, r.type), type: "String" } : undefined;
+    if (op === "+") return { value: constantString(l.value, l.type) + constantString(r.value, r.type), type: "String" };
+    // Constant strings are interned, so two of them are the same object when they are equal (JLS 3.10.5).
+    if ((op === "==" || op === "!=") && l.type === r.type) return { value: (l.value === r.value) === (op === "=="), type: "boolean" };
+    return undefined;
   }
   if (l.type === "boolean" || r.type === "boolean") {
     if (l.type !== r.type) return undefined;
@@ -236,12 +248,18 @@ export function convertConstant(value: Constant, type: Type): Constant | undefin
   if (type === "boolean") return typeof value === "boolean" ? value : undefined;
   if (typeof value === "boolean" || typeof value === "string") return undefined;
   if (type === "long") return typeof value === "bigint" ? value : toLong(value);
-  if (type === "float") return Math.fround(Number(value));
+  if (type === "float") return typeof value === "bigint" ? longToFloat(value) : Math.fround(value);
   if (type === "double") return Number(value);
   const int = typeof value === "bigint"
     ? Number(BigInt.asIntN(32, value))
     : Number.isNaN(value) ? 0 : Math.trunc(Math.min(Math.max(value, -2147483648), 2147483647));
   return narrow(int, type);
+}
+
+/** A long converted to float, rounded once from its exact value (JLS 5.1.2). */
+function longToFloat(value: bigint): number {
+  const magnitude = roundToBinary(value < 0n ? -value : value, 0, 2n, true);
+  return value < 0n ? -magnitude : magnitude;
 }
 
 /** A floating-point or integer value converted to long (JLS 5.1.3): NaN is 0, and out-of-range values saturate. */
@@ -319,4 +337,28 @@ function roundDecimal(exact: { digits: string; exponent: number }, n: number): [
   if (!up) return [head, exact.exponent];
   const rounded = (BigInt(head) + 1n).toString();
   return rounded.length > n ? [rounded.slice(0, n), exact.exponent + 1] : [rounded, exact.exponent];
+}
+
+/** `significand` × `base`^`exp` rounded to the nearest float or double, ties to even; Infinity when it overflows. */
+export function roundToBinary(significand: bigint, exp: number, base: bigint, isFloat: boolean): number {
+  if (significand === 0n) return 0;
+  const [precision, minUlp, maxExp] = isFloat ? [24, -149, 128] : [53, -1074, 1024];
+  const bitLength = (x: bigint) => x.toString(2).length;
+  // Far outside the range, skip the exact arithmetic: the value is surely infinite or zero.
+  const log2 = base === 2n ? bitLength(significand) + exp : (significand.toString().length + exp) * Math.log2(10);
+  if (log2 > maxExp + 64) return Infinity;
+  if (log2 < minUlp - 64) return 0;
+  const scale = base ** BigInt(Math.abs(exp));
+  const [num, den] = exp >= 0 ? [significand * scale, 1n] : [significand, scale];
+  // 2^e <= num/den < 2^(e+1)
+  let e = bitLength(num) - bitLength(den);
+  if (e >= 0 ? num < den << BigInt(e) : num << BigInt(-e) < den) e--;
+  const ulp = Math.max(e - (precision - 1), minUlp);
+  const [n, d] = ulp >= 0 ? [num, den << BigInt(ulp)] : [num << BigInt(-ulp), den];
+  let m = n / d;
+  const twiceRest = (n - m * d) * 2n;
+  if (twiceRest > d || (twiceRest === d && (m & 1n) === 1n)) m++;
+  if (m === 0n) return 0;
+  if (ulp + bitLength(m) > maxExp) return Infinity;
+  return Number(m) * 2 ** ulp;
 }

@@ -3,6 +3,7 @@ import type {
   ArrayType, CatchClause, ClassDecl, ClassType, Expr, FieldDecl, InitializerBlock, LambdaParam, MethodDecl,
   NonEmptyArray, ParamDecl, Pattern, StaticImport, Stmt, SwitchCase, SwitchLabel, Type, TypeArg, TypeParam, VarDecl,
 } from "./ast.js";
+import { roundToBinary } from "./constants.js";
 import { hasKnownMethodOwnerPrefix } from "./method-registry.js";
 import { importedTypeName } from "./type-names.js";
 
@@ -48,6 +49,9 @@ const BINARY_LEVELS: TokenKind[][] = [
   [TokenKind.Plus, TokenKind.Minus],
   [TokenKind.Star, TokenKind.Slash, TokenKind.Percent],
 ];
+
+/** The methods of Object without parameters, which a record component may not be named as (JLS 8.10.1). */
+const RESTRICTED_COMPONENT_NAMES = new Set(["clone", "finalize", "getClass", "hashCode", "notify", "notifyAll", "toString", "wait"]);
 
 export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl[] {
   let pos = 0;
@@ -486,7 +490,17 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       });
       const typeParams = parseTypeParams();
       if (typeParams) decl.typeParams = typeParams;
-      if (kind === "record") decl.recordComponents = parseFormalParams(decl).params;
+      if (kind === "record") {
+        const { params, isVarargs } = parseFormalParams(decl);
+        // A component has no modifiers, and is not named as a method of Object without parameters (JLS 8.10.1).
+        for (const c of params) {
+          if (c.isFinal) fail(`Record component ${c.name} cannot have modifiers`);
+          if (RESTRICTED_COMPONENT_NAMES.has(c.name)) fail(`Illegal record component name ${c.name}`);
+        }
+        decl.recordComponents = params;
+        if (isVarargs) decl.isVarargs = true;
+      }
+      if (kind !== "class" && kind !== "interface" && at(TokenKind.KwExtends)) fail(`No extends clause allowed for ${kind} declarations`);
       if (match(TokenKind.KwExtends)) {
         if (kind === "class") {
           decl.superType = parseClassType();
@@ -580,6 +594,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     if (at(TokenKind.LBrace) || (at(TokenKind.KwStatic) && peek(1).kind === TokenKind.LBrace)) {
       const isStatic = match(TokenKind.KwStatic);
       if (inInterface) fail("An interface cannot have initializers");
+      if (decl.kind === "record" && !isStatic) fail("A record cannot declare instance initializers");
       current().staticContext = isStatic;
       const block: InitializerBlock = { isStatic, body: parseBlock() };
       current().staticContext = false;
@@ -606,6 +621,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       if (mods.has("synchronized")) throw new Error("'synchronized' is not allowed on interface or annotation members");
     }
     const isStatic = mods.has("static");
+    if (decl.kind === "record" && mods.has("native")) fail("A record cannot declare native methods");
     current().staticContext = isStatic;
     const typeParams = parseTypeParams();
     // A member of an interface that is not private is public (JLS 9.3, 9.4).
@@ -668,6 +684,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       return;
     }
     // Fields: one or more declarators (JLS 8.3); in an interface they are public, static and final (JLS 9.3).
+    if (decl.kind === "record" && !isStatic) fail("A record cannot declare instance fields");
     for (let declarator = nameTok; ; declarator = expect(TokenKind.Ident)) {
       const fieldType = parseDims(type);
       const field: FieldDecl = {
@@ -1353,28 +1370,4 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     }
     throw new Error(`Unexpected token: ${t.kind} ("${t.value}") at line ${t.line}:${t.col}`);
   }
-}
-
-/** `significand` × `base`^`exp` rounded to the nearest float or double, ties to even; Infinity when it overflows. */
-function roundToBinary(significand: bigint, exp: number, base: bigint, isFloat: boolean): number {
-  if (significand === 0n) return 0;
-  const [precision, minUlp, maxExp] = isFloat ? [24, -149, 128] : [53, -1074, 1024];
-  const bitLength = (x: bigint) => x.toString(2).length;
-  // Far outside the range, skip the exact arithmetic: the value is surely infinite or zero.
-  const log2 = base === 2n ? bitLength(significand) + exp : (significand.toString().length + exp) * Math.log2(10);
-  if (log2 > maxExp + 64) return Infinity;
-  if (log2 < minUlp - 64) return 0;
-  const scale = base ** BigInt(Math.abs(exp));
-  const [num, den] = exp >= 0 ? [significand * scale, 1n] : [significand, scale];
-  // 2^e <= num/den < 2^(e+1)
-  let e = bitLength(num) - bitLength(den);
-  if (e >= 0 ? num < den << BigInt(e) : num << BigInt(-e) < den) e--;
-  const ulp = Math.max(e - (precision - 1), minUlp);
-  const [n, d] = ulp >= 0 ? [num, den << BigInt(ulp)] : [num << BigInt(-ulp), den];
-  let m = n / d;
-  const twiceRest = (n - m * d) * 2n;
-  if (twiceRest > d || (twiceRest === d && (m & 1n) === 1n)) m++;
-  if (m === 0n) return 0;
-  if (ulp + bitLength(m) > maxExp) return Infinity;
-  return Number(m) * 2 ** ulp;
 }

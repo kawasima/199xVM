@@ -4,7 +4,7 @@
 // passes after this one see no difference between them and written ones.
 
 import type { ClassDecl, Expr, FieldDecl, MethodDecl, ParamDecl, Stmt, Type, VarDecl } from "./ast.js";
-import { forEachNode, replaceNode, type Node } from "./tree.js";
+import { containsNode, forEachNode, replaceNode, type Node } from "./tree.js";
 
 const ident = (name: string): Expr => ({ kind: "ident", name });
 const field = (name: string): Expr => ({ kind: "fieldAccess", object: { kind: "this" }, field: name });
@@ -57,6 +57,7 @@ function accessOf(decl: ClassDecl): Pick<MethodDecl, "isPublic" | "isProtected" 
  * resolved, and what it adds has resolved types.
  */
 export function lowerRecord(decl: ClassDecl): void {
+  checkRecordMembers(decl);
   const components = decl.recordComponents ?? [];
   const copy = (): ParamDecl[] => components.map(c => ({ name: c.name, type: c.type }));
   const assignAll = (): Stmt[] => components.map(c => assignField(c.name, ident(c.name)));
@@ -71,7 +72,9 @@ export function lowerRecord(decl: ClassDecl): void {
     compact.params = copy();
     compact.body.push(...assignAll());
   } else if (!decl.methods.some(m => m.name === "<init>" && sameParams(m))) {
-    decl.methods.unshift({ name: "<init>", returnType: "void", params: copy(), body: assignAll(), isStatic: false, ...accessOf(decl) });
+    decl.methods.unshift({
+      name: "<init>", returnType: "void", params: copy(), body: assignAll(), isStatic: false, ...accessOf(decl), ...(decl.isVarargs ? { isVarargs: true } : {}),
+    });
   }
   for (const c of components) {
     if (decl.methods.some(m => m.name === c.name && m.params.length === 0)) continue;
@@ -116,6 +119,64 @@ export function lowerRecord(decl: ClassDecl): void {
       isStatic: false, isPublic: true,
     });
   }
+}
+
+/**
+ * The members a record declares in place of the ones it would have: an
+ * accessor is a public instance method of the component's type that throws
+ * nothing (JLS 8.10.3), and the canonical or compact constructor has the
+ * components as its parameters, throws nothing, invokes no other
+ * constructor, and is as accessible as the record; a compact one does not
+ * return or assign the fields, which it assigns itself (JLS 8.10.4).
+ */
+function checkRecordMembers(decl: ClassDecl): void {
+  const components = decl.recordComponents ?? [];
+  const same = (a: Type, b: Type) => JSON.stringify(a) === JSON.stringify(b);
+  const fail = (what: string, why: string): never => { throw new Error(`Invalid ${what} in record ${decl.simpleName}: ${why}`); };
+  for (const c of components) {
+    const accessor = decl.methods.find(m => m.name === c.name && m.params.length === 0);
+    if (!accessor) continue;
+    const what = `accessor method ${c.name}()`;
+    if (accessor.isStatic) fail(what, "it must not be static");
+    if (!accessor.isPublic) fail(what, "it must be public");
+    if (!same(accessor.returnType, c.type)) fail(what, "its return type must be the type of the component");
+    if (accessor.throwsTypes?.length) fail(what, "it must not throw");
+    if (accessor.typeParams) fail(what, "it must not be generic");
+  }
+  const rank = (a: { isPublic?: boolean; isProtected?: boolean; isPrivate?: boolean }) => a.isPublic ? 3 : a.isProtected ? 2 : a.isPrivate ? 0 : 1;
+  const erased = components.map(c => erasure(c.type));
+  for (const m of decl.methods) {
+    if (m.name !== "<init>") continue;
+    const compact = !!m.isCompactConstructor;
+    if (!compact && !(m.params.length === components.length && m.params.every((p, i) => same(erasure(p.type), erased[i])))) continue;
+    const what = compact ? "compact constructor" : "canonical constructor";
+    if (!compact) {
+      m.params.forEach((p, i) => {
+        if (p.name !== components[i].name) fail(what, "its parameter names must be those of the components");
+        if (!same(p.type, components[i].type)) fail(what, "its parameter types must be those of the components");
+      });
+      if (!!m.isVarargs !== !!decl.isVarargs) fail(what, "it must be of variable arity exactly when the last component is");
+    }
+    if (m.throwsTypes?.length) fail(what, "it must not throw");
+    if (m.typeParams) fail(what, "it must not be generic");
+    if (rank(m) < rank(accessOf(decl))) fail(what, "it must be at least as accessible as the record");
+    if (containsNode(m.body, n => n.kind === "ctorCall")) fail(what, "it must not invoke another constructor");
+    if (!compact) continue;
+    forEachNode({ kind: "block", stmts: m.body }, n => {
+      if (n.kind === "return") fail(what, "it must not return");
+      if (n.kind === "assign" && n.target.kind === "fieldAccess" && n.target.object.kind === "this"
+        && components.some(c => c.name === (n.target as Expr & { kind: "fieldAccess" }).field)) {
+        fail(what, "it must not assign the fields");
+      }
+      return n.kind !== "lambda" && n.kind !== "localClass" && !(n.kind === "newExpr" && n.body);
+    });
+  }
+}
+
+/** The erasure of a type (JLS 4.6). */
+function erasure(t: Type): Type {
+  if (typeof t !== "object") return t;
+  return "array" in t ? { array: erasure(t.array) } : { className: t.className };
 }
 
 function wrapperOf(t: Type): string | undefined {

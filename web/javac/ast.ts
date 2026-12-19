@@ -56,6 +56,8 @@ export interface ClassDecl {
   superClass: string;
   interfaces?: string[];
   recordComponents?: ParamDecl[];
+  /** A record class whose last component is of variable arity (JLS 8.10.1). */
+  isVarargs?: boolean;
   isFinal?: boolean;
   isAbstract?: boolean;
   isSealed?: boolean;

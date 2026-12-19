@@ -241,8 +241,8 @@ export function parseClassSignature(signature: string): GenericClass {
   return { typeParams, superType, interfaces };
 }
 
-/** Parse a method signature; `classVars` maps the class's type variables to their erasures. */
-export function parseMethodSignature(signature: string, classVars: Map<string, string>): GenericMethod {
+/** Parse a method signature; `classVars` are the class's type parameters by name. */
+export function parseMethodSignature(signature: string, classVars: Map<string, TypeParam>): GenericMethod {
   const r = new SignatureReader(signature, new Map(classVars));
   const typeParams = r.typeParams();
   r.expect("(");
@@ -259,13 +259,13 @@ export function parseMethodSignature(signature: string, classVars: Map<string, s
 }
 
 /** Parse a field signature. */
-export function parseFieldSignature(signature: string, classVars: Map<string, string>): Type {
+export function parseFieldSignature(signature: string, classVars: Map<string, TypeParam>): Type {
   return new SignatureReader(signature, new Map(classVars)).javaType();
 }
 
-/** Type variable name → erasure, for parsing member signatures of a class. */
-export function typeVarErasures(params: TypeParam[]): Map<string, string> {
-  return new Map(params.map(p => [p.name, erasureOfParam(p).className]));
+/** A class's type parameters by name, for parsing the signatures of its members. */
+export function typeParamsByName(params: TypeParam[]): Map<string, TypeParam> {
+  return new Map(params.map(p => [p.name, p]));
 }
 
 const BASE_TYPES: Record<string, Type> = {
@@ -275,7 +275,7 @@ const BASE_TYPES: Record<string, Type> = {
 class SignatureReader {
   private pos = 0;
 
-  constructor(private readonly s: string, private readonly vars: Map<string, string>) {}
+  constructor(private readonly s: string, private readonly vars: Map<string, TypeParam>) {}
 
   done(): boolean { return this.pos >= this.s.length || this.s[this.pos] === "^"; }
 
@@ -302,7 +302,7 @@ class SignatureReader {
       }
       const param = { name, bounds };
       out.push(param);
-      this.vars.set(name, erasureOfParam(param).className);
+      this.vars.set(name, param);
     }
     this.pos++;
     return out;
@@ -327,7 +327,8 @@ class SignatureReader {
       const end = this.s.indexOf(";", this.pos);
       const name = this.s.slice(this.pos + 1, end);
       this.pos = end + 1;
-      return { className: this.vars.get(name) ?? "java/lang/Object", typeVar: name };
+      const param = this.vars.get(name);
+      return param ? typeVariable(param) : { className: "java/lang/Object", typeVar: name };
     }
     this.expect("L");
     let name = "";

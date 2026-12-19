@@ -37,7 +37,7 @@ import {
   parseFieldSignature,
   parseMethodSignature,
   substitute,
-  typeVarErasures,
+  typeParamsByName,
   unify,
   upperBound,
 } from "./generics.js";
@@ -443,6 +443,8 @@ interface CompileContext extends CompilationUnitState {
   ownerIsStatic: boolean;
   /** In a constructor of an inner class, the parameter holding the enclosing instance, which `this$0` holds after it is stored. */
   outerSlot?: number;
+  /** In the prologue of a constructor, up to and in its explicit constructor invocation, where the object is not yet initialized (JLS 8.8.7.1). */
+  early?: boolean;
   jumpTargets: JumpTarget[];
   exitActions: ExitAction[];
   /** Fields of the class that an initializer being compiled may not name yet (JLS 8.3.3). */
@@ -575,7 +577,7 @@ function mergeTernaryType(ctx: CompileContext, a: Type, b: Type, aExpr?: Expr, b
     if ((pa === "byte" && pb === "short") || (pa === "short" && pb === "byte")) return "short";
     const fits = (t: Type, other: Type, otherExpr?: Expr) => {
       if ((t !== "byte" && t !== "short" && t !== "char") || other !== "int" || !otherExpr) return false;
-      const value = constantOf(otherExpr)?.value;
+      const value = constantValue(ctx, otherExpr);
       return typeof value === "number" && narrowPrimitive(value, t) === value;
     };
     if (fits(pa, pb, bExpr)) return pa;
@@ -616,10 +618,10 @@ function parsedClassSignature(signature: string): GenericClass | undefined {
   return g ?? undefined;
 }
 
-/** Type variable erasures of a loaded class, for parsing its member signatures. */
-function knownClassVars(owner: string): { classSig: string; vars: Map<string, string> } {
+/** The type parameters of a loaded class, for parsing its member signatures. */
+function knownClassVars(owner: string): { classSig: string; vars: Map<string, TypeParam> } {
   const classSig = getKnownClassInfo(owner)?.signature ?? "";
-  return { classSig, vars: typeVarErasures(classSig ? parsedClassSignature(classSig)?.typeParams ?? [] : []) };
+  return { classSig, vars: typeParamsByName(classSig ? parsedClassSignature(classSig)?.typeParams ?? [] : []) };
 }
 
 function sameErasure(a: Type[], b: Type[]): boolean {
@@ -1278,9 +1280,25 @@ function iterationElementType(ctx: CompileContext, iterable: Type): Type {
 }
 
 /** The class type `new C<...>(...)` creates, before a diamond's type arguments are inferred. */
-function newExprType(_ctx: CompileContext, expr: Expr & { kind: "newExpr" }): ClassType {
-  const className = expr.className;
+function newExprType(ctx: CompileContext, expr: Expr & { kind: "newExpr" }): ClassType {
+  const className = expr.outer ? innerClassOf(ctx, expr.outer, expr.className) : expr.className;
   return expr.typeArgs ? { className, typeArgs: expr.typeArgs } : { className };
+}
+
+/** The inner member class `name` of the type of `outer`, which `outer.new name()` creates (JLS 15.9.1). */
+function innerClassOf(ctx: CompileContext, outer: Expr, name: string): string {
+  const owner = toInternalClassName(ctx, inferType(ctx, outer));
+  for (const cls of owner ? ownerSearchOrder(ctx, owner) : []) {
+    const binary = `${cls}$${name}`;
+    const decl = ctx.classDecls.get(cls);
+    const member = decl
+      ? decl.nestedClasses.find(n => !n.isLocal && n.simpleName === name)
+      : getKnownClassInfo(binary) && { name: binary, isStatic: false };
+    if (!member) continue;
+    if (member.isStatic) throw new Error(`Qualified new of static class ${member.name.split("/").join(".")}`);
+    return member.name;
+  }
+  throw new Error(`Cannot find symbol: class ${name}`);
 }
 
 /** The class `expr` names when it is a type name, such as `Math` in `Math.abs(x)` (JLS 6.5.2). */
@@ -1304,6 +1322,16 @@ interface FieldTarget {
 
 /** The field `object.field` names. */
 function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: string): FieldTarget {
+  // `super.f` and `T.super.f` name a field of the superclass of this class or of T, in this object or T's (JLS 15.11.2).
+  if (object.kind === "super") {
+    const decl = ctx.classDecls.get(object.qualifier ?? ctx.className);
+    if (!decl || decl.kind === "interface") throw new Error(`Not an enclosing class: ${(object.qualifier ?? ctx.className).split("/").join(".")}`);
+    const sup = decl.superType ?? { className: decl.superClass };
+    const resolved = requireField(ctx, sup.className, field);
+    const valueType = resolved.isStatic ? resolved.type : memberType(ctx, resolved.type, resolved.owner, sup);
+    const receiver: Expr = object.qualifier ? { kind: "this", qualifier: object.qualifier } : { kind: "this" };
+    return { owner: sup.className, name: field, field: resolved, valueType, receiver };
+  }
   const classRef = staticClassRefOf(ctx, object);
   if (classRef) {
     const resolved = requireField(ctx, classRef, field);
@@ -1382,6 +1410,7 @@ function resolveName(ctx: CompileContext, name: string, node?: Expr): LocalVar |
   if (cls === ctx.className && ctx.ownerIsStatic) {
     throw new Error(`Non-static variable '${name}' cannot be referenced from a static context`);
   }
+  enclosingInstancePath(ctx, cls === ctx.className ? undefined : cls);
   const receiver: Expr = cls === ctx.className ? { kind: "this" } : { kind: "this", qualifier: cls };
   const valueType = field.owner === cls ? field.type : memberType(ctx, field.type, field.owner, thisTypeOf(ctx, cls));
   return { owner: cls, name, field, valueType, receiver };
@@ -1393,23 +1422,55 @@ function resolveName(ctx: CompileContext, name: string, node?: Expr): LocalVar |
  * `this$0`, which a constructor has in a parameter until it stores it.
  */
 function emitThis(ctx: CompileContext, emitter: BytecodeEmitter, qualifier?: string): void {
+  const path = requireInstance(ctx, qualifier);
+  const fromSlot = path.length > 0 && ctx.outerSlot !== undefined;
+  emitter.emitAload(fromSlot ? ctx.outerSlot! : 0);
+  for (const decl of path.slice(fromSlot ? 1 : 0)) {
+    emitter.emit(0xb4); // getfield
+    emitter.emitU16(ctx.cp.addFieldref(decl.name, "this$0", `L${decl.outer};`));
+  }
+}
+
+/** `enclosingInstancePath`, where the instance it leads to must also be initialized: not `this` in a constructor's prologue (JLS 8.8.7.1). */
+function requireInstance(ctx: CompileContext, qualifier?: string): ClassDecl[] {
+  const path = enclosingInstancePath(ctx, qualifier);
+  if (ctx.early && path.length === 0) throw new Error("Cannot reference this before supertype constructor has been called");
+  return path;
+}
+
+/**
+ * The classes whose enclosing instances lead from `this` to the innermost
+ * enclosing instance of `qualifier`, none for `this` itself; an error where
+ * there is no such instance (JLS 15.8.3, 15.8.4, 8.1.3).
+ */
+function enclosingInstancePath(ctx: CompileContext, qualifier?: string): ClassDecl[] {
   if (ctx.ownerIsStatic) throw new Error("Cannot use this in a static context");
-  let cls = ctx.className;
-  let loaded = false;
-  while (qualifier && !isClassSupertype(ctx, qualifier, cls)) {
+  const path: ClassDecl[] = [];
+  for (let cls = ctx.className; qualifier && !isClassSupertype(ctx, qualifier, cls);) {
     const decl = ctx.classDecls.get(cls);
     if (!decl?.outer || decl.isStatic) throw new Error(`No enclosing instance of type ${qualifier.replace(/\//g, ".")} is in scope`);
-    if (!loaded && ctx.outerSlot !== undefined) {
-      emitter.emitAload(ctx.outerSlot);
-    } else {
-      if (!loaded) emitter.emitAload(0);
-      emitter.emit(0xb4); // getfield
-      emitter.emitU16(ctx.cp.addFieldref(cls, "this$0", `L${decl.outer};`));
-    }
-    loaded = true;
+    path.push(decl);
     cls = decl.outer;
   }
-  if (!loaded) emitter.emitAload(0);
+  return path;
+}
+
+/**
+ * The value of `expr` where `ctx` is, when it is a constant expression (JLS
+ * 15.29). Its names are resolved as when it is not folded, so that folding
+ * leaves out none of their checks, such as a static context or a forward reference.
+ */
+function constantValue(ctx: CompileContext, expr: Expr): Constant | undefined {
+  const c = constantOf(expr);
+  if (!c) return undefined;
+  forEachNode(expr, n => {
+    const field = n.kind === "ident" && !symOf.has(n) ? requireName(ctx, n.name, n)
+      : n.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, n.object, n.field) : undefined;
+    // An instance field is read from its object, which must be there to read from.
+    if (field && "receiver" in field && field.receiver?.kind === "this" && !field.field.isStatic) requireInstance(ctx, field.receiver.qualifier);
+    return n.kind !== "fieldAccess";
+  });
+  return c.value;
 }
 
 function requireName(ctx: CompileContext, name: string, node?: Expr): LocalVar | FieldTarget {
@@ -1468,6 +1529,12 @@ function variableAccess(ctx: CompileContext, emitter: BytecodeEmitter, target: E
   }
   const { field, receiver } = resolved;
   checkFinalFieldAssignment(ctx, resolved, target.kind === "ident");
+  // In the prologue a field the class declares without an initializer may be assigned, and not read (JLS 8.8.7.1).
+  const prologue = ctx.early && !field.isStatic && receiver?.kind === "this" && !receiver.qualifier;
+  if (prologue && !assignableInPrologue(ctx, resolved.owner, resolved.name)) {
+    throw new Error(`Cannot assign ${resolved.name} before supertype constructor has been called`);
+  }
+  const unread = () => { throw new Error(`Cannot reference ${resolved.name} before supertype constructor has been called`); };
   const ref = ctx.cp.addFieldref(resolved.owner, resolved.name, typeToDescriptor(field.type));
   const access = (op: number) => { emitter.emit(op); emitter.emitU16(ref); };
   const label = `field '${resolved.name}'`;
@@ -1481,10 +1548,15 @@ function variableAccess(ctx: CompileContext, emitter: BytecodeEmitter, target: E
   }
   return {
     type: resolved.valueType, label, under: 1,
-    locate: () => compileExpr(ctx, emitter, receiver!),
-    load: () => { emitter.emit(0x59); access(0xb4); emitGenericCast(ctx, emitter, field.type, resolved.valueType); }, // dup
+    locate: () => prologue ? emitter.emitAload(0) : compileExpr(ctx, emitter, receiver!),
+    load: () => { if (prologue) unread(); emitter.emit(0x59); access(0xb4); emitGenericCast(ctx, emitter, field.type, resolved.valueType); }, // dup
     store: () => access(0xb5),
   };
+}
+
+/** Whether field `name` of `owner` may be assigned in the prologue of the constructor being compiled: one its class declares without an initializer. */
+function assignableInPrologue(ctx: CompileContext, owner: string, name: string): boolean {
+  return owner === ctx.className && ctx.decl.fields.some(f => f.name === name && !f.isStatic && !f.initializer);
 }
 
 /**
@@ -1925,7 +1997,7 @@ function isAssignableTo(ctx: CompileContext, target: Type, expr: Expr): boolean 
   const narrowed = isPrimitiveType(target) ? target : unboxedType(ctx, target);
   if (narrowed !== "byte" && narrowed !== "short" && narrowed !== "char") return false;
   if (type !== "byte" && type !== "short" && type !== "char" && type !== "int") return false;
-  const value = constantOf(expr)?.value;
+  const value = constantValue(ctx, expr);
   return typeof value === "number" && narrowPrimitive(value, narrowed) === value;
 }
 
@@ -2213,7 +2285,7 @@ function compileExpr(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, 
 function emitValue(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, expectedType?: Type): Type {
   // A constant expression compiles to its value, a String one to an interned string (JLS 13.1, 15.29).
   const folds = ["ident", "fieldAccess", "binary", "unary", "ternary", "cast"].includes(expr.kind);
-  const constant = folds ? constantOf(expr)?.value : undefined;
+  const constant = folds ? constantValue(ctx, expr) : undefined;
   if (constant !== undefined) {
     const type = inferType(ctx, expr);
     emitConstant(ctx, emitter, constant, type);
@@ -2473,6 +2545,7 @@ function compileCtorCall(ctx: CompileContext, emitter: BytecodeEmitter, call: Ex
   const owner = call.isSuper ? ctx.superClass : ctx.className;
   emitter.emitAload(0);
   emitConstructorCall(ctx, emitter, owner, constructorTarget(ctx, owner, call.args), call.args, call.outer);
+  ctx.early = false;
   if (call.isSuper) compileInitializers(ctx, emitter, false);
 }
 
@@ -2491,7 +2564,8 @@ function emitFunctionObject(
   params: ParamDecl[],
   body: Stmt[],
 ): void {
-  const needsThis = !ctx.ownerIsStatic;
+  // A lambda in a constructor's prologue cannot use the object, which is not yet initialized (JLS 8.8.7.1).
+  const needsThis = !ctx.ownerIsStatic && !ctx.early;
   // As javac names them: an initializer's lambdas take `new` or `static` for the method name.
   const implName = `lambda$${{ "<init>": "new", "<clinit>": "static" }[ctx.method.name] ?? ctx.method.name}$${ctx.lambdaCounter.value++}`;
   const captureParams = captures.map((sym): ParamDecl => {
@@ -2675,7 +2749,7 @@ function compileAssign(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr
   if (!isCastable(ctx, type, resultType) || (resultType === "String" && !isStringType(ctx, type) && !isSubtypeOf(ctx, type, "String"))) {
     throw new Error(`Type mismatch for ${variable.label}: cannot convert ${typeToDescriptor(resultType)} to ${typeToDescriptor(type)}`);
   }
-  const constant = constantOf(expr.value)?.value;
+  const constant = constantValue(ctx, expr.value);
   const local = variable.local;
   if (local && type === "int" && (expr.op === "+" || expr.op === "-") && typeof constant === "number"
     && isIntegral(valueType) && Math.abs(constant) <= 127) {
@@ -3100,7 +3174,7 @@ function caseConstant(ctx: CompileContext, selectorType: Type, expr: Expr): Cons
   if (!type || !isAssignableTo(ctx, type, expr)) {
     throw new Error(`Constant label of type ${typeToDescriptor(inferType(ctx, expr))} is not compatible with switch selector type ${typeToDescriptor(selectorType)}`);
   }
-  const value = constantOf(expr)?.value;
+  const value = constantValue(ctx, expr);
   if (value === undefined) throw new Error("Constant expression required for a case label");
   return convertConstant(value, type)!;
 }
@@ -3120,7 +3194,7 @@ function checkSwitch(ctx: CompileContext, selectorType: Type, cases: SwitchCase[
   for (const c of cases) {
     if (c.guard && !c.labels.some(l => l.kind === "pattern")) throw new Error("A guard requires a pattern case label");
     // A guard that is the constant true does not guard; one that is the constant false is an error (JLS 14.11.1).
-    const guardValue = c.guard && constantOf(c.guard)?.value;
+    const guardValue = c.guard && constantValue(ctx, c.guard);
     if (guardValue === false) throw new Error("A case label guard must not be the constant false");
     const guarded = c.guard !== undefined && guardValue !== true;
     for (const l of c.labels) {
@@ -3378,25 +3452,24 @@ const IF_ZERO: Record<string, number> = { "==": 0x99, "!=": 0x9a, "<": 0x9b, ">=
  * otherwise the code falls through. `!`, `&&`, `||`, comparisons and
  * instanceof compile to branches (JLS 15.15.6, 15.20–15.24), so that a
  * pattern variable is assigned on each path where it is in scope (JLS 6.3.1).
- * With `constant`, a constant condition emits no test, so `while (true)` has
- * no exit; the condition of an if statement is not taken as constant (JLS 14.22).
+ * A constant condition emits no test, so `while (true)` has no exit.
  */
-function emitCondJump(ctx: CompileContext, emitter: BytecodeEmitter, cond: Expr, when: boolean, constant = true): number[] {
+function emitCondJump(ctx: CompileContext, emitter: BytecodeEmitter, cond: Expr, when: boolean): number[] {
   const type = inferType(ctx, cond);
   if (!isBooleanType(ctx, type)) throw new Error(`Incompatible types: ${typeToDescriptor(type)} cannot be converted to boolean`);
-  const folded = constantOf(cond)?.value;
-  const value = constant ? folded : undefined;
+  // A constant decides the branch, as it does for definite assignment (JLS 16), wherever it is in the condition.
+  const value = constantValue(ctx, cond);
   if (value === !when) return [];
   if (value === when) return [emitter.emitBranch(0xa7)];
-  if (cond.kind === "unary" && cond.op === "!") return emitCondJump(ctx, emitter, cond.operand, !when, false);
+  if (cond.kind === "unary" && cond.op === "!") return emitCondJump(ctx, emitter, cond.operand, !when);
   if (cond.kind === "binary" && (cond.op === "&&" || cond.op === "||")) {
     // `a && b` is false when either is; it is true when a is and then b is. `||` is the dual.
     const decidedBy = cond.op === "&&" ? false : true;
     if (when === decidedBy) {
-      return [...emitCondJump(ctx, emitter, cond.left, when, false), ...emitCondJump(ctx, emitter, cond.right, when, false)];
+      return [...emitCondJump(ctx, emitter, cond.left, when), ...emitCondJump(ctx, emitter, cond.right, when)];
     }
-    const decided = emitCondJump(ctx, emitter, cond.left, decidedBy, false);
-    const taken = emitCondJump(ctx, emitter, cond.right, when, false);
+    const decided = emitCondJump(ctx, emitter, cond.left, decidedBy);
+    const taken = emitCondJump(ctx, emitter, cond.right, when);
     emitter.patchBranch(decided, emitter.pc);
     return taken;
   }
@@ -3444,7 +3517,7 @@ function emitComparison(ctx: CompileContext, emitter: BytecodeEmitter, cond: Exp
   }
   const type = binaryPromotion(ctx, left, right) ?? "boolean";
   compileExpr(ctx, emitter, cond.left, type);
-  if ((type === "int" || type === "boolean") && constantOf(cond.right)?.value === 0 && cond.right.kind !== "boolLit") {
+  if ((type === "int" || type === "boolean") && constantValue(ctx, cond.right) === 0 && cond.right.kind !== "boolLit") {
     return emitter.emitBranch(IF_ZERO[op]);
   }
   compileExpr(ctx, emitter, cond.right, type);
@@ -3578,7 +3651,7 @@ function recordComponentsOf(ctx: CompileContext, cls: string): ParamDecl[] {
 
 /** The value of a condition that compiles to branches: 1 when it holds, 0 when not. */
 function emitConditionValue(ctx: CompileContext, emitter: BytecodeEmitter, cond: Expr): void {
-  const patchFalse = emitCondJump(ctx, emitter, cond, false, false);
+  const patchFalse = emitCondJump(ctx, emitter, cond, false);
   emitter.emitIconst(1);
   const patchEnd = emitter.emitBranch(0xa7); // goto
   emitter.patchBranch(patchFalse, emitter.pc);
@@ -3653,7 +3726,7 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
       break;
     }
     case "if": {
-      const patchElse = emitCondJump(ctx, emitter, stmt.cond, false, false);
+      const patchElse = emitCondJump(ctx, emitter, stmt.cond, false);
       compileBlock(ctx, emitter, stmt.then);
       if (stmt.else_) {
         const patchEnd = emitter.emitBranch(0xa7); // goto
@@ -3948,6 +4021,7 @@ function compileMethod(classCtx: CompileContext, method: MethodDecl): CompiledCo
   const captureSlots = extras.captures.map(sym => (param(sym, symType(sym)), slot - slotSize(symType(sym))));
   const ctx = methodContext(classCtx, method, vars, slot);
   ctx.outerSlot = outerSlot;
+  ctx.early = isConstructor && method.body.some(isConstructorCall);
   checkConstructorCalls(method);
   if (isConstructor) {
     const store = (name: string, type: Type, load: () => void) => {

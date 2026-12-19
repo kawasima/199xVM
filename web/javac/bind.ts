@@ -21,6 +21,8 @@ export interface LocalSym {
   isFinal: boolean;
   /** The initializer of a local variable declaration, which a `var` takes its type from. */
   init?: Expr;
+  /** Declared without a value: a local variable declaration without an initializer (JLS 4.12.4, 16). */
+  blank?: boolean;
   /** The array or Iterable of an enhanced for, whose elements a `var` takes its type from (JLS 14.14.2). */
   iterable?: Expr;
   /** The method, lambda or initializer body that declares it. */
@@ -33,6 +35,8 @@ export interface Frame {
   lambda?: Expr & { kind: "lambda" };
   /** A case label's guard, which may use only effectively final variables from around it (JLS 14.11.1). */
   guard?: boolean;
+  /** A constructor body while its prologue is bound: its object is not yet initialized (JLS 8.8.7.1). */
+  early?: boolean;
   parent?: Frame;
 }
 
@@ -314,6 +318,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
 
   const method = (m: MethodDecl, classScope: Scope, frame: Frame): void => {
     const scope: Scope = { parent: classScope, typeParams: m.typeParams };
+    frame.early = m.name === "<init>" && m.body.some(s => s.kind === "exprStmt" && s.expr.kind === "ctorCall");
     for (const p of m.params) param(p, scope, frame);
     block(m.body, scope, frame);
   };
@@ -533,6 +538,8 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   };
 
   const localClass = (decl: ClassDecl, scope: Scope, frame: Frame): void => {
+    // A class declared in a constructor's prologue has no enclosing instance of the class being constructed (JLS 8.1.3, 15.9.2).
+    for (let f: Frame | undefined = frame; f && f.cls === frame.cls; f = f.parent) if (f.early) decl.isStatic = true;
     enter(decl, scope);
     enterMembers(decl, scope, frame);
     bodies(decl, scope, frame);
@@ -551,7 +558,8 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       case "varDecl":
         if (s.type) s.type = resolveType(scope, s.type);
         // A local is in scope in its own initializer, where it is not yet assigned (JLS 6.3, 16).
-        newSym(scope, frame, s, s.name, s.type, !!s.isFinal, s.init);
+        if (s.init) newSym(scope, frame, s, s.name, s.type, !!s.isFinal, s.init);
+        else newSym(scope, frame, s, s.name, s.type, !!s.isFinal).blank = true;
         if (s.init) expr(s.init, scope, frame);
         if (resourceReferences.has(s)) {
           // A resource that is a variable must be final or effectively final (JLS 14.20.3).
@@ -565,7 +573,11 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         localClass(s.decl, scope, frame);
         return scope;
       }
-      case "exprStmt": case "throw": expr(s.expr, scope, frame); return scope;
+      case "exprStmt":
+        expr(s.expr, scope, frame);
+        if (s.expr.kind === "ctorCall") frame.early = false;
+        return scope;
+      case "throw": expr(s.expr, scope, frame); return scope;
       case "return": if (s.value) expr(s.value, scope, frame); return scope;
       case "yield": expr(s.value, scope, frame); return scope;
       case "if": {

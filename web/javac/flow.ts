@@ -86,20 +86,33 @@ function coversAll(cases: SwitchCase[], isExpr: boolean): boolean {
   return isExpr || cases.some(c => c.labels.some(l => l.kind === "default" || l.kind === "pattern" || l.kind === "null"));
 }
 
+/**
+ * What a walk is given. A loop is walked more than once, so what a walk
+ * records beyond its states, the errors and the variables that are not
+ * effectively final, depends only on states that grow from one walk of the
+ * loop to the next: the last walk records all that the others do.
+ */
 interface Walk {
   /** Whether to report errors and record what is not effectively final; without, the walk only answers questions. */
   check: boolean;
-  /** The variables whose assignment the walk decides. */
+  /** The variables whose assignment the walk decides: the blank final fields, and the locals declared so far. */
   tracked: Set<Var>;
-  /** Those of them that are declared with a value, which a final one may not be assigned again. */
-  initialized: Set<Var>;
   /** Those declared outside the lambda body being walked, which it may not assign. */
   outer: Set<Var>;
+  /** In a constructor body: the state after its explicit constructor invocation, `this(...)` or `super(...)` (JLS 16.9). */
+  constructed?: (s: State, isSuper: boolean) => State;
+}
+
+/** Whether `v` is declared without a value, so that an assignment, not its declaration, gives it one (JLS 4.12.4, 16). */
+function isBlank(v: Var): boolean {
+  return "frame" in v ? !!v.blank : true;
 }
 
 class Flow {
   readonly targets: Target[] = [];
   exits: Exit[] = [];
+  /** In a constructor's prologue, before its explicit constructor invocation (JLS 8.8.7.1). */
+  prologue = false;
 
   constructor(readonly w: Walk) {}
 
@@ -125,10 +138,7 @@ class Flow {
 
   /** Declare `v` with a value: a parameter, an exception, pattern or loop variable. */
   declareAssigned(s: State, v: Var | undefined): State {
-    if (!v) return s;
-    s = this.declare(s, v);
-    this.w.initialized.add(v);
-    return this.assigned(s, v);
+    return v ? this.assigned(this.declare(s, v), v) : s;
   }
 
   assigned(s: State, v: Var): State {
@@ -149,18 +159,18 @@ class Flow {
     if (this.w.tracked.has(v) && !this.isDA(s, v)) this.fail(`Variable ${v.name} might not have been initialized`);
   }
 
-  /** An assignment to `v`, which `compound` also reads (JLS 16, 4.12.4). */
+  /**
+   * An assignment to `v`, which `compound` also reads. A final variable is
+   * assigned only where it is definitely unassigned, and one that is not
+   * final stays effectively final only if it is blank and so assigned (JLS 16, 4.12.4).
+   */
   assign(s: State, v: Var, compound: boolean): State {
     if (!this.w.tracked.has(v)) return s;
     const isFinal = "frame" in v ? v.isFinal : true;
-    const du = !s.maybe.has(v);
-    if (isFinal) {
-      if (this.w.initialized.has(v) || this.w.outer.has(v)) this.fail(`Cannot assign a value to final variable ${v.name}`);
-      else if (!du) this.fail(`Variable ${v.name} might already have been assigned`);
-    }
-    if ("frame" in v && this.w.check && (compound || this.w.initialized.has(v) || this.w.outer.has(v) || !du)) {
-      notEffectivelyFinal.add(v);
-    }
+    const blank = isBlank(v) && !this.w.outer.has(v);
+    const du = !s.maybe.has(v) && !this.w.outer.has(v);
+    if (isFinal && !du) this.fail(blank ? `Variable ${v.name} might already have been assigned` : `Cannot assign a value to final variable ${v.name}`);
+    if ("frame" in v && this.w.check && (compound || !blank || !du)) notEffectivelyFinal.add(v);
     return this.assigned(s, v);
   }
 
@@ -179,10 +189,7 @@ class Flow {
   /** A lambda body, walked on its own from where the lambda is: it may use what is assigned there, and assigns nothing around it (JLS 16.1.10). */
   lambda(s: State, e: Expr & { kind: "lambda" }): void {
     if (!this.w.check) return;
-    const inner = new Flow({
-      check: true, tracked: new Set(this.w.tracked), initialized: new Set(this.w.initialized),
-      outer: new Set([...this.w.outer, ...this.w.tracked]),
-    });
+    const inner = new Flow({ check: true, tracked: new Set(this.w.tracked), outer: new Set([...this.w.outer, ...this.w.tracked]) });
     let entry: State = { alive: true, da: s.da === "all" ? "all" : new Set(s.da), maybe: new Set(s.maybe) };
     for (const p of e.params) entry = inner.declareAssigned(entry, symOf.get(p));
     if (e.bodyExpr) inner.expr(e.bodyExpr, entry);
@@ -262,6 +269,11 @@ class Flow {
         s = this.exprs(childrenOf(e) as Expr[], s);
         if (e.body) this.captured(s, capturesOf.get(e.body) ?? [], e.body);
         return s;
+      case "ctorCall": {
+        s = this.exprs(childrenOf(e) as Expr[], s);
+        this.prologue = false;
+        return this.w.constructed ? this.w.constructed(s, e.isSuper) : s;
+      }
       case "switchExpr": {
         // A switch expression completes normally where it is reachable; it has the values its arms yield.
         const after = this.switchBlock(e, this.expr(e.selector, s), e.cases, true);
@@ -368,10 +380,10 @@ class Flow {
         const sym = symOf.get(st)!;
         s = this.declare(s, sym);
         if (!st.init) return s;
+        // Its initializer is its first assignment, which its own initializer may have made (JLS 16).
         s = this.expr(st.init, s);
-        s = this.assign(s, sym, false);
-        this.w.initialized.add(sym);
-        return s;
+        if (sym.isFinal && s.maybe.has(sym)) this.fail(`Variable ${sym.name} might already have been assigned`);
+        return this.assigned(s, sym);
       }
       case "localClass":
         this.captured(s, capturesOf.get(st.decl) ?? [], st.decl);
@@ -379,6 +391,7 @@ class Flow {
       case "exprStmt":
         return this.expr(st.expr, s);
       case "return":
+        if (this.prologue) this.fail("A return statement is not allowed before an explicit constructor invocation");
         return this.jump("return", st.value ? this.expr(st.value, s) : s);
       case "throw":
         this.expr(st.expr, s);
@@ -396,7 +409,7 @@ class Flow {
         const constant = booleanConstant(st.cond);
         return this.loop(st, s, label, (head, target) => {
           const c = this.cond(st.cond, head);
-          const end = this.stmts(st.body, { ...c.t, alive: head.alive && constant !== false });
+          const end = this.contained(st.body, { ...c.t, alive: head.alive && constant !== false });
           return { end: { ...c.f, alive: head.alive && constant !== true }, back: join(end, joinAll(this.take(target, "continue"))) };
         });
       }
@@ -412,7 +425,7 @@ class Flow {
         const constant = st.cond ? booleanConstant(st.cond) : true;
         return this.loop(st, this.stmts(st.init, s), label, (head, target) => {
           const c = st.cond ? this.cond(st.cond, head) : { t: head, f: vacuous(head) };
-          const end = this.stmts(st.body, { ...c.t, alive: head.alive && constant !== false });
+          const end = this.contained(st.body, { ...c.t, alive: head.alive && constant !== false });
           // The update runs after the body and after each continue (JLS 14.14.1.3).
           const update = this.exprs(st.update, join(end, joinAll(this.take(target, "continue"))));
           return { end: { ...c.f, alive: head.alive && constant !== true }, back: update };
@@ -476,6 +489,12 @@ class Flow {
     return through(normal);
   }
 
+  /** The statement a loop contains, which is one even when written as an empty block or `;` (JLS 14.22). */
+  contained(body: Stmt[], s: State): State {
+    if (!s.alive) this.fail("Unreachable statement");
+    return this.stmts(body, s);
+  }
+
   stmts(ss: Stmt[], s: State): State {
     for (const st of ss) {
       // A statement is reachable only where control can get (JLS 14.22).
@@ -502,7 +521,7 @@ function classBody(decl: ClassDecl): Node[] {
  * unlabeled one (JLS 14.22, 6.3.2).
  */
 export function completion(stmts: Stmt[]): { normal: boolean; breaks: (string | undefined)[] } {
-  const flow = new Flow({ check: false, tracked: new Set(), initialized: new Set(), outer: new Set() });
+  const flow = new Flow({ check: false, tracked: new Set(), outer: new Set() });
   const end = flow.stmts(stmts, ALIVE);
   return { normal: end.alive, breaks: flow.exits.filter(x => x.kind === "break" && !x.target).map(x => x.label) };
 }
@@ -536,43 +555,56 @@ function checkClass(decl: ClassDecl): void {
   const requireAssigned = (s: State, fields: FieldDecl[]) => {
     for (const f of fields) if (s.da !== "all" && !s.da.has(f)) throw new Error(`Variable ${f.name} might not have been initialized`);
   };
+  // An initializer may not return, and must be able to complete normally (JLS 8.6, 8.7).
   const runInitializers = (flow: Flow, s: State, isStatic: boolean): State => {
     for (const init of initializers(isStatic)) {
       if ("body" in init) {
         s = flow.stmts(init.body, s);
-        s = joinAll([s, ...flow.exits.splice(0).map(x => x.state)]);
+        if (flow.exits.some(x => x.kind === "return")) flow.fail("A return statement is not allowed in an initializer");
+        if (!s.alive) flow.fail("An initializer must be able to complete normally");
       } else if (init.initializer) {
         s = flow.expr(init.initializer, s);
       }
     }
     return s;
   };
-  const walk = (fields: FieldDecl[]) => new Flow({ check: true, tracked: new Set(fields), initialized: new Set(), outer: new Set() });
+  const instance = blank(false);
+  // After `super(...)` the instance initializers run; after `this(...)` the other constructor has assigned every blank final field.
+  const constructed = (flow: Flow) => (s: State, isSuper: boolean): State => {
+    if (isSuper) return runInitializers(flow, s, false);
+    for (const f of instance) if (s.maybe.has(f)) flow.fail(`Variable ${f.name} might already have been assigned`);
+    return { ...s, da: s.da === "all" ? "all" : new Set([...s.da, ...instance]), maybe: new Set([...s.maybe, ...instance]) };
+  };
+  const walk = (fields: FieldDecl[]): Flow => {
+    const flow = new Flow({ check: true, tracked: new Set(fields), outer: new Set() });
+    flow.w.constructed = constructed(flow);
+    return flow;
+  };
 
   const statics = blank(true);
   requireAssigned(runInitializers(walk(statics), ALIVE, true), statics);
 
-  const instance = blank(false);
-  const afterInitializers = runInitializers(walk(instance), ALIVE, false);
   const constructors = decl.methods.filter(m => m.name === "<init>");
-  if (constructors.length === 0) requireAssigned(afterInitializers, instance);
+  if (constructors.length === 0) requireAssigned(runInitializers(walk(instance), ALIVE, false), instance);
   for (const m of decl.methods) {
     if (m.isAbstract && m.name !== "<init>") continue;
     if (m.name !== "<init>") {
       checkBody(walk([]), m, ALIVE);
       continue;
     }
-    const callsThis = m.body[0]?.kind === "exprStmt" && m.body[0].expr.kind === "ctorCall" && !m.body[0].expr.isSuper;
     const flow = walk(instance);
-    const entry: State = callsThis ? { alive: true, da: new Set(instance), maybe: new Set(instance) } : afterInitializers;
-    requireAssigned(checkBody(flow, m, entry), instance);
+    const explicit = m.body.some(st => st.kind === "exprStmt" && st.expr.kind === "ctorCall");
+    // Without an explicit constructor invocation, the body starts with `super()`.
+    flow.prologue = explicit;
+    requireAssigned(checkBody(flow, m, ALIVE, explicit ? undefined : s => flow.w.constructed!(s, true)), instance);
   }
 }
 
 /** A method or constructor body from `entry`: the state where it ends, normally or by a return. */
-function checkBody(flow: Flow, m: MethodDecl, entry: State): State {
+function checkBody(flow: Flow, m: MethodDecl, entry: State, start?: (s: State) => State): State {
   let s = entry;
   for (const p of m.params) s = flow.declareAssigned(s, symOf.get(p));
+  if (start) s = start(s);
   const end = flow.stmts(m.body, s);
   return joinAll([end, ...flow.exits.map(x => x.state)]);
 }
