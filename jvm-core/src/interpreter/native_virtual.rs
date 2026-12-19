@@ -1231,16 +1231,16 @@ impl super::Vm {
                 }));
                 Some(JValue::Ref(Some(cloned)))
             }
-            ("java/io/ProcessPipeInputStream", "read0") if _descriptor == "()I" => {
+            ("jdk/internal/io/ProcessPipeInputStream", "read0") if _descriptor == "()I" => {
                 // A reader that finds no byte waits on this stream, which
                 // write_stdin and close_stdin notify.
                 self.system_stdin = Some(Rc::clone(this));
                 Some(JValue::Int(self.stdin_read_byte()))
             }
-            ("java/io/ProcessPipeInputStream", "available0") if _descriptor == "()I" => {
+            ("jdk/internal/io/ProcessPipeInputStream", "available0") if _descriptor == "()I" => {
                 Some(JValue::Int(self.stdin_available()))
             }
-            ("java/io/ProcessPipeInputStream", "close0") if _descriptor == "()V" => {
+            ("jdk/internal/io/ProcessPipeInputStream", "close0") if _descriptor == "()V" => {
                 self.close_stdin();
                 Some(JValue::Void)
             }

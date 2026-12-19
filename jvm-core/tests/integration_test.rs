@@ -841,6 +841,13 @@ fn class_initialization_follows_jvms_5_5() {
 }
 
 #[test]
+fn static_fields_take_their_constant_values_before_clinit() {
+    let result = run_jar_test("ConstantValueTest", "run", "()Ljava/lang/String;");
+    // Same output as JDK 25 on the host.
+    assert_eq!(result, "42,1099511627776,NaN,-0.0,\u{e9}t\u{e9},x,true,42");
+}
+
+#[test]
 fn clinit_failure_after_static_read_during_init_throws_ncdfe() {
     // A getstatic that ran while <clinit> was in progress must not remember
     // the owner as initialized once that <clinit> fails.
@@ -1214,6 +1221,43 @@ fn compact_source_file() {
         "()Ljava/lang/String;",
     );
     assert_eq!(result, "ok");
+}
+
+/// A compact source file's main is an instance method of its implicit class,
+/// and main(String[]) is chosen over main() (JEP 512).
+#[test]
+fn instance_main_of_compact_source_file() {
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("failed to load test JAR");
+    vm.invoke_main_threaded("InstanceMainTest").expect("run main");
+    let seen = vm
+        .invoke_static_threaded("InstanceMainTest", "run", "()Ljava/lang/String;", vec![])
+        .expect("read what main saw");
+    assert_eq!(jvalue_to_string(&seen), "instance main, 0 arguments");
+}
+
+/// An instance main needs a constructor without parameters that the class itself declares.
+#[test]
+fn instance_main_without_own_constructor() {
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("failed to load test JAR");
+    let err = vm.invoke_main_threaded("InstanceMainNoCtorTest").expect_err("no constructor to run main with");
+    assert!(err.contains("non-private constructor with no parameters"), "{err}");
+}
+
+/// A private main is not a candidate (JLS 12.1.4).
+#[test]
+fn private_main_is_not_selected() {
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("failed to load test JAR");
+    vm.invoke_main_threaded("PrivateMainTest").expect("run main");
+    let seen = vm
+        .invoke_static_threaded("PrivateMainTest", "run", "()Ljava/lang/String;", vec![])
+        .expect("read what main saw");
+    assert_eq!(jvalue_to_string(&seen), "main()");
 }
 
 // ---------------------------------------------------------------------------

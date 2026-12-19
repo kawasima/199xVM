@@ -28,4 +28,6 @@ package java.security;
 import java.io.Serializable;
 
 public final class CodeSigner implements Serializable {
+    private CodeSigner() {
+    }
 }

@@ -44,7 +44,6 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Stream;
-import java.util.stream.StreamImpl;
 import sun.nio.cs.ArrayDecoder;
 import sun.nio.cs.ArrayEncoder;
 import sun.nio.cs.ISO_8859_1;
@@ -730,13 +729,14 @@ public final class String implements CharSequence, Comparable<String>, Serializa
         return sb.toString();
     }
 
-    public String replace(CharSequence target, CharSequence replacement) {
-        return replace(target.toString(), replacement.toString());
-    }
-
-    public String replace(String target, String replacement) {
-        if (target == null || replacement == null) throw new NullPointerException();
-        if (target.length() == 0) return this;
+    public String replace(CharSequence targetSeq, CharSequence replacementSeq) {
+        String target = targetSeq.toString();
+        String replacement = replacementSeq.toString();
+        if (target.length() == 0) {
+            StringBuilder sb = new StringBuilder(replacement);
+            for (int i = 0; i < length(); i++) sb.append(charAt(i)).append(replacement);
+            return sb.toString();
+        }
         StringBuilder sb = new StringBuilder();
         int from = 0;
         int at;
@@ -942,8 +942,8 @@ public final class String implements CharSequence, Comparable<String>, Serializa
                 start = i + 1;
             }
         }
-        if (start <= n) out.add(substring(start, n));
-        return new StreamImpl<>(out);
+        if (start < n) out.add(substring(start, n));
+        return out.stream();
     }
 
     public static String format(String format, Object... args) {

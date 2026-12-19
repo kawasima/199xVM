@@ -43,7 +43,7 @@ import java.util.function.DoubleUnaryOperator;
 import java.util.function.ObjDoubleConsumer;
 import java.util.function.Supplier;
 
-public class DoubleStreamImpl implements DoubleStream {
+class DoubleStreamImpl implements DoubleStream {
     private double[] elements;
     private final Spliterator.OfDouble lazySpliterator;
     private boolean parallel;

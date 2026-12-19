@@ -326,11 +326,12 @@ public final class StringBuilder implements CharSequence, Appendable {
                                                 index, codePointOffset);
     }
 
-    public StringBuilder repeat(char c, int count) {
-        if (count < 0) throw new IllegalArgumentException("count < 0");
-        ensureCapacity(this.count + count);
+    public StringBuilder repeat(int codePoint, int count) {
+        if (count < 0) throw new IllegalArgumentException("count is negative: " + count);
+        char[] chars = Character.toChars(codePoint);
+        ensureCapacity(this.count + chars.length * count);
         for (int i = 0; i < count; i++) {
-            value[this.count++] = c;
+            for (char c : chars) value[this.count++] = c;
         }
         return this;
     }

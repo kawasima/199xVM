@@ -23,7 +23,10 @@
  * questions.
  */
 
-package java.io;
+package jdk.internal.io;
+
+import java.io.IOException;
+import java.io.InputStream;
 
 /**
  * Host-backed stdin pipe used by the launcher API.

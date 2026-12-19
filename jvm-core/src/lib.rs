@@ -51,6 +51,20 @@ pub fn run_static(
     run_static_native(shim_bundle, class_bundle, main_class, method_name, descriptor)
 }
 
+/// Load a bundle of application classes and run the program whose main
+/// class is `main_class`, as the java launcher does: its `main`, static or
+/// an instance method, with or without a `String[]` parameter.
+///
+/// Returns "void" when `main` returns, or an error message prefixed with
+/// `"ERROR: "`.
+#[wasm_bindgen]
+pub fn run_main(shim_bundle: &[u8], class_bundle: &[u8], main_class: &str) -> String {
+    #[cfg(feature = "console_error_panic_hook")]
+    console_error_panic_hook::set_once();
+
+    run_main_native(shim_bundle, class_bundle, main_class)
+}
+
 /// Load a shim bundle + application JARs and invoke a static method.
 ///
 /// * `shim_bundle` — the JDK shim, a JAR of the classes and resources of
@@ -111,6 +125,22 @@ pub fn run_static_native(
     }
     load_bundle(&mut vm, class_bundle);
     invoke_and_collect(&mut vm, main_class, method_name, descriptor)
+}
+
+/// Load classes from a bundle and run the program of `main_class`.
+/// Same logic as `run_main` but without `wasm_bindgen`.
+pub fn run_main_native(shim_bundle: &[u8], class_bundle: &[u8], main_class: &str) -> String {
+    let mut vm = Vm::new();
+    if let Err(e) = vm.load_boot_jar(shim_bundle) {
+        return format!("ERROR: shim bundle: {e}");
+    }
+    load_bundle(&mut vm, class_bundle);
+    let out = match vm.invoke_main_threaded(main_class) {
+        Ok(result) => jvalue_to_string(&result),
+        Err(e) => format!("ERROR: {e}"),
+    };
+    vm.flush_printstreams();
+    out
 }
 
 /// Load a shim bundle + application JARs and invoke a static method.

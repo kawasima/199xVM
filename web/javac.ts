@@ -17,6 +17,7 @@ export type {
 } from "./javac/ast.js";
 
 export { parseAll } from "./javac/parser.js";
-export { compile, generateClassFile, setMethodRegistry } from "./javac/compiler.js";
+export { bindUnit } from "./javac/bind.js";
+export { compile, compileToClassFiles, setMethodRegistry } from "./javac/compiler.js";
 export { resetMethodRegistry, setKnownClassOwners, setClassInfo, getKnownClassNames, getKnownClassesByPackage, getMethodsForClass, hasKnownMethodOwnerPrefix } from "./javac/method-registry.js";
 export { disassemble } from "./javac/disasm.js";

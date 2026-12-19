@@ -43,7 +43,26 @@ public final class Byte extends Number implements Comparable<Byte> {
     public static final Class<Byte> TYPE = Class.getPrimitiveClass("byte");
     private final byte value;
     public Byte(byte value) { this.value = value; }
-    public static Byte valueOf(byte b) { return new Byte(b); }
+    private static final class ByteCache {
+        private ByteCache() {}
+
+        static final Byte[] cache;
+
+        static {
+            int size = -(-128) + 127 + 1;
+            Byte[] c = new Byte[size];
+            byte value = (byte)-128;
+            for(int i = 0; i < size; i++) {
+                c[i] = new Byte(value++);
+            }
+            cache = c;
+        }
+    }
+
+    public static Byte valueOf(byte b) {
+        final int offset = 128;
+        return ByteCache.cache[(int)b + offset];
+    }
     @Override public int intValue() { return value; }
     @Override public long longValue() { return value; }
     @Override public float floatValue() { return value; }

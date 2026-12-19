@@ -45,7 +45,7 @@ import java.util.function.IntUnaryOperator;
 import java.util.function.ObjIntConsumer;
 import java.util.function.Supplier;
 
-public class IntStreamImpl implements IntStream {
+class IntStreamImpl implements IntStream {
     private int[] elements;
     private final Spliterator.OfInt lazySpliterator;
     private boolean parallel;

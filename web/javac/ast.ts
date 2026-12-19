@@ -1,4 +1,11 @@
-export type Type = "int" | "long" | "short" | "byte" | "char" | "float" | "double" | "boolean" | "void" | "String" | ClassType | { array: Type };
+/** `"null"` is the type of the null literal (JLS 4.1); no declaration has it. */
+export type Type = "int" | "long" | "short" | "byte" | "char" | "float" | "double" | "boolean" | "void" | "String" | "null" | ClassType | ArrayType;
+
+export interface ArrayType {
+  array: Type;
+}
+
+export type NonEmptyArray<T> = [T, ...T[]];
 
 /**
  * A class or interface type. `className` is always the erasure (JLS 4.6), so
@@ -9,8 +16,10 @@ export interface ClassType {
   className: string;
   /** Type arguments of a parameterized type (JLS 4.5); empty for a diamond `<>`. */
   typeArgs?: TypeArg[];
-  /** Name of a type variable (JLS 4.4); `className` is then the erasure of its bound. */
-  typeVar?: string;
+  /** A type variable: the type parameter that declares it (JLS 4.4); `className` is then the erasure of its bound. */
+  typeVar?: TypeParam;
+  /** The types of an intersection type (JLS 4.9); `className` is then the erasure of the first (JLS 4.6). */
+  bounds?: ClassType[];
 }
 
 /** A type argument: a reference type or a wildcard (JLS 4.5.1). */
@@ -28,12 +37,23 @@ export interface TypeParam {
 }
 
 export interface ClassDecl {
+  /** Binary name (JLS 13.1): `Outer$Inner`, `Outer$1Local`, `Outer$1`. */
   name: string;
-  kind?: "class" | "interface" | "enum" | "annotation";
+  /** The name as written; empty for an anonymous class. */
+  simpleName: string;
+  kind: "class" | "interface" | "enum" | "record" | "annotation";
+  /** Binary name of the class whose body declares this one. */
+  outer?: string;
+  /** Without an enclosing instance (JLS 8.1.3): top level, static, or declared in a static context. */
+  isStatic?: boolean;
+  /** Declared in a block, or by a class instance creation (JLS 14.3, 15.9.5). */
+  isLocal?: boolean;
+  access?: "public" | "protected" | "private";
   superClass: string;
   interfaces?: string[];
-  isRecord?: boolean;
   recordComponents?: ParamDecl[];
+  /** A record class whose last component is of variable arity (JLS 8.10.1). */
+  isVarargs?: boolean;
   isFinal?: boolean;
   isAbstract?: boolean;
   isSealed?: boolean;
@@ -46,22 +66,37 @@ export interface ClassDecl {
   interfaceTypes?: ClassType[];
   fields: FieldDecl[];
   methods: MethodDecl[];
+  /** Field initializers and initializer blocks, static and instance, in source order (JLS 12.4.2, 12.5). */
+  initializers: (FieldDecl | InitializerBlock)[];
   nestedClasses: ClassDecl[];
   importMap: Map<string, string>; // simpleName -> internal JVM name
   packageImports: string[]; // package names for import-on-demand (e.g. "java/util")
-  staticWildcardImports: string[]; // owner class internal names for import static T.*
+  staticImports: StaticImport[];
   isImplicit?: boolean; // true for implicitly declared classes (compact source files)
+}
+
+/** `import static owner.name;`, or without a name `import static owner.*;` (JLS 7.5.3–4). */
+export interface StaticImport {
+  owner: string;
+  name?: string;
+}
+
+export interface InitializerBlock {
+  isStatic: boolean;
+  body: Stmt[];
 }
 
 export interface FieldDecl {
   name: string;
   type: Type;
   isStatic: boolean;
+  isPublic?: boolean;
   isPrivate?: boolean;
   isProtected?: boolean;
   isFinal?: boolean;
   isVolatile?: boolean;
   isTransient?: boolean;
+  isSynthetic?: boolean;
   isEnumConstant?: boolean;
   initializer?: Expr;
 }
@@ -72,12 +107,17 @@ export interface MethodDecl {
   params: ParamDecl[];
   body: Stmt[];
   isStatic: boolean;
+  isPublic?: boolean;
   isPrivate?: boolean;
   isProtected?: boolean;
   isFinal?: boolean;
   isAbstract?: boolean;
   isSynchronized?: boolean;
-  throwsTypes?: string[];
+  isSynthetic?: boolean;
+  /** The last parameter is a variable arity parameter (JLS 8.4.1). */
+  isVarargs?: boolean;
+  /** The types of the throws clause, which may be type variables (JLS 8.4.6). */
+  throwsTypes?: ClassType[];
   isCompactConstructor?: boolean;
   typeParams?: TypeParam[];
 }
@@ -85,50 +125,71 @@ export interface MethodDecl {
 export interface ParamDecl {
   name: string;
   type: Type;
+  isFinal?: boolean;
 }
+
+/** A pattern (JLS 14.30.1). A type pattern without a type is `var`; without a name it is the type of a plain `instanceof`. */
+export type Pattern =
+  | { kind: "type"; type?: Type; name?: string; isFinal?: boolean }
+  | { kind: "record"; type: ClassType; components: Pattern[] };
 
 export type SwitchLabel =
   | { kind: "default" }
   | { kind: "null" }
-  | { kind: "bool"; value: boolean }
-  | { kind: "int"; value: number }
-  | { kind: "string"; value: string }
-  | { kind: "typePattern"; typeName: string; bindVar: string }
-  | { kind: "recordPattern"; typeName: string; bindVars: string[] };
+  /** A constant expression, or the name of an enum constant (JLS 14.11.1). */
+  | { kind: "constant"; expr: Expr }
+  | { kind: "pattern"; pattern: Pattern };
 
 export interface SwitchCase {
   labels: SwitchLabel[];
   guard?: Expr;
   expr?: Expr;
   stmts?: Stmt[];
+  /** A switch labeled statement group (`case L:`), which falls through into the next one (JLS 14.11.1). */
+  isGroup?: boolean;
 }
 
+export interface CatchClause {
+  /** The alternatives of a multi-catch (JLS 14.20). */
+  types: string[];
+  varName: string;
+  body: Stmt[];
+}
+
+export type VarDecl = { kind: "varDecl"; name: string; type?: Type; init?: Expr; isFinal?: boolean };
+
 export type Stmt =
-  /** `isVar`: declared with `var`, so the type is the initializer's (JLS 14.4.1). */
-  | { kind: "varDecl"; name: string; type: Type; init?: Expr; isVar?: boolean }
-  | { kind: "assign"; target: Expr; value: Expr }
-  | { kind: "compoundAssign"; target: Expr; op: string; value: Expr }
+  /** Without a type the variable is declared with `var`, and has the initializer's type (JLS 14.4.1). */
+  | VarDecl
+  | { kind: "localClass"; decl: ClassDecl }
   | { kind: "exprStmt"; expr: Expr }
   | { kind: "return"; value?: Expr }
   | { kind: "yield"; value: Expr }
   | { kind: "if"; cond: Expr; then: Stmt[]; else_?: Stmt[] }
   | { kind: "while"; cond: Expr; body: Stmt[] }
-  | { kind: "for"; init?: Stmt; cond?: Expr; update?: Stmt; body: Stmt[] }
+  | { kind: "for"; init: Stmt[]; cond?: Expr; update: Expr[]; body: Stmt[] }
   | { kind: "switch"; selector: Expr; cases: SwitchCase[] }
   | { kind: "doWhile"; cond: Expr; body: Stmt[] }
-  | { kind: "forEach"; varName: string; varType: Type; iterable: Expr; body: Stmt[]; isVar?: boolean }
+  | { kind: "forEach"; varName: string; varType?: Type; isFinal?: boolean; iterable: Expr; body: Stmt[] }
   | { kind: "assert"; cond: Expr; message?: Expr }
   | { kind: "synchronized"; monitor: Expr; body: Stmt[] }
   | { kind: "throw"; expr: Expr }
-  | { kind: "tryCatch"; tryBody: Stmt[]; catches: { exType: string; varName: string; body: Stmt[] }[]; finallyBody?: Stmt[] }
+  /** A resource is a declaration or a variable (JLS 14.20.3). */
+  | { kind: "tryCatch"; resources: (VarDecl | Expr)[]; tryBody: Stmt[]; catches: CatchClause[]; finallyBody?: Stmt[] }
   | { kind: "break"; label?: string }
   | { kind: "continue"; label?: string }
   | { kind: "labeled"; label: string; stmt: Stmt }
   | { kind: "block"; stmts: Stmt[] };
 
+export interface LambdaParam {
+  name: string;
+  /** Absent for an implicitly typed parameter. */
+  type?: Type;
+}
+
 export type Expr =
   | { kind: "intLit"; value: number }
-  | { kind: "longLit"; value: number }
+  | { kind: "longLit"; value: bigint }
   | { kind: "floatLit"; value: number }
   | { kind: "doubleLit"; value: number }
   | { kind: "charLit"; value: number }
@@ -136,24 +197,32 @@ export type Expr =
   | { kind: "boolLit"; value: boolean }
   | { kind: "nullLit" }
   | { kind: "ident"; name: string }
-  | { kind: "this" }
+  /** `this`, or `Outer.this` (JLS 15.8.4). */
+  | { kind: "this"; qualifier?: string }
+  /** `super` or `T.super` before `.` or `::` (JLS 15.11.2, 15.12.1, 15.13). */
+  | { kind: "super"; qualifier?: string }
+  /** A type as the qualifier of `::` (JLS 15.13). */
+  | { kind: "typeRef"; type: Type }
   | { kind: "binary"; op: string; left: Expr; right: Expr }
   | { kind: "unary"; op: string; operand: Expr }
-  | { kind: "call"; object?: Expr; method: string; args: Expr[] }
-  | { kind: "staticCall"; className: string; method: string; args: Expr[] }
+  /**
+   * `target = value`, or with `op` the compound `target op= value` (JLS 15.26).
+   * `++x` is `x += 1`, and `x++` the same with `postfix`, whose value is the old one (JLS 15.14.2).
+   */
+  | { kind: "assign"; target: Expr; op?: string; value: Expr; postfix?: boolean }
+  | { kind: "call"; object?: Expr; method: string; args: Expr[]; typeArgs?: TypeArg[] }
+  /** `this(...)`, `super(...)` or `outer.super(...)` (JLS 8.8.7.1). */
+  | { kind: "ctorCall"; isSuper: boolean; outer?: Expr; args: Expr[] }
   | { kind: "fieldAccess"; object: Expr; field: string }
-  | { kind: "newExpr"; className: string; args: Expr[]; typeArgs?: TypeArg[] }
+  /** `new C(...)`, `outer.new C(...)`, or with `body` an anonymous class (JLS 15.9). */
+  | { kind: "newExpr"; className: string; args: Expr[]; typeArgs?: TypeArg[]; outer?: Expr; body?: ClassDecl }
   | { kind: "cast"; type: Type; expr: Expr }
-  | { kind: "postIncrement"; operand: Expr; op: "++" | "--" }
-  | { kind: "preIncrement"; operand: Expr; op: "++" | "--" }
-  | { kind: "instanceof"; expr: Expr; checkType: string; bindVar?: string; recordBindVars?: string[] }
-  | { kind: "staticField"; className: string; field: string }
+  | { kind: "instanceof"; expr: Expr; pattern: Pattern }
   | { kind: "arrayAccess"; array: Expr; index: Expr }
-  | { kind: "arrayLit"; elemType: Type; elements: Expr[] }
-  | { kind: "newArray"; elemType: Type; size: Expr }
-  | { kind: "superCall"; args: Expr[] }
+  | { kind: "newArray"; type: ArrayType; dims: NonEmptyArray<Expr> }
+  | { kind: "arrayInit"; type: ArrayType; elements: Expr[] }
   | { kind: "ternary"; cond: Expr; thenExpr: Expr; elseExpr: Expr }
   | { kind: "switchExpr"; selector: Expr; cases: SwitchCase[] }
-  | { kind: "lambda"; params: string[]; bodyExpr?: Expr; bodyStmts?: Stmt[] }
-  | { kind: "methodRef"; target: Expr; method: string; isConstructor: boolean }
-  | { kind: "classLit"; className: string };
+  | { kind: "lambda"; params: LambdaParam[]; bodyExpr?: Expr; bodyStmts?: Stmt[] }
+  | { kind: "methodRef"; target: Expr; method: string; isConstructor: boolean; typeArgs?: TypeArg[] }
+  | { kind: "classLit"; type: Type };
