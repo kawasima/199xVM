@@ -29,7 +29,12 @@ import java.io.Serializable;
 import java.io.UnsupportedEncodingException;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.CoderResult;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.IllegalCharsetNameException;
 import java.nio.charset.UnsupportedCharsetException;
 import java.util.ArrayList;
@@ -40,6 +45,8 @@ import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import java.util.stream.StreamImpl;
+import sun.nio.cs.ArrayDecoder;
+import sun.nio.cs.ArrayEncoder;
 import sun.nio.cs.ISO_8859_1;
 import sun.nio.cs.US_ASCII;
 import sun.nio.cs.UTF_8;
@@ -258,9 +265,11 @@ public final class String implements CharSequence, Comparable<String>, Serializa
 
     // ---- Coding with a charset ----
     // UTF-8, ISO-8859-1 and US-ASCII have String's own coders, as in JDK 25.
-    // Every other charset codes with its own decoder or encoder through
-    // Charset.decode and Charset.encode, which replace malformed input and
-    // unmappable characters as String does.
+    // Every other charset codes as JDK 25's String does it: a new decoder or
+    // encoder that replaces malformed input and unmappable characters, into
+    // an array sized from its maximum per byte or char, through the charset's
+    // ArrayDecoder or ArrayEncoder when it has one. The JDK's paths that
+    // produce LATIN1 strings have no counterpart: a String here holds UTF-16.
 
     private static final char REPL = '\ufffd';
 
@@ -285,10 +294,42 @@ public final class String implements CharSequence, Comparable<String>, Serializa
         } else if (length == 0) {
             return new char[0];
         }
-        CharBuffer cb = cs.decode(ByteBuffer.wrap(bytes, offset, length));
-        char[] dst = new char[cb.remaining()];
-        cb.get(dst);
-        return dst;
+        CharsetDecoder cd = cs.newDecoder();
+        int en = scale(length, cd.maxCharsPerByte());
+        cd.onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        char[] ca = new char[en];
+        int caLen;
+        if (cd instanceof ArrayDecoder ad) {
+            caLen = ad.decode(bytes, offset, length, ca);
+        } else {
+            try {
+                caLen = decodeWithDecoder(cd, ca, bytes, offset, length);
+            } catch (CharacterCodingException x) {
+                // Substitution is enabled, so this shouldn't happen
+                throw new Error(x);
+            }
+        }
+        return caLen == en ? ca : Arrays.copyOf(ca, caLen);
+    }
+
+    private static int decodeWithDecoder(CharsetDecoder cd, char[] dst, byte[] src, int offset, int length)
+                                            throws CharacterCodingException {
+        ByteBuffer bb = ByteBuffer.wrap(src, offset, length);
+        CharBuffer cb = CharBuffer.wrap(dst, 0, dst.length);
+        CoderResult cr = cd.decode(bb, cb, true);
+        if (!cr.isUnderflow())
+            cr.throwException();
+        cr = cd.flush(cb);
+        if (!cr.isUnderflow())
+            cr.throwException();
+        return cb.position();
+    }
+
+    private static int scale(int len, float expansionFactor) {
+        // We need to perform double, not float, arithmetic; otherwise
+        // we lose low order bits when len is larger than 2**24.
+        return (int)(len * (double)expansionFactor);
     }
 
     private static byte[] encode(Charset cs, char[] val) {
@@ -298,13 +339,40 @@ public final class String implements CharSequence, Comparable<String>, Serializa
             return encodeSingleByte(val, 0xff);
         } else if (cs == US_ASCII.INSTANCE) {
             return encodeSingleByte(val, 0x7f);
-        } else if (val.length == 0) {
-            return new byte[0];
         }
-        ByteBuffer bb = cs.encode(CharBuffer.wrap(val));
-        byte[] dst = new byte[bb.remaining()];
-        bb.get(dst);
-        return dst;
+        return encodeWithEncoder(cs, val);
+    }
+
+    private static byte[] encodeWithEncoder(Charset cs, char[] val) {
+        CharsetEncoder ce = cs.newEncoder();
+        int len = val.length;
+        int en = scale(len, ce.maxBytesPerChar());
+        byte[] ba = new byte[en];
+        if (len == 0) {
+            return ba;
+        }
+        // fastpath with ArrayEncoder implies `doReplace`.
+        if (ce instanceof ArrayEncoder ae) {
+            int blen = ae.encode(val, 0, len, ba);
+            if (blen != -1) {
+                return blen == en ? ba : Arrays.copyOf(ba, blen);
+            }
+        }
+        ce.onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        ByteBuffer bb = ByteBuffer.wrap(ba);
+        CharBuffer cb = CharBuffer.wrap(val, 0, len);
+        try {
+            CoderResult cr = ce.encode(cb, bb, true);
+            if (!cr.isUnderflow())
+                cr.throwException();
+            cr = ce.flush(bb);
+            if (!cr.isUnderflow())
+                cr.throwException();
+        } catch (CharacterCodingException x) {
+            throw new Error(x);
+        }
+        return bb.position() == en ? ba : Arrays.copyOf(ba, bb.position());
     }
 
     // encodeASCII and encode8859_1: a character above max, or a surrogate
