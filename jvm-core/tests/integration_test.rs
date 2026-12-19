@@ -977,6 +977,13 @@ fn a_class_that_is_its_own_supertype_fails_with_class_circularity_error() {
 
 // Expected values from JDK 25.
 #[test]
+fn null_passes_type_checks_without_resolving_the_class() {
+    let result = run_jar_test("NullTypeCheckTest", "run", "()Ljava/lang/String;");
+    assert_eq!(result, "false,null;java.lang.NoClassDefFoundError: phase11/Gone;false,null;");
+}
+
+// Expected values from JDK 25.
+#[test]
 fn a_field_that_hides_another_is_its_own() {
     let result = run_jar_test("HiddenFieldTest", "run", "()Ljava/lang/String;");
     assert_eq!(result, "11,2,base,derived,base,derived,base2,derived;1:a 2:b 3:c 4:d [k][1]true");
@@ -1816,7 +1823,6 @@ fn string_builder_code_points_pair_surrogates() {
 
 // Expected values from JDK 25.
 #[test]
-#[ignore = "needs java.nio.ByteBuffer in the shim"]
 fn normalizer_composes_and_decomposes() {
     let result = run_jar_test("NormalizerTest", "run", "()Ljava/lang/String;");
     assert_eq!(

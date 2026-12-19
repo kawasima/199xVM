@@ -845,16 +845,18 @@ impl Vm {
                 }
 
                 // ---- instanceof / checkcast ----
+                // A null passes checkcast and is no instance, without the
+                // class being resolved, as HotSpot does: resolution happens
+                // at the first execution that tests an object.
                 0xc0 => { // checkcast — per JVMS §6.5.checkcast
                     let idx = read_u16(code, &mut frame.pc);
-                    let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
                     // Peek at top of stack (don't pop — value stays if check passes).
                     let obj = frame.stack.last()
                         .ok_or_else(|| "checkcast: empty stack".to_owned())?
                         .as_ref()
                         .cloned();
-                    // null passes checkcast
                     if let Some(r) = obj {
+                        let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
                         if !self.object_is_instance_of(&r, target_class_id) {
                             let target_class = self.class_record(target_class_id)
                                 .map(|record| record.internal_name.clone())
@@ -869,11 +871,13 @@ impl Vm {
                 }
                 0xc1 => { // instanceof
                     let idx = read_u16(code, &mut frame.pc);
-                    let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
                     let obj = frame.stack.pop().unwrap();
                     let is_instance = match obj.as_ref() {
                         None => false,
-                        Some(r) => self.object_is_instance_of(r, target_class_id),
+                        Some(r) => {
+                            let target_class_id = self.resolve_symbolic_class(caller_class_id, cp, idx)?;
+                            self.object_is_instance_of(r, target_class_id)
+                        }
                     };
                     frame.stack.push(JValue::Int(is_instance as i32));
                 }
