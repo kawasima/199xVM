@@ -59,8 +59,14 @@ public class VerifyClasses {
             ClassFile.ConstantPoolSharingOption.NEW_POOL);
         Map<String, String> results = new TreeMap<>();
         for (String name : classes.keySet()) {
+            byte[] original = classes.get(name);
             try {
-                byte[] original = classes.get(name);
+                ClassFile.of().parse(original);
+            } catch (Throwable e) {
+                results.put(name, "FAIL malformed class file: " + e);
+                continue;
+            }
+            try {
                 ClassFileVersion version = ClassFileVersion.of((original[6] & 0xff) << 8 | (original[7] & 0xff), 0);
                 byte[] asVersion50 = original.clone();
                 asVersion50[6] = 0;
@@ -152,6 +158,10 @@ public class VerifyClasses {
      * <li>its MethodParameters attribute has a parameter for each of the
      *     descriptor's, with flags and names JVMS 4.7.24 allows.
      * </ul>
+     * A failure names the rule it breaks first ({@code broken}): malformed,
+     * scope, arity, reference type, erasure, declared parameters,
+     * MethodParameters count, parameter flags, parameter names or
+     * EnclosingMethod; one that names none is a failure of the verifier.
      * A class is looked up only to count its type parameters, so a missing
      * class named elsewhere is no error, as it is none in a descriptor. A
      * declaration whose check needs a class missing from the JDK is
@@ -191,7 +201,7 @@ public class VerifyClasses {
             Map.Entry<Signature.TypeParam, Scope> lookup(String name) {
                 for (Scope s = this; s != null; s = s.enclosing)
                     for (var p : s.declared) if (p.identifier().equals(name)) return Map.entry(p, s);
-                throw new AssertionError("type variable " + name + " is not in scope");
+                throw broken("scope", "type variable " + name + " is not in scope");
             }
         }
 
@@ -200,18 +210,18 @@ public class VerifyClasses {
             try {
                 model = model(className.replace('.', '/'));
             } catch (Throwable e) {
-                return "FAIL " + className + ": " + e;
+                return "FAIL " + className + ": malformed class file: " + e;
             }
             String c = model.thisClass().asInternalName();
             List<Map.Entry<String, Runnable>> declarations = new ArrayList<>();
             declarations.add(Map.entry(c, () -> model.findAttribute(Attributes.signature()).ifPresent(a -> {
-                ClassSignature cs = ClassSignature.parseFrom(a.signature().stringValue());
+                ClassSignature cs = parsed(ClassSignature::parseFrom, a.signature().stringValue());
                 Scope scope = classScope(c);
                 typeParameters(cs.typeParameters(), scope);
                 walk(cs.superclassSignature(), scope);
                 cs.superinterfaceSignatures().forEach(i -> walk(i, scope));
-                same("superclass", erase(cs.superclassSignature(), scope), "L" + model.superclass().map(e -> e.asInternalName()).orElse("") + ";");
-                same("superinterfaces", cs.superinterfaceSignatures().stream().map(i -> erase(i, scope)).toList(),
+                same("erasure", "superclass", erase(cs.superclassSignature(), scope), "L" + model.superclass().map(e -> e.asInternalName()).orElse("") + ";");
+                same("erasure", "superinterfaces", cs.superinterfaceSignatures().stream().map(i -> erase(i, scope)).toList(),
                     model.interfaces().stream().map(i -> "L" + i.asInternalName() + ";").toList());
             })));
             for (FieldModel f : model.fields())
@@ -237,8 +247,10 @@ public class VerifyClasses {
                     String result = missing(classes, e.className, e.getCause());
                     if (result.startsWith("FAIL")) return "FAIL " + d.getKey() + ": " + result.substring(5);
                     if (skip == null) skip = "SKIP " + d.getKey() + ": " + result.substring(5);
+                } catch (AssertionError e) {
+                    return "FAIL " + d.getKey() + ": " + e.getMessage();
                 } catch (Throwable e) {
-                    return "FAIL " + d.getKey() + ": " + e;
+                    return "FAIL " + d.getKey() + ": no rule, " + e;
                 }
             }
             return skip == null ? "OK" : skip;
@@ -247,11 +259,11 @@ public class VerifyClasses {
         /** A field or record component of class `c` with descriptor `descriptor`. */
         private void field(String c, AttributedElement e, String descriptor) {
             e.findAttribute(Attributes.signature()).ifPresent(a -> {
-                Signature sig = Signature.parseFrom(a.signature().stringValue());
-                if (!(sig instanceof Signature.RefTypeSig)) throw new AssertionError("type " + sig.signatureString() + " is no reference type");
+                Signature sig = parsed(Signature::parseFrom, a.signature().stringValue());
+                if (!(sig instanceof Signature.RefTypeSig)) throw broken("reference type", "type " + sig.signatureString() + " is no reference type");
                 Scope scope = classScope(c);
                 walk(sig, scope);
-                same("type", erase(sig, scope), descriptor);
+                same("erasure", "type", erase(sig, scope), descriptor);
             });
         }
 
@@ -261,25 +273,25 @@ public class VerifyClasses {
             List<String> params = type.parameterList().stream().map(java.lang.constant.ClassDesc::descriptorString).toList();
             var parameters = m.findAttribute(Attributes.methodParameters()).map(a -> a.parameters()).orElse(null);
             if (parameters != null) {
-                same("MethodParameters count", parameters.size(), params.size());
+                same("MethodParameters count", "parameters", parameters.size(), params.size());
                 for (var p : parameters) {
-                    if ((p.flagsMask() & ~(0x0010 | 0x1000 | 0x8000)) != 0) throw new AssertionError("parameter flags 0x" + Integer.toHexString(p.flagsMask()));
+                    if ((p.flagsMask() & ~(0x0010 | 0x1000 | 0x8000)) != 0) throw broken("parameter flags", "0x" + Integer.toHexString(p.flagsMask()));
                     p.name().map(n -> n.stringValue()).filter(n -> n.isEmpty() || n.chars().anyMatch(ch -> ".;[/".indexOf(ch) >= 0))
-                        .ifPresent(n -> { throw new AssertionError("parameter name \"" + n + "\""); });
+                        .ifPresent(n -> { throw broken("parameter names", "\"" + n + "\""); });
                 }
             }
             m.findAttribute(Attributes.signature()).ifPresent(a -> {
-                MethodSignature ms = MethodSignature.parseFrom(a.signature().stringValue());
+                MethodSignature ms = parsed(MethodSignature::parseFrom, a.signature().stringValue());
                 Scope scope = new Scope(ms.typeParameters(), classScope(c));
                 typeParameters(ms.typeParameters(), scope);
                 ms.arguments().forEach(x -> walk(x, scope));
                 walk(ms.result(), scope);
                 ms.throwableSignatures().forEach(x -> walk(x, scope));
-                same("return type", erase(ms.result(), scope), type.returnType().descriptorString());
+                same("erasure", "return type", erase(ms.result(), scope), type.returnType().descriptorString());
                 List<String> args = ms.arguments().stream().map(x -> erase(x, scope)).toList();
-                same("parameters", args, m.methodName().equalsString("<init>") ? declaredParameters(model, params, parameters, args.size()) : params);
+                same("erasure", "parameters", args, m.methodName().equalsString("<init>") ? declaredParameters(model, params, parameters, args.size()) : params);
                 if (!ms.throwableSignatures().isEmpty()) {
-                    same("thrown types", ms.throwableSignatures().stream().map(x -> erase(x, scope)).toList(),
+                    same("erasure", "thrown types", ms.throwableSignatures().stream().map(x -> erase(x, scope)).toList(),
                         m.findAttribute(Attributes.exceptions()).map(e -> e.exceptions().stream().map(x -> "L" + x.asInternalName() + ";").toList()).orElse(List.of()));
                 }
             });
@@ -312,12 +324,12 @@ public class VerifyClasses {
                 : (local ? marked : member) ? 1 : 0;
             int after = params.size() - before - count;
             if (after < 0 || after > 0 && !local)
-                throw new AssertionError(count + " parameters are not those declared of " + params + ", " + before + " added before them");
+                throw broken("declared parameters", count + " parameters are not those declared of " + params + ", " + before + " added before them");
             if (flags != null) {
                 for (int i = 0; i < params.size(); i++) {
                     int mask = flags.get(i).flagsMask();
                     boolean marks = i < before ? (mask & (0x1000 | 0x8000)) != 0 : i >= before + count ? (mask & 0x1000) != 0 : (mask & 0x1000) == 0;
-                    if (!marks) throw new AssertionError("parameter " + i + " of " + params + " is marked 0x" + Integer.toHexString(mask)
+                    if (!marks) throw broken("parameter flags", "parameter " + i + " of " + params + " is marked 0x" + Integer.toHexString(mask)
                         + (i < before ? ", which the compiler adds before those declared" : i >= before + count ? ", which the compiler adds after those declared" : ", which is declared"));
                 }
             }
@@ -343,9 +355,9 @@ public class VerifyClasses {
                 if (name.isPresent() && desc.isPresent()) {
                     MethodModel around = model(outer).methods().stream()
                         .filter(x -> x.methodName().equals(name.get()) && x.methodType().equals(desc.get())).findFirst()
-                        .orElseThrow(() -> new AssertionError("EnclosingMethod names no method of " + outer));
+                        .orElseThrow(() -> broken("EnclosingMethod", "names no method of " + outer));
                     var sig = around.findAttribute(Attributes.signature());
-                    if (sig.isPresent()) enclosing = new Scope(MethodSignature.parseFrom(sig.get().signature().stringValue()).typeParameters(), enclosing);
+                    if (sig.isPresent()) enclosing = new Scope(parsed(MethodSignature::parseFrom, sig.get().signature().stringValue()).typeParameters(), enclosing);
                 }
             } else {
                 var outer = model.findAttribute(Attributes.innerClasses()).stream().flatMap(a -> a.classes().stream())
@@ -353,7 +365,7 @@ public class VerifyClasses {
                 if (outer.isPresent()) enclosing = classScope(outer.get().outerClass().get().asInternalName());
             }
             var sig = model.findAttribute(Attributes.signature());
-            Scope scope = new Scope(sig.map(a -> ClassSignature.parseFrom(a.signature().stringValue()).typeParameters()).orElse(List.of()), enclosing);
+            Scope scope = new Scope(sig.map(a -> parsed(ClassSignature::parseFrom, a.signature().stringValue()).typeParameters()).orElse(List.of()), enclosing);
             classScopes.put(c, scope);
             return scope;
         }
@@ -370,7 +382,7 @@ public class VerifyClasses {
             switch (sig) {
                 case Signature.ClassTypeSig t -> {
                     t.outerType().ifPresent(o -> walk(o, scope));
-                    if (!t.typeArgs().isEmpty()) same("type arguments of " + binaryName(t), t.typeArgs().size(), typeParameterCount(binaryName(t)));
+                    if (!t.typeArgs().isEmpty()) same("arity", "type arguments of " + binaryName(t), t.typeArgs().size(), typeParameterCount(binaryName(t)));
                     for (var a : t.typeArgs()) if (a instanceof Signature.TypeArg.Bounded b) walk(b.boundType(), scope);
                 }
                 case Signature.ArrayTypeSig a -> walk(a.componentSignature(), scope);
@@ -402,7 +414,7 @@ public class VerifyClasses {
         private int typeParameterCount(String c) {
             ClassModel model = model(c);
             if (model != null)
-                return model.findAttribute(Attributes.signature()).map(a -> ClassSignature.parseFrom(a.signature().stringValue()).typeParameters().size()).orElse(0);
+                return model.findAttribute(Attributes.signature()).map(a -> parsed(ClassSignature::parseFrom, a.signature().stringValue()).typeParameters().size()).orElse(0);
             try {
                 return Class.forName(c.replace('/', '.'), false, loader).getTypeParameters().length;
             } catch (ClassNotFoundException | LinkageError e) {
@@ -410,8 +422,27 @@ public class VerifyClasses {
             }
         }
 
-        private static void same(String what, Object actual, Object expected) {
-            if (!actual.equals(expected)) throw new AssertionError(what + " " + actual + " where the class file has " + expected);
+        /** Check, by rule `rule`, that `actual` is `expected`, what the class file gives of `what`. */
+        private static void same(String rule, String what, Object actual, Object expected) {
+            if (!actual.equals(expected)) throw broken(rule, what + " " + actual + " where the class file has " + expected);
+        }
+
+        /**
+         * A failure of rule `rule`, which the result names first: a check
+         * of the verifier is known to find what it is to find only when the
+         * result says which rule found it.
+         */
+        static AssertionError broken(String rule, String detail) {
+            return new AssertionError(rule + ": " + detail);
+        }
+
+        /** `text` parsed by `parse`, or a failure of rule "malformed" (JVMS 4.7.9.1). */
+        private static <T> T parsed(java.util.function.Function<String, T> parse, String text) {
+            try {
+                return parse.apply(text);
+            } catch (IllegalArgumentException e) {
+                throw broken("malformed", text + ": " + e.getMessage());
+            }
         }
     }
 
