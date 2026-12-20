@@ -36,6 +36,8 @@ const ASSIGN_OPS: Partial<Record<TokenKind, string | undefined>> = {
 interface Enclosing {
   decl: ClassDecl;
   staticContext: boolean;
+  /** The simple names of the member types its body declares so far (JLS 8.5, 9.5). */
+  memberTypes: Set<string>;
 }
 
 /** Where a type is declared: in a compilation unit, as a member of a class or interface, or in a block (JLS 7.6, 8.5, 9.5, 14.3). */
@@ -450,6 +452,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     return nameClasses([decl]);
   }
   const results: ClassDecl[] = [];
+  /** The simple names of the top-level types of the unit so far (JLS 7.6). */
+  const topLevelTypes = new Set<string>();
   while (!at(TokenKind.EOF)) {
     if (match(TokenKind.Semi)) continue;
     const mods = parseModifiers();
@@ -562,11 +566,14 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     const enclosingType = enclosing.find(e => e.decl.simpleName === simpleName);
     if (enclosingType) throw new Error(`${KIND_WORD[kind]} ${simpleName} has the name of the ${KIND_WORD[enclosingType.decl.kind]} it is declared in`);
     if (context.kind === "topLevel") {
-      if (results.some(d => d.simpleName === simpleName)) throw new Error(`duplicate class: ${packageName ? `${packageName.replace(/\//g, ".")}.` : ""}${simpleName}`);
+      if (topLevelTypes.has(simpleName)) throw new Error(`duplicate class: ${packageName ? `${packageName.replace(/\//g, ".")}.` : ""}${simpleName}`);
+      topLevelTypes.add(simpleName);
     } else if (context.kind === "member") {
-      const owner = context.owner.decl;
-      const other = owner.nestedClasses.find(d => !d.isLocal && d.simpleName === simpleName);
-      if (other) throw new Error(`${KIND_WORD[kind]} ${simpleName} is already defined in ${KIND_WORD[owner.kind]} ${owner.simpleName}`);
+      const owner = context.owner;
+      if (owner.memberTypes.has(simpleName)) {
+        throw new Error(`${KIND_WORD[kind]} ${simpleName} is already defined in ${KIND_WORD[owner.decl.kind]} ${owner.decl.simpleName}`);
+      }
+      owner.memberTypes.add(simpleName);
     }
   }
 
@@ -585,9 +592,9 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       const simpleName = ident();
       checkTypeName(kind, simpleName, context);
       const decl = newClassDecl(simpleName, kind, {
-        ...properties.access ? { access: properties.access } : {},
-        ...properties.isStatic ? { isStatic: true } : {},
-        ...properties.hasEnclosingInstance ? { hasEnclosingInstance: true } : {},
+        access: properties.access,
+        isStatic: properties.isStatic || undefined,
+        hasEnclosingInstance: properties.hasEnclosingInstance || undefined,
         isLocal: context.kind === "local" || undefined,
         isFinal: mods.has("final") || undefined,
         isAbstract: mods.has("abstract") || undefined,
@@ -659,7 +666,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
 
   /** Members up to `end` (JLS 8.1.6, 8.9.2, 9.1.4). */
   function parseClassBodyMembers(decl: ClassDecl, end: TokenKind): void {
-    enclosing.push({ decl, staticContext: false });
+    enclosing.push({ decl, staticContext: false, memberTypes: new Set() });
     try {
       if (decl.kind === "enum") parseEnumConstants(decl);
       while (!at(end) && !at(TokenKind.EOF)) {
@@ -1494,10 +1501,13 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
  * lowest number after the binary name of the class it is in that no class of
  * the unit has (javac's Check.localClassName), and its members theirs by
  * it. A name the source determines is so never taken by a local or
- * anonymous class declared before it.
+ * anonymous class declared before it. A name once taken stays taken, so
+ * the search for the next local or anonymous class of one simple name in
+ * one class starts after the number the last one took.
  */
 function nameClasses(tops: ClassDecl[]): ClassDecl[] {
   const taken = new Set<string>();
+  const nextNumber = new Map<string, number>();
   const name = (decl: ClassDecl, binaryName: string, outer?: ClassDecl): void => {
     decl.name = binaryName;
     if (outer) decl.outer = outer.name;
@@ -1521,8 +1531,10 @@ function nameClasses(tops: ClassDecl[]): ClassDecl[] {
   const locals = (decl: ClassDecl): void => {
     for (const n of decl.nestedClasses) {
       if (n.isLocal) {
-        let k = 1;
+        const key = `${decl.name} ${n.simpleName}`;
+        let k = nextNumber.get(key) ?? 1;
         while (taken.has(`${decl.name}$${k}${n.simpleName}`)) k++;
+        nextNumber.set(key, k + 1);
         name(n, `${decl.name}$${k}${n.simpleName}`, decl);
         members(n);
       }

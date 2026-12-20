@@ -51,18 +51,24 @@ const EXCLUSIVE: readonly (readonly [Modifier, Modifier, readonly ModifierSite[]
   ["static", "default", ["interfaceMethod"]], ["private", "default", ["interfaceMethod"]],
 ];
 
+/** The pairs of `EXCLUSIVE` for each site, found once: every parameter and local variable is checked. */
+const EXCLUSIVE_AT = {} as Record<ModifierSite, (typeof EXCLUSIVE)[number][]>;
+for (const site of Object.keys(ALLOWED) as ModifierSite[]) {
+  EXCLUSIVE_AT[site] = EXCLUSIVE.filter(([, , sites]) => sites.length === 0 || sites.includes(site));
+}
+
 /**
  * Reject the modifiers of `mods` that a declaration of `site` may not have,
  * or that its context forbids (`forbidden`), and the pairs it may not have both of.
  */
 export function checkModifiers(mods: ReadonlySet<Modifier>, site: ModifierSite, forbidden: readonly Modifier[] = []): void {
+  if (mods.size === 0) return;
   const allowed = ALLOWED[site];
   for (const m of mods) {
     if (!allowed.includes(m) || forbidden.includes(m)) throw new Error(`modifier ${m} not allowed here`);
   }
-  for (const [a, b, sites] of EXCLUSIVE) {
-    if (mods.has(a) && mods.has(b) && (sites.length === 0 || sites.includes(site))) {
-      throw new Error(`illegal combination of modifiers: ${a} and ${b}`);
-    }
+  if (mods.size === 1) return;
+  for (const [a, b] of EXCLUSIVE_AT[site]) {
+    if (mods.has(a) && mods.has(b)) throw new Error(`illegal combination of modifiers: ${a} and ${b}`);
   }
 }
