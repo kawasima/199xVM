@@ -29,7 +29,7 @@ export interface ClassMeta {
   /** A local or anonymous class, which its InnerClasses entry gives no class that declares it (JVMS 4.7.6). */
   isLocal?: true;
   /** The member classes the class declares, by simple name, as the InnerClasses entries naming it their outer class give them. */
-  memberTypes?: Record<string, string>;
+  memberTypes?: Map<string, string>;
 }
 
 export interface FieldMeta {
@@ -131,7 +131,7 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
   /** Read an attribute table, keeping the Signature, ConstantValue, Exceptions, PermittedSubclasses and InnerClasses attributes. */
   type Attributes = {
     signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[];
-    memberFlags?: number; outer?: string; declaredIn?: string; isLocal?: true; memberTypes?: Record<string, string>;
+    memberFlags?: number; outer?: string; declaredIn?: string; isLocal?: true; memberTypes?: Map<string, string>;
   };
   function readAttributes(): Attributes {
     const attrs: Attributes = {};
@@ -164,7 +164,7 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
               if (!(flags & 0x0008)) attrs.outer = attrs.declaredIn;
             }
           } else if (outer !== 0 && innerName !== 0 && resolveClass(outer) === thisClassName) {
-            (attrs.memberTypes ??= {})[cp[innerName] ?? ""] = inner;
+            (attrs.memberTypes ??= new Map()).set(cp[innerName] ?? "", inner);
           }
         }
       } else skip(len);
@@ -309,12 +309,12 @@ function parseOneDescriptor(desc: string, start: number): [Type, number] {
 // ---------------------------------------------------------------------------
 
 /** Build a class → {interface flag, supertypes, fields} map from loaded class metadata. */
-export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassInfo> {
-  const result: Record<string, KnownClassInfo> = {};
+export function buildClassInfo(classes: ClassMeta[]): Map<string, KnownClassInfo> {
+  const result = new Map<string, KnownClassInfo>();
   for (const cls of classes) {
-    const fields: KnownClassInfo["fields"] = {};
+    const fields: KnownClassInfo["fields"] = new Map();
     for (const f of cls.fields) {
-      fields[f.name] = {
+      fields.set(f.name, {
         descriptor: f.descriptor,
         isStatic: (f.accessFlags & 0x0008) !== 0,
         ...(f.accessFlags & 0x0001 ? { isPublic: true } : {}),
@@ -324,9 +324,9 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
         ...(f.signature ? { signature: f.signature } : {}),
         ...(f.constant !== undefined ? { constant: f.constant } : {}),
         ...(f.accessFlags & 0x4000 ? { isEnumConstant: true } : {}),
-      };
+      });
     }
-    result[cls.name] = {
+    result.set(cls.name, {
       isInterface: (cls.accessFlags & 0x0200) !== 0,
       ...(cls.accessFlags & 0x0001 ? { isPublic: true } : {}),
       ...(cls.accessFlags & 0x0002 ? { isPrivate: true } : {}),
@@ -342,7 +342,7 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
       ...(cls.declaredIn ? { declaredIn: cls.declaredIn } : {}),
       ...(cls.isLocal ? { isLocal: true } : {}),
       ...(cls.memberTypes ? { memberTypes: cls.memberTypes } : {}),
-    };
+    });
   }
   return result;
 }

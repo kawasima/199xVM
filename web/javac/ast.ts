@@ -11,9 +11,11 @@ export type NonEmptyArray<T> = [T, ...T[]];
  * A class or interface type. `className` is always the erasure (JLS 4.6), so
  * descriptors can be built from it without looking at the generic parts.
  *
- * A type the parser reads names its class as the source writes it, in
- * `written`, and means the class that name has in the scope it is written in
- * (JLS 6.5.5); the binder resolves it into a type without `written`. Any
+ * A type the parser reads names its class or type variable as the source
+ * writes it, in `written`, and means what that name has in the scope it is
+ * written in (JLS 6.5.5): the binder resolves it into a type without
+ * `written`, a class or a type variable by one lookup, so that each
+ * declaration of the name shadows the others as the language says (JLS 6.4.1). Any
  * other type, one the binder gives or one the compiler makes, names its
  * class by `className` alone, which no declaration of the source can hide.
  * So a name is resolved once, and a binary name is never taken for one the
@@ -140,8 +142,8 @@ export interface ClassDecl {
   imports: ImportDecl[];
   /** Simple name → binary name, of the types single-type-imported (JLS 7.5.1). */
   importMap: Map<string, string>;
-  /** The packages, as "java/util", and types, by binary name, whose members are imported on demand (JLS 7.5.2). */
-  packageImports: string[];
+  /** The packages and the types whose member types are imported on demand, java.lang's first (JLS 7.3, 7.5.2). */
+  onDemandImports: ImportedFrom[];
   staticImports: StaticImport[];
   isImplicit?: boolean; // true for implicitly declared classes (compact source files)
 }
@@ -152,6 +154,9 @@ export interface ImportDecl {
   isStatic: boolean;
   onDemand: boolean;
 }
+
+/** What an import on demand imports the types of: a package, as "java/util", or a class, by binary name (JLS 7.5.2). */
+export type ImportedFrom = { package: string } | { cls: string };
 
 /** `import static owner.name;`, or without a name `import static owner.*;` (JLS 7.5.3–4); `owner` is a binary name. */
 export interface StaticImport {

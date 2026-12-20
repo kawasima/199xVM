@@ -44,7 +44,7 @@ let _shimBundleBytes: Uint8Array | null = null;
 
 // Minimal Raoh method registry for tests that reference Raoh classes.
 // In production these are built dynamically from loaded JARs via buildMethodRegistry().
-const RAOH_TEST_CLASS_INFO: Record<string, KnownClassInfo> = Object.fromEntries(
+const RAOH_TEST_CLASS_INFO = new Map<string, KnownClassInfo>(
   ([
     ["net/unit8/raoh/builtin/StringDecoder", "net/unit8/raoh/Decoder"],
     ["net/unit8/raoh/builtin/IntDecoder", "net/unit8/raoh/Decoder"],
@@ -54,7 +54,7 @@ const RAOH_TEST_CLASS_INFO: Record<string, KnownClassInfo> = Object.fromEntries(
     ["net/unit8/raoh/Err", "net/unit8/raoh/Result"],
   ] as const).map(([cls, iface]) => [
     cls,
-    { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [iface], fields: {} },
+    { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [iface], fields: new Map() },
   ]),
 );
 
@@ -1658,7 +1658,10 @@ describe("Code generator", () => {
   });
 
   test("named import resolves class reference", () => {
-    const bytes = compile(`
+    const restore = addKnownClasses(RAOH_TEST_REGISTRY, RAOH_TEST_CLASS_INFO, []);
+    let bytes: Uint8Array;
+    try {
+      bytes = compile(`
       import net.unit8.raoh.Ok;
       import net.unit8.raoh.Err;
       public class ImportTest {
@@ -1673,6 +1676,7 @@ describe("Code generator", () => {
         public static Object getValue() { return null; }
       }
     `);
+    } finally { restore(); }
     assertValidClassFile(bytes);
     const text = new TextDecoder().decode(bytes);
     assert.ok(text.includes("net/unit8/raoh/Ok"), "Ok class in constant pool");
@@ -4387,7 +4391,7 @@ public class DecoderInvokeTest {
       "pkg/a/Dup.foo()": { owner: "pkg/a/Dup", returnType: { className: "java/lang/String" }, paramTypes: [], isStatic: true },
       "pkg/b/Dup.foo()": { owner: "pkg/b/Dup", returnType: { className: "java/lang/String" }, paramTypes: [], isStatic: true },
     };
-    const restore = addKnownClasses(ambigRegistry, {}, []);
+    const restore = addKnownClasses(ambigRegistry, new Map(), []);
     try {
       assert.throws(() => compile(`
         import pkg.a.*;
@@ -6570,11 +6574,11 @@ describe("Type variables of class file signatures in scope, and wildcard bounds 
   //     public static <T> T first(Supplier<T> s) { return s.get(); }
   // }
   const metas = [
-    {"name":"p/N","accessFlags":33,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"k","descriptor":"Ljava/lang/Object;","accessFlags":1,"signature":"TK;"}],"methods":[{"name":"<init>","descriptor":"(Ljava/lang/Object;)V","accessFlags":1,"signature":"(TK;)V"},{"name":"first","descriptor":"(Ljava/util/function/Supplier;)Ljava/lang/Object;","accessFlags":9,"signature":"<T:Ljava/lang/Object;>(Ljava/util/function/Supplier<TT;>;)TT;"}],"signature":"<K:Ljava/lang/Object;>Ljava/lang/Object;","memberTypes":{"In":"p/N$In","G":"p/N$G","Sh":"p/N$Sh","M":"p/N$M"}},
+    {"name":"p/N","accessFlags":33,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"k","descriptor":"Ljava/lang/Object;","accessFlags":1,"signature":"TK;"}],"methods":[{"name":"<init>","descriptor":"(Ljava/lang/Object;)V","accessFlags":1,"signature":"(TK;)V"},{"name":"first","descriptor":"(Ljava/util/function/Supplier;)Ljava/lang/Object;","accessFlags":9,"signature":"<T:Ljava/lang/Object;>(Ljava/util/function/Supplier<TT;>;)TT;"}],"signature":"<K:Ljava/lang/Object;>Ljava/lang/Object;","memberTypes":new Map([["In","p/N$In"],["G","p/N$G"],["Sh","p/N$Sh"],["M","p/N$M"]])},
     {"name":"p/N$In","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Supplier"],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1},{"name":"get","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"Ljava/lang/Object;Ljava/util/function/Supplier<TK;>;","outer":"p/N","declaredIn":"p/N"},
     {"name":"p/N$G","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"x","descriptor":"Ljava/lang/Object;","accessFlags":1,"signature":"TX;"}],"methods":[{"name":"<init>","descriptor":"(Lp/N;Ljava/lang/Object;)V","accessFlags":1,"signature":"(TX;)V"},{"name":"up","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"<X:TK;>Ljava/lang/Object;","outer":"p/N","declaredIn":"p/N"},
     {"name":"p/N$Sh","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Supplier"],"fields":[{"name":"mine","descriptor":"Ljava/lang/Object;","accessFlags":0,"signature":"TK;"}],"methods":[{"name":"<init>","descriptor":"(Lp/N;Ljava/lang/Object;)V","accessFlags":1,"signature":"(TK;)V"},{"name":"get","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"<K:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/function/Supplier<TK;>;","outer":"p/N","declaredIn":"p/N"},
-    {"name":"p/N$M","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1}],"signature":"<V:Ljava/lang/Object;>Ljava/lang/Object;","outer":"p/N","declaredIn":"p/N","memberTypes":{"Deep":"p/N$M$Deep"}},
+    {"name":"p/N$M","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1}],"signature":"<V:Ljava/lang/Object;>Ljava/lang/Object;","outer":"p/N","declaredIn":"p/N","memberTypes":new Map([["Deep","p/N$M$Deep"]])},
     {"name":"p/N$M$Deep","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Function"],"fields":[{"name":"this$1","descriptor":"Lp/N$M;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N$M;)V","accessFlags":1},{"name":"apply","descriptor":"(Ljava/lang/Object;)Ljava/lang/Object;","accessFlags":1,"signature":"(TV;)TK;"}],"signature":"Ljava/lang/Object;Ljava/util/function/Function<TV;TK;>;","outer":"p/N$M","declaredIn":"p/N$M"},
   ] as ReturnType<typeof parseClassMeta>[];
   test("an inner class of a class file read while another class of its outer class's name was known reads its signatures again once that class is gone", () => {
@@ -6766,7 +6770,7 @@ describe("Type declarations at top level, as members and in blocks (JLS 7.6, 8.1
   });
 });
 
-describe("Type names the source writes, and binary names (JLS 6.4.1, 6.5.5, 6.7, 7.5, 13.1)", () => {
+describe("Type names the source writes: classes, type variables, imports, and binary names (JLS 6.4.1, 6.5.2, 6.5.5, 6.7, 7.5, 13.1)", () => {
   // The class each program's T.f creates, as javac 25 compiles it: a name means the declaration in scope,
   // in a package or not, and the classes the compiler names for its own code are those whatever the source declares.
   const created: [string, string, string][] = [
@@ -6774,6 +6778,13 @@ describe("Type names the source writes, and binary names (JLS 6.4.1, 6.5.5, 6.7,
     ["a member class hides a top-level class of its name", "public class T { static class A {} static Object f() { return new A(); } } class A {}", "T$A"],
     ["a local class in a package hides a top-level class of its name", "package p; public class T { static Object f() { class A {} return new A(); } } class A {}", "p/T$1A"],
     ["a single-type import of a member class of another class of the unit", "package p; import p.U.M; public class T { static Object f() { return new M(); } } class U { static class M {} }", "p/U$M"],
+    // A class and a type parameter of one name: the innermost declaration is meant, and a class's own member before its type parameter.
+    ["a member class hides the class's type parameter", "public class T<X> { class X {} Object f() { return new X(); } }", "T$X"],
+    ["a static member class hides the class's type parameter, in a static method", "public class T<X> { static class X {} static Object f() { return new X(); } }", "T$X"],
+    ["a local class hides the method's type parameter", "public class T { <X> Object f() { class X {} return new X(); } }", "T$1X"],
+    // A static member type a static import imports (JLS 7.5.3, 7.5.4).
+    ["a single-static-import of a member class", "package p; import static p.U.M; public class T { static Object f() { return new M(); } } class U { static class M {} }", "p/U$M"],
+    ["a static-import-on-demand of a member class", "package p; import static p.U.*; public class T { static Object f() { return new M(); } } class U { static class M {} }", "p/U$M"],
   ];
   for (const [name, source, cls] of created) {
     test(name, () => {
@@ -6789,6 +6800,13 @@ describe("Type names the source writes, and binary names (JLS 6.4.1, 6.5.5, 6.7,
     ["try-with-resources", "public class T { static void f(AutoCloseable c) throws Exception { try (c) {} } } class java {}"],
   ];
   for (const [name, source] of compiled) test(`${name}, with a class named java`, () => { compile(source); });
+  test("a member class that hides the class's type parameter is the type of a method's parameter and result", () => {
+    const t = compileToClassFiles("public class T<X> { class X {} X f(X x) { return x; } }").find(c => c.name === "T")!;
+    assert.equal(parseClassMeta(t.bytes).methods.find(m => m.name === "f")?.descriptor, "(LT$X;)LT$X;");
+  });
+  test("an import of the same class twice, and an unused import of a package this compiler has no classes of", () => {
+    compile("import java.util.List; import java.util.List; import foo.bar.Baz; import foo.bar.*; public class T { List<String> l; }");
+  });
   // A binary name is no name of the source, as javac 25 rejects it.
   const rejected: [string, string][] = [
     ["of a local class", "public class T { static void f() { class L {} } static Object g() { return new T$1L(); } }"],
@@ -6796,24 +6814,85 @@ describe("Type names the source writes, and binary names (JLS 6.4.1, 6.5.5, 6.7,
     ["of a member class, qualified by its package", "package p; public class T { static class M {} static Object g() { return new p.T$M(); } }"],
     ["of a member class of a class file", "public class T { static Object g(java.util.Map$Entry<String, String> e) { return e; } }"],
     ["of a member class of a class file, imported", "import java.util.Map$Entry; public class T { }"],
+    // A local class is a class of the unit by its binary name before its block is bound, though no scope has it yet.
+    ["of a local class, imported", "package p; import p.T$1L; public class T { static void f() { class L {} } }"],
+    ["of a member class of a local class, imported", "package p; import p.T$1L$M; public class T { static void f() { class L { static class M {} } } }"],
+    ["of a local class, imported on demand", "package p; import p.T$1L.*; public class T { static void f() { class L { static class M {} } } }"],
   ];
   for (const [name, source] of rejected) {
     test(`rejects the binary name ${name}`, () => { assert.throws(() => compile(source), /Cannot find symbol: class/); });
   }
+  // What javac 25 rejects as well.
+  const wrong: [string, string, RegExp][] = [
+    ["an inherited member class, where the class's type parameter of its name is meant", "public class T { static class S { static class X {} } static class U<X> extends S { Object f() { return new X(); } } }", /unexpected type: required class, found type parameter X/],
+    ["a type variable as a catch type", "public class T { <X extends Exception> void f() { try { } catch (X e) { } } }", /unexpected type: required class, found type parameter X/],
+    ["a type variable's class literal", "public class T<X> { Object f() { return X.class; } }", /cannot select from a type variable/],
+    ["a member class in a type parameter's bound, where it is not in scope", "public class T<X extends M> { static class M {} }", /Cannot find symbol: class M/],
+    ["a single-type-import of a class named as a class of the unit", "import java.util.List; public class T {} class List {}", /List is already defined in this compilation unit/],
+    ["two single-type-imports of classes of one simple name", "package p; import p.A.M; import p.B.M; public class T {} class A { static class M {} } class B { static class M {} }", /a type with the same simple name M is already defined by the single-type-import of p.A.M/],
+    ["a single-static-import of no static member", "import static java.lang.Math.nope; public class T {}", /Cannot find symbol: static nope/],
+    ["a single-static-import of an inner class", "package p; import static p.T.In; public class T { class In {} }", /Cannot find symbol: static In/],
+    ["a class a single-type-import of a package this compiler has no classes of names", "import foo.bar.Baz; public class T { Baz b; }", /Cannot find symbol: class foo.bar.Baz/],
+    // A variable in scope is meant by a name before a package of its name (JLS 6.5.2).
+    ["a field named as a package, qualifying a name", "public class T { static int java = 42; static int f() { return java.lang.Integer.MAX_VALUE; } }", /int cannot be dereferenced/],
+    ["an inherited field named as a package, qualifying a name", "public class T { static class S { static int java = 1; } static class U extends S { int f() { return java.lang.Integer.MAX_VALUE; } } }", /int cannot be dereferenced/],
+  ];
+  for (const [name, source, expected] of wrong) test(`rejects ${name}`, () => { assert.throws(() => compile(source), expected); });
+  test("a member class or field of a class file named as a property of every JavaScript object", async () => {
+    await withLibrary(["package p; public class Lib { public static class __proto__ {} public static int constructor = 3; }"], () => {
+      compileSource("public class T { p.Lib.__proto__ f; static int g() { return p.Lib.constructor; } }");
+      assert.throws(() => compileSource("public class T { p.Lib.toString f; }"), /Cannot find symbol: class p.Lib.toString/);
+      assert.throws(() => compileSource("public class T { static Object g() { return p.Lib.hasOwnProperty; } }"), /Cannot find symbol: field p.Lib.hasOwnProperty/);
+    });
+  });
 });
 
-describe("Variables a member class of a local or anonymous class uses (JLS 8.1.3, 15.9.2)", () => {
+describe("Variables a class declared in a body uses, and the classes that create or extend it pass on (JLS 8.1.3, 8.8.7.1, 15.9.2, 15.13.3)", () => {
   // What T.run() returns on HotSpot, as javac 25 compiles it: the variable reaches the member class through each class it is declared in.
   const used: [string, string, string][] = [
     ["a member class of a local class", "public class T { public static String run() { int v = 7; class L { class M { int g() { return v; } } int h() { return new M().g(); } } return \"\" + new L().h(); } }", "7"],
     ["a member class of an anonymous class", "public class T { public static String run() { int v = 6; Object o = new Object() { class M { int g() { return v; } } public String toString() { return \"\" + new M().g(); } }; return \"\" + o; } }", "6"],
     ["a member class of a member class of a local class", "public class T { public static String run() { int v = 4; class L { class M { class N { int g() { return v; } } } } return \"\" + new L().new M().new N().g(); } }", "4"],
     ["a member class of a local class created outside it", "public class T { public static String run() { int v = 3; String w = \"w\"; class L { class M { String g() { return w + v; } } } return new L().new M().g(); } }", "w3"],
+    // A class that creates or extends a class that captures a variable captures it too, to pass it on.
+    ["a local class that creates another", "public class T { public static String run() { int v = 5; class L { int g() { return v; } } class M { int h() { return new L().g(); } } return \"\" + new M().h(); } }", "5"],
+    ["a local class that extends another", "public class T { public static String run() { int v = 6; class L { int g() { return v; } } class M extends L {} return \"\" + new M().g(); } }", "6"],
+    ["a local class that extends one that extends another", "public class T { public static String run() { int a = 1, b = 2; class L { int g() { return a; } } class M extends L { int h() { return b + g(); } } class N extends M {} return \"\" + new N().h(); } }", "3"],
+    ["an anonymous class that extends a local class", "public class T { public static String run() { int v = 7; class L { int g() { return v; } } return \"\" + new L() {}.g(); } }", "7"],
+    ["a lambda that creates a local class", "public class T { public static String run() { int v = 8; class L { int g() { return v; } } java.util.function.IntSupplier s = () -> new L().g(); return \"\" + s.getAsInt(); } }", "8"],
+    ["a constructor reference to a local class", "public class T { public static String run() { int v = 9; class L { int g() { return v; } } java.util.function.Supplier<L> s = L::new; return \"\" + s.get().g(); } }", "9"],
+    ["a local class that creates itself before it uses the variable", "public class T { public static String run() { int v = 11; class L { L make() { return new L(); } int g() { return v; } } return \"\" + new L().make().g(); } }", "11"],
+    ["a member class that creates its local class before that uses the variable", "public class T { public static String run() { int v = 12; class L { class N { L mk() { return new L(); } } int g() { return v; } } return \"\" + new L().new N().mk().g(); } }", "12"],
   ];
   for (const [name, source, result] of used) test(name, () => { expectOnHotSpot(source, "T", result); });
   test("rejects a variable a static member class of a local class uses", () => {
     assert.throws(() => compile("public class T { static void f() { int v = 4; class L { record R() { int g() { return v; } } } } }"), /Non-static variable 'v' cannot be referenced from a static context/);
   });
+});
+
+describe("Class headers in any order, and cyclic inheritance (JLS 8.1.4, 9.1.3)", () => {
+  // What javac 25 compiles: a header names a member type a class declared later inherits.
+  const compiled: [string, string][] = [
+    ["a superclass's member class, inherited from a class declared later", "public class T extends B { static class D extends C {} } class B extends A {} class A { static class C {} }"],
+    ["a superinterface's member interface, inherited from an interface declared later", "public class T implements I { static class D implements J {} } interface I extends K {} interface K { interface J {} }"],
+    ["a member class the class inherits, in a type parameter's bound", "public class T<X extends T.F> extends G {} class G { static class F {} }"],
+    ["a member class the class inherits, in a type argument of its superclass", "public class T extends java.util.ArrayList<T.F> implements H {} interface H { class F {} }"],
+    ["a sealed class that permits a class declared later", "public class T {} sealed class S permits Y {} final class Y extends S {}"],
+  ];
+  for (const [name, source] of compiled) test(name, () => { compile(source); });
+  // A class depends on its supertypes and the classes their canonical names are qualified by; javac 25 names the class it finds first.
+  const cyclic: [string, string, string][] = [
+    ["two classes", "class A extends B {} class B extends A {} public class T {}", "A"],
+    ["a class and itself", "public class T extends T {}", "T"],
+    ["a class and its member class", "public class T extends T.M { static class M {} }", "T"],
+    ["a class and a class that extends its member class", "public class T extends Q { static class N {} } class Q extends T.N {}", "T"],
+    ["two member classes", "public class T { static class A extends B {} static class B extends A {} }", "T.A"],
+    ["two interfaces", "interface I extends J {} interface J extends I {} public class T {}", "I"],
+    ["a local class and itself", "public class T { void f() { class L extends L {} } }", "L"],
+  ];
+  for (const [name, source, cls] of cyclic) {
+    test(`rejects ${name} that depend on each other`, () => { assert.throws(() => compile(source), new RegExp(`cyclic inheritance involving ${cls}$`)); });
+  }
 });
 
 describe("Modifiers each declaration may have (JLS 8.1.1, 8.3.1, 8.4.3, 8.8.3, 8.9.2, 9.3, 9.4, 9.6.1, 14.4)", () => {
@@ -7109,7 +7188,7 @@ describe("Class files", () => {
     const source = `public class U { static int x() { return lib.Gone.m() + Integer.valueOf(1).intValue(); } }`;
     const restore = addKnownClasses(
       { "lib/Gone.m()": sig, "java/lang/Integer.intValue()": { ...sig, owner: "java/lang/Integer", isStatic: false, returnType: { className: "java/lang/String" } } },
-      { "lib/Gone": { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: {} } }, ["lib/Gone"]);
+      new Map([["lib/Gone", { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: new Map() }]]), ["lib/Gone"]);
     try {
       // lib.Gone.m() is known, and Integer.intValue() is the one added, which returns a String.
       assert.throws(() => compileSource(source), /cannot assign Ljava\/lang\/String; to I/);
@@ -7118,7 +7197,7 @@ describe("Class files", () => {
     compileSource(`public class U { static int x() { return Integer.valueOf(1).intValue(); } }`);
     // A class known by its name alone, given by an iterator, which gives it once.
     const empty = `public class U { static Object x() { lib.Empty e = null; return e; } }`;
-    const restoreEmpty = addKnownClasses({}, {}, (function* () { yield "lib/Empty"; })());
+    const restoreEmpty = addKnownClasses({}, new Map(), (function* () { yield "lib/Empty"; })());
     try {
       compileSource(empty);
     } finally { restoreEmpty(); }
@@ -7131,7 +7210,7 @@ describe("Class files", () => {
       owner: "lib/Forward", paramTypes: [{ className: "java/lang/Number" }], returnType: { className: "java/lang/Number" },
       isStatic: true, isPublic: true, signature: "<A:TB;B:Ljava/lang/Number;>(TA;)TA;",
     };
-    const restore = addKnownClasses({ "lib/Forward.id(Ljava/lang/Number;)": id }, { "lib/Forward": { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: {} } }, ["lib/Forward"]);
+    const restore = addKnownClasses({ "lib/Forward.id(Ljava/lang/Number;)": id }, new Map([["lib/Forward", { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: new Map() }]]), ["lib/Forward"]);
     try {
       compileSource(`public class UseForward { public static String run() { Integer x = lib.Forward.id(3); return "" + x; } }`);
       assert.throws(() => compileSource(`public class UseForward { public static String run() { String s = lib.Forward.id(3); return s; } }`));

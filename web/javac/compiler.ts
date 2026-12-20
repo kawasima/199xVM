@@ -2700,7 +2700,7 @@ function declaredField(ctx: CompileContext, cls: string, name: string): Resolved
     return f && { type: f.type, isStatic: f.isStatic, owner: cls, access: accessOf(f, decl.kind === "interface" || decl.kind === "annotation") };
   }
   const info = getKnownClassInfo(cls);
-  const f = info?.fields[name];
+  const f = info?.fields.get(name);
   return f && { type: knownFieldGeneric(cls, f) ?? descriptorToType(f.descriptor), isStatic: f.isStatic, owner: cls, access: accessOf(f, info!.isInterface) };
 }
 
@@ -2763,7 +2763,7 @@ function declaredFieldIn(ctx: CompileContext, owner: string, name: string): Reso
     }
     const info = getKnownClassInfo(cls);
     if (!info) return undefined;
-    const f = info.fields[name];
+    const f = info.fields.get(name);
     if (f) return { type: knownFieldGeneric(cls, f) ?? descriptorToType(f.descriptor), isStatic: f.isStatic, owner: cls, access: accessOf(f, info.isInterface) };
     for (const itf of info.interfaces) {
       const r = visit(itf);
@@ -2859,7 +2859,9 @@ function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: stri
   const ct = classTypeOf(objType);
   // A type variable's or intersection's fields are its notional class's (JLS 4.4, 4.9).
   const self = ct && (ct.bounds || ct.typeVar) ? ct : undefined;
-  const erased = toInternalClassName(ctx, objType) ?? ctx.className;
+  const erased = toInternalClassName(ctx, objType);
+  // A primitive value has no fields, nor null; an array has only `length` (JLS 10.7, 15.11.1).
+  if (erased === undefined) throw notDereferenced(objType, `field ${field}`);
   const resolved = requireField(ctx, self ?? erased, field, erased, self);
   // The field is a member of the captured type of the expression (JLS 15.11.1), and referred to through the type of
   // the notional class's that has it (JLS 13.1), as an invocation is (qualifyingType).
@@ -3140,7 +3142,7 @@ function assignableInPrologue(ctx: CompileContext, owner: string, name: string):
  */
 function checkFinalFieldAssignment(ctx: CompileContext, target: FieldTarget, simpleName: boolean): void {
   const decl = ctx.classDecls.get(target.field.owner)?.fields.find(f => f.name === target.name);
-  if (decl ? !decl.isFinal : !getKnownClassInfo(target.field.owner)?.fields[target.name]?.isFinal) return;
+  if (decl ? !decl.isFinal : !getKnownClassInfo(target.field.owner)?.fields.get(target.name)?.isFinal) return;
   const initializer = target.field.isStatic ? "<clinit>" : "<init>";
   const byName = simpleName || (!target.field.isStatic && target.receiver?.kind === "this" && !target.receiver.qualifier);
   if (!decl || decl.initializer || target.field.owner !== ctx.className || ctx.method.name !== initializer || !byName) {
@@ -3153,7 +3155,11 @@ function cannotResolveMethod(ctx: CompileContext, owner: string, method: string,
   return new Error(`Cannot find symbol: method ${owner.replace(/\//g, ".")}.${method}(${argTypes})`);
 }
 
-/** The field `name` of class `owner`, through an expression of class `qualifier`, if any (JLS 15.11.1); an error where it is not accessible (JLS 6.6). */
+/** A member `what` used on a value of type `type`, which is not of a class type (JLS 15.11.1, 15.12.1). */
+function notDereferenced(type: Type, what: string): Error {
+  return new Error(isRefType(type) && type !== "null" ? `Cannot find symbol: ${what}` : `${typeText(type)} cannot be dereferenced`);
+}
+
 /**
  * The field `name` of class `owner`, accessible where the code is (JLS
  * 6.6), through `qualifier`, the class of the expression it is accessed
@@ -4595,6 +4601,8 @@ function compileMethodRef(ctx: CompileContext, emitter: BytecodeEmitter, expr: E
   let call: Expr;
   const captures: LocalSym[] = [];
   if (form === "new") {
+    // The variables the class captures, which the lambda passes on to it.
+    captures.push(...capturesOf.get(expr) ?? []);
     call = isArrayType(type)
       ? { kind: "newArray", type, dims: [args[0]] }
       : { kind: "newExpr", className: classTypeOf(type)!.className, args, ...(classTypeOf(type)!.typeArgs ? { typeArgs: [] } : {}) };
@@ -4929,7 +4937,7 @@ function resolveCallIn(ctx: CompileContext, expr: Expr & { kind: "call" }): Call
     return { kind: "static", owner: typeName, method };
   }
   const type = inferType(ctx, object);
-  if (!isRefType(type) || type === "null") throw new Error(`${typeToDescriptor(type)} cannot be dereferenced`);
+  if (!isRefType(type) || type === "null") throw notDereferenced(type, `method ${expr.method}`);
   const array = arrayView(type);
   if (array && expr.method === "clone" && expr.args.length === 0) {
     // An array's clone is public and returns the array's type (JLS 10.7); a type variable's, whose bound is an
@@ -5162,7 +5170,7 @@ function enumConstantsOf(ctx: CompileContext, type: Type): string[] | undefined 
   if (decl) return decl.kind === "enum" ? decl.fields.filter(f => f.isEnumConstant).map(f => f.name) : undefined;
   const info = getKnownClassInfo(cls);
   if (info?.superClass !== "java/lang/Enum") return undefined;
-  return Object.keys(info.fields).filter(name => info.fields[name].isEnumConstant);
+  return [...info.fields].filter(([, f]) => f.isEnumConstant).map(([name]) => name);
 }
 
 /** The type a case constant must be assignable to for a switch on `selectorType` (JLS 14.11.1). */
@@ -6090,7 +6098,7 @@ function checkResource(ctx: CompileContext, decl: VarDecl, type: Type): void {
   const field = ref.kind === "ident" ? resolveName(ctx, ref.name, ref) : ref.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, ref.object, ref.field) : undefined;
   if (!field || "slot" in field) return;
   const declared = ctx.classDecls.get(field.field.owner)?.fields.find(f => f.name === field.name);
-  if (!(declared ? declared.isFinal : getKnownClassInfo(field.field.owner)?.fields[field.name]?.isFinal)) {
+  if (!(declared ? declared.isFinal : getKnownClassInfo(field.field.owner)?.fields.get(field.name)?.isFinal)) {
     throw new Error(`Field ${field.name} used as a try-with-resources resource must be final`);
   }
 }
