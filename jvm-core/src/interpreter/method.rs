@@ -559,4 +559,92 @@ mod tests {
         assert!(error.starts_with("java/lang/UnsupportedOperationException"), "{error}");
         assert!(matches!(vm.invoke_static("SelectCaller", "call", "()I", vec![]).unwrap(), JValue::Int(2)));
     }
+
+    /// RedefineBox, its constant pool changed by `change`.
+    fn redefine_box(change: impl FnOnce(&mut Vec<crate::class_file::ConstantPoolEntry>, &mut crate::class_file::ClassFile)) -> crate::class_file::ClassFile {
+        let mut class = parse(include_bytes!("../../../test-classes/RedefineBox.class")).unwrap();
+        let mut entries = class.constant_pool.entries.to_vec();
+        change(&mut entries, &mut class);
+        class.constant_pool.entries = Rc::new(entries);
+        class
+    }
+
+    fn utf8_index(entries: &[crate::class_file::ConstantPoolEntry], value: &str) -> u16 {
+        entries.iter().position(|e| matches!(e, crate::class_file::ConstantPoolEntry::Utf8(s) if s == value)).unwrap() as u16
+    }
+
+    fn box_vm() -> Vm {
+        let mut vm = Vm::new();
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
+        vm.load_class(redefine_box(|_, _| {})).unwrap();
+        vm
+    }
+
+    /// A redefinition may change no declaration: renaming the type variable
+    /// of `RedefineBox<T>` to `U` keeps every descriptor, but not what
+    /// reflection reads, such as the type parameters a `Class` caches.
+    #[test]
+    fn redefinition_keeps_the_generic_signatures() {
+        let mut vm = box_vm();
+        let renamed = redefine_box(|entries, _| {
+            for entry in entries.iter_mut() {
+                if let crate::class_file::ConstantPoolEntry::Utf8(s) = entry {
+                    if s.as_str() == "TT;" || s.starts_with("<T:") {
+                        *s = s.replace("TT;", "TU;").replace("<T:", "<U:");
+                    }
+                }
+            }
+        });
+        let error = vm.load_class(renamed).unwrap_err();
+        assert!(error.ends_with("class redefinition failed: attempted to change the attributes of a field"), "{error}");
+    }
+
+    /// Declarations are compared by what their constant pool indices refer
+    /// to, which a change to a method body may move.
+    #[test]
+    fn redefinition_compares_declarations_by_what_they_refer_to() {
+        use crate::class_file::{Attribute, ConstantPoolEntry};
+        let mut vm = box_vm();
+        // The field's Signature and the type of its annotation, at new indices.
+        let moved = |entries: &mut Vec<ConstantPoolEntry>, class: &mut crate::class_file::ClassFile| {
+            let (signature, annotation) = (utf8_index(entries, "TT;"), utf8_index(entries, "Ljava/lang/Deprecated;"));
+            entries.push(ConstantPoolEntry::Utf8("TT;".to_owned()));
+            entries.push(ConstantPoolEntry::Utf8("Ljava/lang/Deprecated;".to_owned()));
+            let (new_signature, new_annotation) = (entries.len() as u16 - 2, entries.len() as u16 - 1);
+            for attribute in &mut class.fields[0].attributes {
+                match attribute {
+                    Attribute::Signature { signature_index } if *signature_index == signature => *signature_index = new_signature,
+                    Attribute::Unknown { name, data } if name == "RuntimeVisibleAnnotations" => {
+                        assert_eq!(data[2..4], annotation.to_be_bytes());
+                        data[2..4].copy_from_slice(&new_annotation.to_be_bytes());
+                    }
+                    _ => {}
+                }
+            }
+        };
+        vm.load_class(redefine_box(moved)).unwrap();
+
+        // An annotation of another type is another declaration.
+        let other_annotation = |entries: &mut Vec<ConstantPoolEntry>, class: &mut crate::class_file::ClassFile| {
+            entries.push(ConstantPoolEntry::Utf8("Ljava/lang/FunctionalInterface;".to_owned()));
+            let index = entries.len() as u16 - 1;
+            for attribute in &mut class.fields[0].attributes {
+                if let Attribute::Unknown { name, data } = attribute {
+                    if name == "RuntimeVisibleAnnotations" {
+                        data[2..4].copy_from_slice(&index.to_be_bytes());
+                    }
+                }
+            }
+        };
+        let error = vm.load_class(redefine_box(other_annotation)).unwrap_err();
+        assert!(error.ends_with("class redefinition failed: attempted to change the attributes of a field"), "{error}");
+
+        // So is a class attribute added.
+        let signed = redefine_box(|entries, class| {
+            let index = utf8_index(entries, "TT;");
+            class.attributes.push(Attribute::Signature { signature_index: index });
+        });
+        let error = vm.load_class(signed).unwrap_err();
+        assert!(error.ends_with("class redefinition failed: attempted to change the attributes of the class"), "{error}");
+    }
 }

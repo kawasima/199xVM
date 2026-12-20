@@ -240,6 +240,7 @@ pub(crate) mod launcher;
 mod native_static;
 mod native_virtual;
 mod object_methods;
+mod redefinition;
 mod reflection;
 mod string_concat;
 mod switch;
@@ -1174,14 +1175,15 @@ impl Vm {
     /// Register a pre-parsed class file with the system loader. A class of
     /// that name that is already parsed is redefined, as JVMTI
     /// `RedefineClasses` redefines a class: only its method bodies may
-    /// change, so it keeps its identity, its place in the hierarchy, its
-    /// fields and its static state, and every Method object of every other
-    /// class (with the call sites it has linked) stays as it is.
+    /// change (see `redefinition`), so it keeps its identity, its place in
+    /// the hierarchy, its fields, its static state and everything else it
+    /// declares, and every Method object of every other class (with the
+    /// call sites it has linked) stays as it is.
     pub fn load_class(&mut self, class_file: ClassFile) -> Result<(), String> {
         let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
         let class_id = self.register_defined_class(LoaderId::SYSTEM, name);
         if let Some(LazyClass::Ready(old)) = self.classes_by_id.get(&class_id) {
-            if let Some(change) = unsupported_redefinition(old, &class_file) {
+            if let Some(change) = redefinition::unsupported_redefinition(old, &class_file) {
                 let detail = format!("class redefinition failed: attempted to {change}");
                 return Err(self.vm_error("java/lang/UnsupportedOperationException", detail));
             }
@@ -2841,49 +2843,6 @@ impl Vm {
         self.supertypes.insert(class_id, Rc::clone(&supertypes));
         supertypes
     }
-}
-
-/// What redefining `old` as `new` changes beyond method bodies, which
-/// JVMTI `RedefineClasses` refuses, in the words of its
-/// `UnsupportedOperationException`; `None` if it changes nothing else.
-/// As HotSpot allows, a private method that is static or final may be
-/// added or deleted.
-fn unsupported_redefinition(old: &ClassFile, new: &ClassFile) -> Option<&'static str> {
-    fn supertypes(class: &ClassFile) -> (Option<&str>, Vec<&str>) {
-        let cp = &class.constant_pool;
-        let superclass = (class.super_class != 0).then(|| cp.class_name(class.super_class));
-        (superclass, class.interfaces.iter().map(|&i| cp.class_name(i)).collect())
-    }
-    fn fields(class: &ClassFile) -> Vec<(&str, &str, u16)> {
-        let cp = &class.constant_pool;
-        class.fields.iter().map(|f| (cp.utf8(f.name_index), cp.utf8(f.descriptor_index), f.access_flags)).collect()
-    }
-    fn methods(class: &ClassFile) -> HashMap<(&str, &str), u16> {
-        let cp = &class.constant_pool;
-        class.methods.iter().map(|m| ((cp.utf8(m.name_index), cp.utf8(m.descriptor_index)), m.access_flags)).collect()
-    }
-    let may_come_and_go = |flags: u16| flags & ACC_PRIVATE != 0 && flags & (ACC_STATIC | ACC_FINAL) != 0;
-    if supertypes(old) != supertypes(new) {
-        return Some("change superclass or interfaces");
-    }
-    if old.access_flags != new.access_flags {
-        return Some("change the class modifiers");
-    }
-    if fields(old) != fields(new) {
-        return Some("change the schema (add/remove fields)");
-    }
-    let (old_methods, new_methods) = (methods(old), methods(new));
-    for (key, &flags) in &new_methods {
-        match old_methods.get(key) {
-            Some(&old_flags) if old_flags != flags => return Some("change method modifiers"),
-            None if !may_come_and_go(flags) => return Some("add a method"),
-            _ => {}
-        }
-    }
-    if old_methods.iter().any(|(key, &flags)| !new_methods.contains_key(key) && !may_come_and_go(flags)) {
-        return Some("delete a method");
-    }
-    None
 }
 
 /// The name a `CONSTANT_Class` entry names, as Java displays it.
