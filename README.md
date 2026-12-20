@@ -226,6 +226,9 @@ npx serve .
 # Compiler tests
 npm test                    # or: make test
 
+# Generic type inference against the JDK's javac, on generated programs
+make inference-diff SEED=1 COUNT=1000
+
 # VM integration tests
 cargo test --package jvm-core
 

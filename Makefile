@@ -19,7 +19,7 @@ ALL_JAR_NAMES := $(JAR_NAMES) $(CLOJURE_JAR_NAMES)
 
 WEB_JARS := $(addprefix web/,$(ALL_JAR_NAMES))
 
-.PHONY: all dev-jars shim test-bundle javac wasm test launcher-test \
+.PHONY: all dev-jars shim test-bundle javac wasm test inference-diff launcher-test \
         dist deploy docker-playground dist-docker clean \
         clj-smoke-bundle clj-smoke-test clj-upstream-test clj-upstream-coverage \
         clj-smoke-bundle-docker clj-smoke-test-docker clj-upstream-test-docker clj-upstream-coverage-docker
@@ -151,6 +151,12 @@ wasm: jvm-core/pkg/jvm_core_bg.wasm
 # ============================================================
 test: web/javac.js
 	node --experimental-strip-types --test web/javac.test.ts
+
+# inference-diff — compare generic type inference with the JDK's javac on generated programs
+SEED  ?= 1
+COUNT ?= 1000
+inference-diff: web/javac.js
+	node web/inference-diff.mjs $(SEED) $(COUNT)
 
 launcher-test: jdk-shim/bundle.bin test-classes/bundle.bin jvm-core/pkg/jvm_core_bg.wasm
 	node --experimental-strip-types --test web/launcher.test.ts
