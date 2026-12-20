@@ -569,10 +569,11 @@ impl super::Vm {
                 let Some(components) = self.declared_record_components(class_id) else {
                     return Some(JValue::Ref(None));
                 };
+                let methods = self.declared_members(class_id, true);
                 self.reflection_result(|vm| {
                     let mut comps = Vec::with_capacity(components.len());
                     for component in &components {
-                        comps.push(vm.build_reflect_record_component(class_id, component)?);
+                        comps.push(vm.build_reflect_record_component(class_id, component, &methods)?);
                     }
                     vm.reflect_array("java/lang/reflect/RecordComponent", comps)
                 })
@@ -643,8 +644,13 @@ impl super::Vm {
                         _ => None,
                     })
                     .unwrap_or(0);
-                let per_param = match self.executable_attributes(this) {
-                    Some((owner, attrs, cp)) => self.parse_runtime_visible_parameter_annotations(&attrs, &cp, param_count, owner),
+                let per_param = match self.executable_method(this) {
+                    Some((owner, class, index)) => self.parse_runtime_visible_parameter_annotations(
+                        &class.methods[index].attributes,
+                        &class.constant_pool,
+                        param_count,
+                        owner,
+                    ),
                     None => vec![Vec::new(); param_count],
                 };
                 let outer = per_param
@@ -818,20 +824,19 @@ impl super::Vm {
                 let owner = self.member_owner(this)?;
                 let name = Self::member_string(this, "name");
                 let desc = Self::member_string(this, "__descriptor");
-                let ann_src = self.resolve_class_by_id(owner).and_then(|cf| {
-                    cf.attributes.iter().find_map(|attr| match attr {
-                        Attribute::Record { components } => components
-                            .iter()
-                            .find(|c| {
-                                cf.constant_pool.utf8(c.name_index) == name
-                                    && cf.constant_pool.utf8(c.descriptor_index) == desc
-                            })
-                            .map(|c| (c.attributes.clone(), cf.constant_pool.clone())),
-                        _ => None,
-                    })
+                let Some(class) = self.class_file(owner) else {
+                    return Some(self.build_annotation_ref_array(Vec::new()));
+                };
+                let cp = &class.constant_pool;
+                let attrs = class.attributes.iter().find_map(|attr| match attr {
+                    Attribute::Record { components } => components
+                        .iter()
+                        .find(|c| cp.utf8(c.name_index) == name && cp.utf8(c.descriptor_index) == desc)
+                        .map(|c| &c.attributes),
+                    _ => None,
                 });
-                let anns = match ann_src {
-                    Some((attrs, cp)) => self.parse_runtime_visible_annotations(&attrs, &cp, owner),
+                let anns = match attrs {
+                    Some(attrs) => self.parse_runtime_visible_annotations(attrs, cp, owner),
                     None => Vec::new(),
                 };
                 Some(self.build_annotation_ref_array(anns))

@@ -215,8 +215,9 @@ pub(in crate::interpreter) enum LazyClass {
     PendingBytes(Vec<u8>),
     /// JAR entry that should be decompressed only when first accessed.
     PendingJarEntry(JarEntryRef),
-    /// Fully parsed class file.
-    Ready(ClassFile),
+    /// Fully parsed class file, shared so that code holding it may still
+    /// borrow the VM mutably, as reflection does to make objects from it.
+    Ready(Rc<ClassFile>),
     /// Bytes were present but could not be parsed (malformed class).
     /// The entry is preserved so callers can distinguish "never registered"
     /// from "registered but broken", and to avoid repeated parse attempts.
@@ -1182,7 +1183,7 @@ impl Vm {
             }
             self.forget_resolutions_against(class_id);
         }
-        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
+        self.classes_by_id.insert(class_id, LazyClass::Ready(Rc::new(class_file)));
         Ok(())
     }
 
@@ -1369,7 +1370,7 @@ impl Vm {
             }
         });
         let entry = match parsed {
-            Ok(cf) => LazyClass::Ready(cf),
+            Ok(cf) => LazyClass::Ready(Rc::new(cf)),
             Err(e) => LazyClass::ParseError(e),
         };
         self.classes_by_id.insert(class_id, entry);
@@ -1385,6 +1386,16 @@ impl Vm {
     pub(in crate::interpreter) fn resolve_class_by_id(&mut self, class_id: ClassId) -> Option<&ClassFile> {
         self.ensure_class_ready_by_id(class_id);
         self.get_class_by_id(class_id)
+    }
+
+    /// The class file of `class_id`, parsed if it is not yet, as a handle
+    /// that leaves the VM free to borrow mutably while it is read.
+    pub(in crate::interpreter) fn class_file(&mut self, class_id: ClassId) -> Option<Rc<ClassFile>> {
+        self.ensure_class_ready_by_id(class_id);
+        match self.classes_by_id.get(&class_id)? {
+            LazyClass::Ready(cf) => Some(Rc::clone(cf)),
+            LazyClass::PendingBytes(_) | LazyClass::PendingJarEntry(_) | LazyClass::ParseError(_) => None,
+        }
     }
 
     /// The class file of the class a `Class` object stands for; `None` for a
@@ -2031,7 +2042,7 @@ impl Vm {
             .map_err(|e| self.vm_error("java/lang/ClassFormatError", e.to_string()))?;
         let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
         let class_id = self.class_identities.register_hidden_class(defining_loader, name);
-        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
+        self.classes_by_id.insert(class_id, LazyClass::Ready(Rc::new(class_file)));
         self.link_class(class_id)?;
         Ok(class_id)
     }
@@ -2052,7 +2063,7 @@ impl Vm {
                 return Err(self.vm_error("java/lang/LinkageError", detail));
             }
         };
-        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
+        self.classes_by_id.insert(class_id, LazyClass::Ready(Rc::new(class_file)));
         if let Err(e) = self.link_class(class_id) {
             self.classes_by_id.remove(&class_id);
             self.class_identities.forget_defined_class(class_id);

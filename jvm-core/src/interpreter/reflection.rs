@@ -1,7 +1,7 @@
 
 use std::rc::Rc;
 
-use crate::class_file::{Attribute, ConstantPool, InnerClassEntry};
+use crate::class_file::{Attribute, ClassFile, ConstantPool, InnerClassEntry};
 use crate::heap::{JObject, JRef, JValue, NativePayload};
 
 use super::class_identity::ClassId;
@@ -124,10 +124,10 @@ impl Vm {
         })
     }
 
-    /// The attributes of the method or constructor that the reflected
-    /// executable `executable` (a Method or Constructor object) represents,
-    /// with the class that declares it and its constant pool.
-    pub(super) fn executable_attributes(&mut self, executable: &JRef) -> Option<(ClassId, Vec<Attribute>, ConstantPool)> {
+    /// The method or constructor that the reflected executable `executable`
+    /// (a Method or Constructor object) represents: the class that declares
+    /// it, that class's class file, and its index in the file's methods.
+    pub(super) fn executable_method(&mut self, executable: &JRef) -> Option<(ClassId, Rc<ClassFile>, usize)> {
         let owner = self.member_owner(executable)?;
         let name = if executable.borrow().class_name == "java/lang/reflect/Method" {
             Self::member_string(executable, "name")
@@ -135,20 +135,21 @@ impl Vm {
             "<init>".to_owned()
         };
         let descriptor = Self::member_string(executable, "__descriptor");
-        let class = self.resolve_class_by_id(owner)?;
+        let class = self.class_file(owner)?;
         let cp = &class.constant_pool;
-        let method = class.methods.iter().find(|m| cp.utf8(m.name_index) == name && cp.utf8(m.descriptor_index) == descriptor)?;
-        Some((owner, method.attributes.clone(), cp.clone()))
+        let index = class.methods.iter().position(|m| cp.utf8(m.name_index) == name && cp.utf8(m.descriptor_index) == descriptor)?;
+        Some((owner, class, index))
     }
 
     /// The parameters of the reflected executable `executable` that its
     /// `MethodParameters` attribute gives (JVMS 4.7.24), as
     /// `Executable.getParameters0` returns them: null when it has none.
     pub(super) fn executable_parameters(&mut self, executable: &JRef) -> Result<Option<JRef>, String> {
-        let Some((_, attributes, cp)) = self.executable_attributes(executable) else {
+        let Some((_, class, index)) = self.executable_method(executable) else {
             return Ok(None);
         };
-        let Some(entries) = attributes.iter().find_map(|a| match a {
+        let cp = &class.constant_pool;
+        let Some(entries) = class.methods[index].attributes.iter().find_map(|a| match a {
             Attribute::MethodParameters(entries) => Some(entries),
             _ => None,
         }) else {
@@ -246,15 +247,13 @@ impl Vm {
     }
 
     /// A RecordComponent for `component` of record class `owner`, with the
-    /// Method of its accessor, which a record class declares (JLS 8.10.3).
-    pub(super) fn build_reflect_record_component(&mut self, owner: ClassId, component: &DeclaredMember) -> Result<JRef, String> {
+    /// Method of its accessor, which a record class declares (JLS 8.10.3)
+    /// among its methods `methods`.
+    pub(super) fn build_reflect_record_component(&mut self, owner: ClassId, component: &DeclaredMember, methods: &[DeclaredMember]) -> Result<JRef, String> {
         let component_type = self.resolve_descriptor_class(owner, &component.descriptor)?;
-        let accessor_descriptor = format!("(){}", component.descriptor);
-        let accessor = match self
-            .declared_members(owner, true)
-            .iter()
-            .find(|m| m.name == component.name && m.descriptor == accessor_descriptor)
-        {
+        let accessor = match methods.iter().find(|m| {
+            m.name == component.name && m.descriptor.strip_prefix("()") == Some(component.descriptor.as_str())
+        }) {
             Some(m) => Some(self.build_reflect_method(owner, m)?),
             None => None,
         };
@@ -314,25 +313,25 @@ impl Vm {
         owner: ClassId,
         member: Option<(&str, &str, bool)>,
     ) -> Vec<JRef> {
-        let Some(class) = self.resolve_class_by_id(owner) else {
+        let Some(class) = self.class_file(owner) else {
             return Vec::new();
         };
-        let cp = class.constant_pool.clone();
+        let cp = &class.constant_pool;
         let attrs = match member {
-            None => Some(class.attributes.clone()),
+            None => Some(&class.attributes),
             Some((name, desc, true)) => class
                 .fields
                 .iter()
                 .find(|f| cp.utf8(f.name_index) == name && cp.utf8(f.descriptor_index) == desc)
-                .map(|f| f.attributes.clone()),
+                .map(|f| &f.attributes),
             Some((name, desc, false)) => class
                 .methods
                 .iter()
                 .find(|m| cp.utf8(m.name_index) == name && cp.utf8(m.descriptor_index) == desc)
-                .map(|m| m.attributes.clone()),
+                .map(|m| &m.attributes),
         };
         match attrs {
-            Some(attrs) => self.parse_runtime_visible_annotations(&attrs, &cp, owner),
+            Some(attrs) => self.parse_runtime_visible_annotations(attrs, cp, owner),
             None => Vec::new(),
         }
     }
