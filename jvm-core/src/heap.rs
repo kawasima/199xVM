@@ -225,13 +225,10 @@ impl std::fmt::Debug for NativePayload {
 }
 
 impl JObject {
-    /// Put `object` on the heap, tracked for cycle collection if it may hold references.
+    /// Put `object` on the heap, where the cycle collector accounts for it.
     pub(crate) fn allocate(object: JObject) -> JRef {
-        let may_refer = cycles::may_refer(&object.native);
         let r = Rc::new(RefCell::new(object));
-        if may_refer {
-            cycles::track(&r);
-        }
+        cycles::allocated(&r);
         r
     }
 

@@ -11,62 +11,165 @@
 //! An object Rust code has borrowed mutably while a collection runs has
 //! references the collector cannot read: it counts as referred to from
 //! outside, and so does what it refers to, as the collector cannot subtract
-//! those references. The objects are those of the thread, of every VM on it:
-//! an object of one VM refers to none of another's, so the count is the same.
+//! those references.
+//!
+//! The objects tracked are those of the thread, of every VM on it, as an
+//! object belongs to no VM: it lives as long as something refers to it,
+//! within a VM or outside it, and a VM may be dropped before the objects it
+//! handed out. A collection runs once the bytes allocated since the last
+//! one reach the bytes the tracked objects it left take, so that its cost,
+//! in proportion to those objects, stays in proportion to the allocations
+//! before it, and garbage holding large arrays does not wait for many
+//! smaller allocations. A collection also runs when a VM is dropped, and
+//! a last one when the thread ends. What is allocated as the thread ends,
+//! once its heap is gone, is not tracked: reference counting alone frees it.
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
+use std::sync::OnceLock;
 
 use rustc_hash::FxHashMap;
 
 use super::{JObject, JRef, JValue, NativePayload};
 
-/// The fewest allocations of tracked objects between two collections.
-const MIN_ALLOCATIONS: usize = 50_000;
+/// The fewest bytes allocated between two collections.
+const MIN_BYTES: usize = 16 << 20;
 
-/// The fewest allocations between two collections: `MIN_ALLOCATIONS`, or
-/// the environment variable `JVM_CYCLE_COLLECTION_INTERVAL`, which a test
-/// sets low so that collections run amid everything the VM does.
-fn min_allocations() -> usize {
-    thread_local! {
-        static MIN: usize = std::env::var("JVM_CYCLE_COLLECTION_INTERVAL").ok().and_then(|v| v.parse().ok()).unwrap_or(MIN_ALLOCATIONS);
-    }
-    MIN.with(|m| *m)
+/// `JVM_CYCLE_COLLECTION_BYTES`: when set, a collection runs each time that
+/// many bytes have been allocated, however many the tracked objects take,
+/// so that a test can make collections run amid everything the VM does.
+fn fixed_interval() -> Option<usize> {
+    static FIXED: OnceLock<Option<usize>> = OnceLock::new();
+    *FIXED.get_or_init(|| std::env::var("JVM_CYCLE_COLLECTION_BYTES").ok().and_then(|v| v.parse().ok()))
 }
 
-struct Tracked {
+/// The tracked objects of a thread.
+struct Heap {
     /// Every tracked object allocated since the last collection, and those
     /// that outlived it. An entry whose object was freed keeps its memory
     /// until the next collection drops the entry.
     objects: Vec<Weak<RefCell<JObject>>>,
-    /// Tracked objects allocated since the last collection.
-    allocations: usize,
-    /// How many allocations make a collection due: as many as the objects
-    /// the last one left, so that each runs in time proportional to the
-    /// allocations before it.
+    /// Bytes allocated since the last collection.
+    allocated: usize,
+    /// How many bytes allocated make a collection due.
     due: usize,
 }
 
-thread_local! {
-    static TRACKED: RefCell<Tracked> = RefCell::new(Tracked { objects: Vec::new(), allocations: 0, due: min_allocations() });
-}
+impl Heap {
+    /// Account for `object`, newly allocated, and collect if a collection is due.
+    fn allocated(&mut self, object: &JRef, size: usize, may_refer: bool) {
+        if may_refer {
+            self.objects.push(Rc::downgrade(object));
+        }
+        self.allocated += size;
+        if self.allocated >= self.due {
+            self.collect();
+        }
+    }
 
-/// Track `object`, which may hold references, and collect if a collection is due.
-pub(super) fn track(object: &JRef) {
-    let due = TRACKED.with(|t| {
-        let mut t = t.borrow_mut();
-        t.objects.push(Rc::downgrade(object));
-        t.allocations += 1;
-        t.allocations >= t.due
-    });
-    if due {
-        collect_cycles();
+    /// Free the tracked objects that only objects that are themselves
+    /// garbage refer to. Returns how many objects it freed.
+    fn collect(&mut self) -> usize {
+        let objects: Vec<JRef> = self.objects.iter().filter_map(Weak::upgrade).collect();
+        let index: FxHashMap<*const RefCell<JObject>, usize> =
+            objects.iter().enumerate().map(|(i, o)| (Rc::as_ptr(o), i)).collect();
+
+        // The references to each object from outside the tracked objects: its
+        // count, less the handle this collection holds and the references the
+        // tracked objects hold.
+        let mut outside: Vec<isize> = objects.iter().map(|o| Rc::strong_count(o) as isize - 1).collect();
+        let mut readable = vec![true; objects.len()];
+        for (i, object) in objects.iter().enumerate() {
+            match object.try_borrow() {
+                Ok(o) => for_each_reference(&o, |r| {
+                    if let Some(&j) = index.get(&Rc::as_ptr(r)) {
+                        outside[j] -= 1;
+                    }
+                }),
+                Err(_) => readable[i] = false,
+            }
+        }
+
+        // What an object referred to from outside refers to, directly or not, is live.
+        let mut live: Vec<bool> = (0..objects.len()).map(|i| outside[i] > 0 || !readable[i]).collect();
+        let mut pending: Vec<usize> = (0..objects.len()).filter(|&i| live[i] && readable[i]).collect();
+        while let Some(i) = pending.pop() {
+            for_each_reference(&objects[i].borrow(), |r| {
+                if let Some(&j) = index.get(&Rc::as_ptr(r)) {
+                    if !live[j] {
+                        live[j] = true;
+                        if readable[j] {
+                            pending.push(j);
+                        }
+                    }
+                }
+            });
+        }
+
+        // Drop the references of the garbage: once all are taken, dropping
+        // them frees it, each object with nothing left to drop in turn.
+        let mut dropped: Vec<(super::Fields, Vec<JValue>)> = Vec::new();
+        let mut left = Vec::new();
+        let mut left_bytes = 0;
+        for (i, object) in objects.iter().enumerate() {
+            if live[i] {
+                left.push(Rc::downgrade(object));
+                left_bytes += object.try_borrow().map_or(0, |o| size_of_object(&o));
+                continue;
+            }
+            let mut o = object.borrow_mut();
+            let elements = match &mut o.native {
+                NativePayload::Array(elements) => std::mem::take(elements),
+                _ => Vec::new(),
+            };
+            dropped.push((std::mem::take(&mut o.fields), elements));
+        }
+        let freed = objects.len() - left.len();
+        self.objects = left;
+        self.allocated = 0;
+        self.due = fixed_interval().unwrap_or(left_bytes.max(MIN_BYTES));
+        drop(dropped);
+        freed
     }
 }
 
-/// Whether an object with payload `native` may hold references, and so be part of a cycle.
-pub(super) fn may_refer(native: &NativePayload) -> bool {
-    matches!(native, NativePayload::None | NativePayload::Array(_))
+impl Drop for Heap {
+    /// The thread ends: free the garbage left.
+    fn drop(&mut self) {
+        self.collect();
+    }
+}
+
+thread_local! {
+    static HEAP: RefCell<Heap> = RefCell::new(Heap {
+        objects: Vec::new(),
+        allocated: 0,
+        due: fixed_interval().unwrap_or(MIN_BYTES),
+    });
+}
+
+/// Account for `object`, newly allocated, tracking it if it may hold
+/// references, and collect if a collection is due.
+pub(super) fn allocated(object: &JRef) {
+    let (size, may_refer) = {
+        let o = object.borrow();
+        (size_of_object(&o), matches!(o.native, NativePayload::None | NativePayload::Array(_)))
+    };
+    let _ = HEAP.try_with(|heap| heap.borrow_mut().allocated(object, size, may_refer));
+}
+
+/// The bytes `object` takes, roughly.
+fn size_of_object(object: &JObject) -> usize {
+    use std::mem::size_of;
+    let payload = match &object.native {
+        NativePayload::None => 0,
+        NativePayload::JavaString(s) => s.utf16().len() * 2,
+        NativePayload::Array(v) => v.len() * size_of::<JValue>(),
+        NativePayload::ByteArray(v) => v.len(),
+        NativePayload::IntArray(v) => v.len() * 4,
+        NativePayload::LongArray(v) => v.len() * 8,
+    };
+    size_of::<RefCell<JObject>>() + object.fields.capacity() * size_of::<(String, JValue)>() + payload
 }
 
 /// Call `f` with each object `object` refers to.
@@ -84,75 +187,16 @@ fn for_each_reference(object: &JObject, mut f: impl FnMut(&JRef)) {
 }
 
 /// Free the objects of this thread that only objects that are themselves
-/// garbage refer to. Returns how many objects it freed.
+/// garbage refer to. Returns how many objects it freed; none once the
+/// thread's heap is gone, as it ends.
 pub fn collect_cycles() -> usize {
-    let objects: Vec<JRef> = TRACKED.with(|t| {
-        let mut t = t.borrow_mut();
-        let live: Vec<JRef> = t.objects.iter().filter_map(Weak::upgrade).collect();
-        t.objects = live.iter().map(Rc::downgrade).collect();
-        t.allocations = 0;
-        live
-    });
-    let index: FxHashMap<*const RefCell<JObject>, usize> =
-        objects.iter().enumerate().map(|(i, o)| (Rc::as_ptr(o), i)).collect();
-
-    // The references to each object from outside the tracked objects: its
-    // count, less the handle this collection holds and the references the
-    // tracked objects hold.
-    let mut outside: Vec<isize> = objects.iter().map(|o| Rc::strong_count(o) as isize - 1).collect();
-    let mut readable = vec![true; objects.len()];
-    for (i, object) in objects.iter().enumerate() {
-        match object.try_borrow() {
-            Ok(o) => for_each_reference(&o, |r| {
-                if let Some(&j) = index.get(&Rc::as_ptr(r)) {
-                    outside[j] -= 1;
-                }
-            }),
-            Err(_) => readable[i] = false,
-        }
-    }
-
-    // What an object referred to from outside refers to, directly or not, is live.
-    let mut live: Vec<bool> = (0..objects.len()).map(|i| outside[i] > 0 || !readable[i]).collect();
-    let mut pending: Vec<usize> = (0..objects.len()).filter(|&i| live[i] && readable[i]).collect();
-    while let Some(i) = pending.pop() {
-        for_each_reference(&objects[i].borrow(), |r| {
-            if let Some(&j) = index.get(&Rc::as_ptr(r)) {
-                if !live[j] {
-                    live[j] = true;
-                    if readable[j] {
-                        pending.push(j);
-                    }
-                }
-            }
-        });
-    }
-
-    // Drop the references of the garbage: once all are taken, dropping them
-    // frees it, each object with nothing left to drop in turn.
-    let mut dropped: Vec<JValue> = Vec::new();
-    let mut freed = 0;
-    for (i, object) in objects.iter().enumerate() {
-        if live[i] {
-            continue;
-        }
-        let mut o = object.borrow_mut();
-        dropped.extend(std::mem::take(&mut o.fields).into_values());
-        if let NativePayload::Array(elements) = &mut o.native {
-            dropped.append(elements);
-        }
-        freed += 1;
-    }
-    TRACKED.with(|t| t.borrow_mut().due = (objects.len() - freed).max(min_allocations()));
-    drop(dropped);
-    drop(objects);
-    freed
+    HEAP.try_with(|heap| heap.borrow_mut().collect()).unwrap_or(0)
 }
 
 /// Collects cycles when dropped. The last field of a `Vm`, it runs once the
 /// VM has dropped every object it held, so that the cycles among them, such
-/// as a class mirror and the generic information it caches, do not outlive
-/// the VM.
+/// as a class mirror and the generic information it caches, are freed
+/// without waiting for the next collection.
 #[derive(Default)]
 pub struct CollectOnDrop;
 
@@ -250,9 +294,8 @@ mod tests {
             refer(&a, "cause", &a);
             Rc::downgrade(&a)
         };
-        for _ in 0..min_allocations() {
-            drop(object());
-        }
+        let due = HEAP.with(|heap| heap.borrow().due);
+        drop(JObject::new_array("[I", vec![JValue::Int(0); due / std::mem::size_of::<JValue>()]));
         assert!(weak.upgrade().is_none(), "allocating made a collection due");
     }
 }
