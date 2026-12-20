@@ -1156,7 +1156,7 @@ public final class Class<T> implements GenericDeclaration, Type {
             }
             this.genericInfo = genericInfo;
         }
-        return (genericInfo != ClassRepository.none()) ? genericInfo : null;
+        return genericInfo.isNone() ? null : genericInfo;
     }
 
     public String getTypeName() {

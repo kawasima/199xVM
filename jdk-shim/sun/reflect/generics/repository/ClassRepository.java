@@ -41,8 +41,13 @@ import sun.reflect.generics.parser.SignatureParser;
 public class ClassRepository extends GenericDeclRepository<ClassSignature> {
 
     // What a class without a Signature attribute has. Unlike the JDK's
-    // NONE, made in each generation, as a redefinition may give the class one.
-    private static volatile ClassRepository none = ClassRepository.make("Ljava/lang/Object;", null);
+    // NONE, made again in another generation, as a redefinition may give the
+    // class one; there may be more than one, so that it is told by isNone(),
+    // not by identity.
+    private static volatile ClassRepository none = new ClassRepository("Ljava/lang/Object;", null, true);
+
+    /** Whether this is the repository of a class without a Signature attribute. */
+    private final boolean isNone;
 
     /**
      * The repository of a class without a Signature attribute, of the
@@ -52,9 +57,17 @@ public class ClassRepository extends GenericDeclRepository<ClassSignature> {
     public static ClassRepository none() {
         ClassRepository none = ClassRepository.none;
         if (!none.isCurrent()) {
-            ClassRepository.none = none = ClassRepository.make("Ljava/lang/Object;", null);
+            ClassRepository.none = none = new ClassRepository("Ljava/lang/Object;", null, true);
         }
         return none;
+    }
+
+    /**
+     * Whether this is the repository of a class without a Signature attribute.
+     * @return whether this is the repository of a class without a Signature attribute
+     */
+    public boolean isNone() {
+        return isNone;
     }
 
     /** The generic superclass info.  Lazily initialized. */
@@ -64,8 +77,9 @@ public class ClassRepository extends GenericDeclRepository<ClassSignature> {
     private volatile Type[] superInterfaces;
 
     // private, to enforce use of static factory
-    private ClassRepository(String rawSig, GenericsFactory f) {
+    private ClassRepository(String rawSig, GenericsFactory f, boolean isNone) {
         super(rawSig, f);
+        this.isNone = isNone;
     }
 
     protected ClassSignature parse(String s) {
@@ -82,7 +96,7 @@ public class ClassRepository extends GenericDeclRepository<ClassSignature> {
      * information represented in the signature {@code rawSig}
      */
     public static ClassRepository make(String rawSig, GenericsFactory f) {
-        return new ClassRepository(rawSig, f);
+        return new ClassRepository(rawSig, f, false);
     }
 
     /*
