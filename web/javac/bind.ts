@@ -10,7 +10,7 @@ import type {
 } from "./ast.js";
 import { completion } from "./flow.js";
 import { lowerRecord, resourceReferences } from "./lower.js";
-import { isReifiable, refreshTypeVars, typeVariable, wildcardOf } from "./generics.js";
+import { isReifiable, typeVariable, wildcardOf } from "./generics.js";
 import { getKnownClassInfo, hasKnownMethodOwnerPrefix } from "./method-registry.js";
 import { accessOf, isInherited, packageOf } from "./access.js";
 
@@ -287,7 +287,6 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       resolvedParams.add(p);
     };
     for (const p of params ?? []) resolve(p);
-    for (const p of params ?? []) p.bounds = p.bounds.map(refreshTypeVars);
   };
   function resolveType<T extends Type>(scope: Scope | undefined, t: T): T;
   function resolveType(scope: Scope | undefined, t: Type): Type {
@@ -308,9 +307,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       const bounds = t.bounds.map(b => resolveClassType(scope, b));
       return { className: bounds[0].className, bounds };
     }
-    // A type variable's erasure is known once its bounds are resolved; a bound that names its own
-    // or a later type parameter (JLS 4.4) sees the erasure it had when parsed.
-    if (t.typeVar && resolvedParams.has(t.typeVar)) return typeVariable(t.typeVar);
+    if (t.typeVar) return typeVariable(t.typeVar);
     const className = resolveClassName(scope, t.className);
     if (className === "java/lang/String" && !t.typeArgs && !t.typeVar) return "String";
     if (!t.typeArgs) return { ...t, className };

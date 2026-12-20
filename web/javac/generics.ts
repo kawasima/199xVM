@@ -39,6 +39,9 @@ export type Bindings = Map<TypeParam, TypeArg>;
 
 const OBJECT: ClassType = { className: "java/lang/Object" };
 
+/** The classes and interfaces every array type is a subtype of (JLS 4.10.3). */
+export const ARRAY_SUPERTYPES = ["java/lang/Object", "java/lang/Cloneable", "java/io/Serializable"];
+
 const WRAPPERS: Record<string, string> = {
   int: "java/lang/Integer", long: "java/lang/Long", short: "java/lang/Short", byte: "java/lang/Byte",
   char: "java/lang/Character", float: "java/lang/Float", double: "java/lang/Double", boolean: "java/lang/Boolean",
@@ -135,22 +138,22 @@ export function classBindings(env: GenericEnv, t: ClassType, className: string):
   return bindings;
 }
 
-/** The type variable a type parameter declares, bounded by its bound or by the intersection of its bounds (JLS 4.4, 4.9). */
-export function typeVariable(p: TypeParam): ClassType {
-  return { className: erasureOfParam(p).className, typeVar: p };
+// A class, not an object literal with a getter: all type variables then share one shape, which keeps reading
+// `className` as fast as a data property is.
+class TypeVariable implements ClassType {
+  constructor(readonly typeVar: TypeParam) {}
+  get className(): string { return erasedName(this.typeVar); }
 }
 
 /**
- * `t` with each type variable's erasure as its type parameter's bounds now
- * give it: a type variable made while the bounds of its section were read
- * has the erasure they had then.
+ * The type variable a type parameter declares, bounded by its bound or by the
+ * intersection of its bounds (JLS 4.4, 4.9). Its class name is its erasure
+ * (JLS 4.6), read from the bounds the parameter has when it is asked for:
+ * a type parameter gets its bounds after types that name it are made, those
+ * of its own section and the variables of a capture or of inference.
  */
-export function refreshTypeVars<T extends TypeArg>(t: T): T {
-  if (typeof t !== "object") return t;
-  if ("wildcard" in t) return (t.bound ? wildcardOf(t.wildcard, refreshTypeVars(t.bound)) : t) as T;
-  if ("array" in t) return { array: refreshTypeVars(t.array) } as T;
-  if (t.typeVar) return typeVariable(t.typeVar) as T;
-  return { ...t, ...t.typeArgs ? { typeArgs: t.typeArgs.map(refreshTypeVars) } : {}, ...t.bounds ? { bounds: t.bounds.map(refreshTypeVars) } : {} } as T;
+export function typeVariable(p: TypeParam): ClassType {
+  return new TypeVariable(p);
 }
 
 /**
@@ -166,23 +169,53 @@ export function boundOf(p: TypeParam): Type {
 }
 
 /**
- * The class and interface types whose members `t` has: itself, an
- * intersection's types, or a type variable's bound's (JLS 4.4, 4.9). An
- * array type's are Object's (JLS 10.7).
+ * The upper bound of capture variable `t`, through capture variables bound
+ * by one, and any other type itself (javac's `Types.cvarUpperBound`). A
+ * capture variable, as `synthetic` marks it, stands for some type below it.
  */
-export function memberTypes(t: ClassType): ClassType[] {
-  if (t.typeVar) {
-    const bound = classTypeOf(boundOf(t.typeVar));
-    return bound ? memberTypes(bound) : [OBJECT];
-  }
-  return t.bounds ? t.bounds.flatMap(memberTypes) : [t];
+export function cvarUpperBound(t: Type): Type {
+  for (let v = classTypeOf(t)?.typeVar; v?.synthetic; v = classTypeOf(t)?.typeVar) t = boundOf(v);
+  return t;
 }
 
-/** The array type a value of type `t` is (JLS 10.7, 15.10.3): `t` itself, or a type variable's bound's. */
+/**
+ * The types that are not type variables or intersections which `t` is a
+ * subtype of through its bounds (JLS 4.10.2): an intersection's types, a
+ * type variable's bound's, each in turn taken apart; a class type itself.
+ * Capture conversion may give a type variable an array type as bound
+ * (JLS 5.1.10), which stays an array type here. Every supertype of a type
+ * variable or intersection, and so every relation between it and another
+ * type, goes through these; see `memberTypes` for its members.
+ */
+export function boundTypes(t: ClassType): Type[] {
+  if (t.typeVar) {
+    const bound = boundOf(t.typeVar);
+    const c = classTypeOf(bound);
+    return c ? boundTypes(c) : [bound];
+  }
+  return t.bounds ? t.bounds.flatMap(boundTypes) : [t];
+}
+
+/**
+ * The class and interface types whose members `t` has (JLS 4.4, 4.9): its
+ * bound types, an array type standing as Object, whose members an array
+ * has besides `length` and `clone` (JLS 10.7). Only for looking members up:
+ * an array bound's supertypes are not Object's alone.
+ */
+export function memberTypes(t: ClassType): ClassType[] {
+  return boundTypes(t).map(b => classTypeOf(b) ?? OBJECT);
+}
+
+/**
+ * The array type that `t` is or, as a type variable or intersection, is a
+ * subtype of through its bounds (JLS 4.10.2, 10.7): the array type whose
+ * component and members a value of type `t` has.
+ */
 export function arrayView(t: Type): { array: Type } | undefined {
   if (typeof t !== "object") return undefined;
   if ("array" in t) return t;
-  return t.typeVar ? arrayView(boundOf(t.typeVar)) : undefined;
+  for (const b of boundTypes(t)) if (typeof b === "object" && "array" in b) return b;
+  return undefined;
 }
 
 /** Whether `a` and `b` are the same type or type argument, type arguments included (JLS 4.3.4, 4.9). */
@@ -225,10 +258,24 @@ export function erasure(t: Type): Type {
 }
 
 /** The erasure of a type parameter: the erasure of its leftmost bound (JLS 4.6). */
-export function erasureOfParam(p: TypeParam, seen = new Set<TypeParam>()): ClassType {
-  const bound = p.bounds[0] ? classTypeOf(p.bounds[0]) : undefined;
-  if (bound?.typeVar && !seen.has(bound.typeVar)) return erasureOfParam(bound.typeVar, seen.add(p));
-  return { className: bound?.className ?? "java/lang/Object" };
+export function erasureOfParam(p: TypeParam): ClassType {
+  return { className: erasedName(p) };
+}
+
+/**
+ * The class name of erasureOfParam(p): a bound that is a type variable gives
+ * the erasure of its own leftmost bound. A cycle, which bind rejects, gives
+ * Object. Allocates only for a chain of type variables.
+ */
+function erasedName(p: TypeParam): string {
+  let seen: Set<TypeParam> | undefined;
+  for (let v = p; ;) {
+    const bound = v.bounds[0] ? classTypeOf(v.bounds[0]) : undefined;
+    if (!bound?.typeVar) return bound?.className ?? "java/lang/Object";
+    if (bound.typeVar === p || seen?.has(bound.typeVar)) return "java/lang/Object";
+    (seen ??= new Set()).add(v);
+    v = bound.typeVar;
+  }
 }
 
 /**
@@ -237,10 +284,11 @@ export function erasureOfParam(p: TypeParam, seen = new Set<TypeParam>()): Class
  * supertypes. Undefined when `target` is not a supertype of `t`.
  */
 export function asSuper(env: GenericEnv, t: ClassType, target: string, seen = new Set<string>()): ClassType | undefined {
-  // An intersection type and a type variable have the supertypes of each of their types (JLS 4.10.2).
+  // An intersection type and a type variable have the supertypes of each of their types (JLS 4.10.2), an array type those of JLS 4.10.3.
   if (t.typeVar || t.bounds) {
-    for (const b of memberTypes(t)) {
-      const found = asSuper(env, b, target, seen);
+    for (const b of boundTypes(t)) {
+      const c = classTypeOf(b);
+      const found = c ? asSuper(env, c, target, seen) : ARRAY_SUPERTYPES.includes(env.resolve(target)) ? { className: env.resolve(target) } : undefined;
       if (found) return found;
     }
     return undefined;
@@ -330,7 +378,6 @@ class SignatureReader {
     const params = names.map(name => ({ name, bounds: [] }));
     for (const p of params) this.vars.set(p.name, p);
     this.section(params);
-    for (const p of params) p.bounds = p.bounds.map(refreshTypeVars);
     return params;
   }
 

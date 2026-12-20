@@ -28,6 +28,15 @@ export type TypeArg = Type | Wildcard;
 export interface Wildcard {
   wildcard: "extends" | "super" | "any";
   bound?: Type;
+  /**
+   * The wildcard stands where javac's check of a parameterized type's type
+   * arguments put a written wildcard in place of a type variable within `?
+   * super` (`Check.checkExtends`). It contains what it is, `?` or `? super`
+   * its lower bound, but javac's casts find it distinct from any type and any
+   * `? extends` wildcard, since its subtyping takes a wildcard to be below no
+   * type (`Types.isSubtype`, JDK-7034495).
+   */
+  substituted?: true;
 }
 
 /**

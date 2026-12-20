@@ -11,7 +11,7 @@
 // ============================================================================
 
 import type { ClassType, Type, TypeArg, TypeParam, Wildcard } from "./ast.js";
-import { asSuper, boxed, classTypeOf, identicalTypes, isWildcard, refreshTypeVars, substitute, typeVariable } from "./generics.js";
+import { ARRAY_SUPERTYPES, arrayView, asSuper, boxed, classTypeOf, identicalTypes, isWildcard, substitute, typeVariable } from "./generics.js";
 import type { Bindings } from "./generics.js";
 import {
   OBJECT,
@@ -46,7 +46,6 @@ interface Bound {
 }
 
 const RUNTIME_EXCEPTION: ClassType = { className: "java/lang/RuntimeException" };
-const ARRAY_SUPERTYPES = ["java/lang/Object", "java/lang/Cloneable", "java/io/Serializable"];
 
 /** Steps one bound set may take before it gives up, against bounds that grow without end (JLS 18.3). */
 const STEP_LIMIT = 20000;
@@ -232,7 +231,7 @@ export class BoundSet {
     if (t === "null") return this.fail();
     if (this.varOf(s) || this.varOf(t)) return this.addBound({ kind: "<:", s, t });
     if (typeof t !== "object") return this.fail();
-    const sa = arrayComponent(arraySupertype(s));
+    const sa = arrayView(s)?.array;
     if ("array" in t) {
       if (sa === undefined) return this.fail();
       if (isPrimitive(sa) || isPrimitive(t.array)) return sa === t.array || this.fail();
@@ -595,7 +594,7 @@ export class BoundSet {
       for (const v of vs) if (find(v) === classes[i]) theta.set(v, inst);
     }
     // A Y's bounds, which may mention the other Ys, are their glb once every Y has them.
-    ys.forEach((y, i) => { if (y) y.bounds = uppers[i].map(u => refreshTypeVars(substitute(u, theta))); });
+    ys.forEach((y, i) => { if (y) y.bounds = uppers[i].map(u => substitute(u, theta)); });
     const glbs = ys.map(y => y && glbList(this.env, y.bounds));
     if (glbs.some((g, i) => ys[i] && !g)) return this.fail();
     ys.forEach((y, i) => { if (y) y.bounds = glbs[i]!; });
@@ -686,11 +685,6 @@ function norm<T extends TypeArg>(t: T): T {
   return (t === "String" ? { className: "java/lang/String" } : t) as T;
 }
 
-/** The component type of array type `t`, if it is one. */
-function arrayComponent(t: Type): Type | undefined {
-  return typeof t === "object" && "array" in t ? t.array : undefined;
-}
-
 /** The type variables bound `b` mentions, inference variables or not. */
 function typeParamsIn(b: Bound): Set<TypeParam> {
   const out = new Set<TypeParam>();
@@ -698,20 +692,6 @@ function typeParamsIn(b: Bound): Set<TypeParam> {
   mentions(b.s, add);
   mentions(b.t, add);
   return out;
-}
-
-/**
- * The most specific array type among the supertypes of `s` (JLS 18.2.3):
- * itself, or one a type variable or an intersection has as a bound.
- */
-function arraySupertype(s: Type): Type {
-  if (arrayComponent(s) !== undefined) return s;
-  const c = classTypeOf(s);
-  for (const b of (c?.typeVar ? c.typeVar.bounds : c?.bounds) ?? []) {
-    const a = arraySupertype(b);
-    if (arrayComponent(a) !== undefined) return a;
-  }
-  return s;
 }
 
 function mentionsVar(b: Bound, v: TypeParam): boolean {

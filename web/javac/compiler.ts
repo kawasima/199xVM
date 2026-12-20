@@ -28,6 +28,9 @@ import {
   asSuper,
   classBindings,
   arrayView,
+  boundTypes,
+  cvarUpperBound,
+  wildcardOf,
   boundOf,
   classTypeOf,
   erasure,
@@ -46,7 +49,7 @@ import {
   upperBound,
 } from "./generics.js";
 import type { Bindings, GenericClass, GenericMethod } from "./generics.js";
-import { capture, classesCastable, hasDistinctParameterizations, isSubtype, isUncheckedConvertible, lub, mentions, typeKey, typeText, upward, upwardSynthetic } from "./types.js";
+import { capture, classesCastable, hasDistinctParameterizations, illFormedArgument, isSubtype, isUncheckedConvertible, lub, mentions, typeKey, typeText, upward, upwardSynthetic } from "./types.js";
 import { BoundSet } from "./infer.js";
 import type { InferenceEnv } from "./infer.js";
 import { bindUnit, capturesOf, symOf, typeNameOf, writtenTypesOf } from "./bind.js";
@@ -511,7 +514,7 @@ function isPrimitiveType(t: Type): boolean {
  */
 function isCheckedCast(ctx: CompileContext, target: Type, type: Type): boolean {
   if (typeof target !== "object") return true;
-  if ("array" in target) return isCheckedCast(ctx, target.array, typeof type === "object" && "array" in type ? type.array : { className: "java/lang/Object" });
+  if ("array" in target) return isCheckedCast(ctx, target.array, arrayView(type)?.array ?? { className: "java/lang/Object" });
   if (isSubtypeOf(ctx, target, type)) return true;
   if (target.typeVar) return false;
   const args = target.typeArgs ?? [];
@@ -581,6 +584,11 @@ function mergeTernaryType(ctx: CompileContext, a: Type, b: Type, aExpr?: Expr, b
   const rb = isPrimitiveType(b) ? boxedType(b)! : b;
   if (ra === "null") return rb;
   if (rb === "null") return ra;
+  // An operand type the other is assignable to is the type, as javac's `Attr.condType` finds it before the lub, which
+  // it is by JLS 4.10.4 too; javac's lub of a capture variable bounded by int[] and int[] is no int[].
+  const assignable = (t: Type, s: Type) => isWideningReference(ctx, t, s) || isUncheckedConvertible(genericEnv(ctx), t, s);
+  if (assignable(ra, rb)) return ra;
+  if (assignable(rb, ra)) return rb;
   return captured(ctx, lub(genericEnv(ctx), [ra, rb]));
 }
 
@@ -739,17 +747,36 @@ function memberTypeIn(ctx: CompileContext, owner: string, receiver: Type | undef
 /**
  * An argument of an invocation: its expression, when there is one, and its
  * type as a standalone expression (JLS 15.2), which a poly expression does
- * not have and is not asked for.
+ * not have and is not asked for; or, marked `result`, an expression a
+ * lambda body returns, which is checked against what its function type
+ * returns as an argument is against its parameter.
  */
 interface Arg {
   expr?: Expr;
   readonly type: Type;
+  result?: boolean;
 }
 
-/** Argument `expr`, typed only if its type as a standalone expression is asked for. */
-function argOf(ctx: CompileContext, expr: Expr): Arg {
+/** Argument `expr`, or a lambda body's `result`, typed only if its type as a standalone expression is asked for. */
+function argOf(ctx: CompileContext, expr: Expr, result?: boolean): Arg {
   let type: Type | undefined;
-  return { expr, get type() { return type ??= inferType(ctx, expr); } };
+  return { expr, get type() { return type ??= inferType(ctx, expr); }, ...result ? { result } : {} };
+}
+
+/**
+ * The type the applicability of a method checks argument `arg` by, against
+ * its parameter's type `param`: for an argument whose type is a capture
+ * variable, the variable's upper bound, unless the parameter's type is that
+ * variable. This is javac's, which has checked arguments so since JDK-6391995
+ * (`Resolve.MethodResultInfo.U`); JLS 18.5.1 keeps the capture variable,
+ * which then becomes the lower bound inference resolves a type variable to,
+ * so that `wrap(n.get())` of `B<? extends Number> n` would be a
+ * `List<capture of ? extends Number>` where javac's is a `List<Number>`. The
+ * results of a lambda body are checked by their types.
+ */
+function checkedType(arg: Arg, param: Type): Type {
+  const t = arg.type;
+  return arg.result || !classTypeOf(t)?.typeVar?.synthetic || identicalTypes(t, param) ? t : cvarUpperBound(t);
 }
 
 /** The phase of overload resolution a method is applicable in (JLS 15.12.2.2–4). */
@@ -856,8 +883,7 @@ const expressionTypes = new WeakMap<Expr, Map<string, Type>>();
  * against the function type the inference chose see the same capture
  * variables, as javac sees them by typing the body once.
  */
-function expressionType(ctx: CompileContext, e: Expr): Type {
-  const t = inferType(ctx, e);
+function expressionType(ctx: CompileContext, e: Expr, t: Type = inferType(ctx, e)): Type {
   if (!classTypeOf(t)?.typeArgs?.some(isWildcard)) return t;
   let known = expressionTypes.get(e);
   if (!known) expressionTypes.set(e, known = new Map());
@@ -1051,13 +1077,14 @@ function reduceArg(session: Session, arg: Arg, target: Type, loose: boolean): bo
   if (expr?.kind === "lambda") return reduceLambda(session, expr, target);
   if (expr?.kind === "methodRef") return reduceMethodRef(session, expr, target);
   const results = expr && polyResults(ctx, expr);
-  if (results) return results.every(r => reduceArg(session, argOf(ctx, r), target, loose));
+  if (results) return results.every(r => reduceArg(session, argOf(ctx, r, arg.result), target, loose));
   const inner = expr && polyInvocation(ctx, expr);
   if (inner) return liftInvocation(session, inner, target, expr);
   // By strict invocation an argument is not boxed (JLS 15.12.2.2); a target that is not proper is a reference type.
   if (!loose && isPrimitiveType(arg.type)) return bs.fail();
   // A lower bound with wildcards would be captured anew each time incorporation compares it, each time a different type.
-  return bs.compatible(expr ? expressionType(ctx, expr) : captured(ctx, arg.type), target);
+  const type = checkedType(arg, target);
+  return bs.compatible(expr ? expressionType(ctx, expr, type) : captured(ctx, type), target);
 }
 
 /**
@@ -1070,15 +1097,15 @@ function reduceArg(session: Session, arg: Arg, target: Type, loose: boolean): bo
 function isUncheckedArg(ctx: CompileContext, arg: Arg, target: Type): boolean {
   const e = arg.expr;
   const results = e && polyResults(ctx, e);
-  if (results) return results.some(r => isUncheckedArg(ctx, argOf(ctx, r), target));
+  if (results) return results.some(r => isUncheckedArg(ctx, argOf(ctx, r, arg.result), target));
   if (e?.kind === "lambda") {
     const fn = functionTypeOf(ctx, target);
     if (!fn || fn.returnType === "void") return false;
     const lctx = lambdaBodyContext(ctx, e, e.params.map((p, i) => p.type ?? fn.params[i]));
-    return lambdaResults(e).some(r => isUncheckedArg(lctx, argOf(lctx, r), fn.returnType));
+    return lambdaResults(e).some(r => isUncheckedArg(lctx, argOf(lctx, r, true), fn.returnType));
   }
   if (e?.kind === "methodRef" || e && polyInvocation(ctx, e)) return false;
-  return isUncheckedConvertible(genericEnv(ctx), target, arg.type);
+  return isUncheckedConvertible(genericEnv(ctx), target, checkedType(arg, target));
 }
 
 /**
@@ -1319,10 +1346,10 @@ function reduceLambda(session: Session, lambda: Expr & { kind: "lambda" }, targe
   // Each result is compatible in an assignment context (JLS 15.27.3).
   if (bs.isProper(fn.returnType)) {
     if (!results.every(r => isAssignableTo(lctx, fn.returnType, r))) return bs.fail();
-    if (results.some(r => isUncheckedArg(lctx, argOf(lctx, r), fn.returnType))) bs.uncheckedConversions++;
+    if (results.some(r => isUncheckedArg(lctx, argOf(lctx, r, true), fn.returnType))) bs.uncheckedConversions++;
     return true;
   }
-  return results.every(r => reduceArg(session, argOf(lctx, r), fn.returnType, true));
+  return results.every(r => reduceArg(session, argOf(lctx, r, true), fn.returnType, true));
 }
 
 /**
@@ -1486,12 +1513,9 @@ function memberWith(m: MethodOverload, as: (t: Type) => Type, fresh = false): Me
   let inst = as;
   if (fresh || own.some((p, i) => p.bounds.some((b, j) => !identicalTypes(b, bounds[i][j])))) {
     typeParams = own.map(p => ({ name: p.name, bounds: [] }));
-    // Twice: the second time each new type variable's erasure follows the new bounds (JLS 4.6).
-    for (let pass = 0; pass < 2; pass++) {
-      const rename: Bindings = new Map(own.map((p, i) => [p, typeVariable(typeParams[i])]));
-      typeParams.forEach((p, i) => { p.bounds = bounds[i].map(b => substitute(b, rename)); });
-      inst = t => substitute(as(t), rename);
-    }
+    const rename: Bindings = new Map(own.map((p, i) => [p, typeVariable(typeParams[i])]));
+    typeParams.forEach((p, i) => { p.bounds = bounds[i].map(b => substitute(b, rename)); });
+    inst = t => substitute(as(t), rename);
   }
   return {
     m,
@@ -1876,17 +1900,23 @@ function checkDeclaration(ctx: CompileContext, decl: ClassDecl): void {
 
 /**
  * A parameterized type is well-formed (JLS 4.5): its class is generic, with a
- * type argument for each type parameter, each within the bounds of its type
- * parameter. As javac checks them, the bounds have the type arguments as
- * written in place of the type parameters, so that `X extends Number` makes
- * `? super String` no argument for X, and in `B<?, String>` of
- * `B<X, Y extends X>` the bound of Y is `?`, which no type is below but a
- * `? super` one's. A type is below each bound; `? extends U` has a U a cast
- * from the bound may give; `? super L` an L below the bound, a type variable
- * bound taken by its upper bound. JLS 4.5 asks the same of the parameterized
- * type's capture, which javac's check differs from where a bound names
- * another type parameter. A class whose type parameters are not known is not
- * checked.
+ * type argument for each type parameter, and its capture has an upper bound
+ * for each capture variable, which is a subtype of the bounds of its type
+ * parameter. As javac checks it (`Check.firstIncompatibleTypeArg`), each type
+ * argument is first checked against its parameter's bounds with the type
+ * arguments as written in place of the type parameters (`withinBound`), and
+ * then the capture is checked to exist (`illFormedArgument`), whose
+ * variables' bounds are glbs of the written and the declared bounds. The
+ * first argument that fails either is reported. A class whose type
+ * parameters are not known is not checked.
+ *
+ * javac's substitution leaves a written wildcard where its type parameter
+ * stands, and reads it there by where it stands: within `? super` as its
+ * lower bound, none for `? extends` and `?` (`wildLowerBound`), so that
+ * `List<? super X>` with `?` for X contains what `List<?>` does, though a
+ * cast finds it distinct from `List<Integer>` (see `Wildcard.substituted`);
+ * within `? extends` and as a bound to cast to as its upper bound, which for
+ * `?` and `? super` is its capture variable's (`wildUpperBound`).
  */
 function checkTypeArguments(ctx: CompileContext, t: ClassType): void {
   const info = ctx.classDecls.has(t.className) ? undefined : getKnownClassInfo(t.className);
@@ -1899,39 +1929,79 @@ function checkTypeArguments(ctx: CompileContext, t: ClassType): void {
   // A type argument is a reference type or a wildcard (JLS 4.5.1).
   const primitive = args.find(a => !isWildcard(a) && !isRefType(a));
   if (primitive) throw new Error(`unexpected type: required reference, found ${typeName(primitive as Type)}`);
-  const bindings: Bindings = new Map(params.map((p, i) => [p, args[i]]));
-  const boundAs = (b: Type): TypeArg => {
-    const v = classTypeOf(b)?.typeVar;
-    return v && bindings.has(v) ? bindings.get(v)! : substitute(b, bindings);
+  const env = genericEnv(ctx);
+  let captured: ClassType | undefined;
+  const upper = (a: TypeArg): Type => {
+    if (!isWildcard(a)) return a;
+    if (a.wildcard === "extends") return a.bound!;
+    captured ??= classTypeOf(capture(env, t));
+    const v = classTypeOf(captured?.typeArgs?.[args.indexOf(a)] as Type)?.typeVar;
+    return v ? boundOf(v) : { className: "java/lang/Object" };
   };
-  // A type is below a wildcard bound only by its lower bound.
-  const below = (t: Type, bound: TypeArg) => isWildcard(bound)
-    ? bound.wildcard === "super" && isSubtypeOf(ctx, bound.bound!, t)
-    : isSubtypeOf(ctx, bound, t);
-  // The upper bound of a type variable bound, with wildcards in place of the type variables it names.
-  const relaxed = (b: Type): Type => {
-    if (!classTypeOf(b)?.typeVar) return b;
-    let u = b;
-    for (let c = classTypeOf(u); c?.typeVar; c = classTypeOf(u)) u = boundOf(c.typeVar);
-    return upward(genericEnv(ctx), u, () => true);
+  const written = (b: Type): TypeArg => {
+    const c = classTypeOf(b);
+    const i = c?.typeVar ? params.indexOf(c.typeVar) : -1;
+    if (i >= 0) return args[i];
+    if (isArrayType(b)) return { array: upper(written(b.array)) };
+    if (!c?.typeArgs) return b;
+    return { ...c, typeArgs: c.typeArgs.map(a => {
+      if (!isWildcard(a)) return written(a);
+      if (!a.bound) return a;
+      const w = written(a.bound);
+      if (!isWildcard(w)) return wildcardOf(a.wildcard, w);
+      if (a.wildcard === "super") return w.wildcard === "super" ? { ...w, substituted: true } : { wildcard: "any", substituted: true };
+      return wildcardOf("extends", upper(w));
+    }) };
   };
-  params.forEach((p, i) => {
-    const arg = args[i];
-    const within = (b: Type) => {
-      const bound = boundAs(b);
-      if (!isWildcard(arg)) return below(arg, bound);
-      if (arg.wildcard === "any") return true;
-      if (arg.wildcard === "extends") return isCastable(ctx, arg.bound!, upperBound(bound));
-      const lower = arg.bound!;
-      const v = classTypeOf(lower)?.typeVar;
-      if (v) return isCastable(ctx, relaxed(upperBound(bound)), boundOf(v));
-      return isWildcard(bound) ? below(lower, bound) : isSubtypeOf(ctx, relaxed(bound), lower);
-    };
-    if (!p.bounds.every(within)) {
-      const written = isWildcard(arg) ? `? ${arg.wildcard}${arg.bound ? ` ${typeName(arg.bound)}` : ""}` : typeName(arg);
-      throw new Error(`type argument ${written} is not within bounds of type-variable ${p.name}`);
-    }
-  });
+  let bad = params.findIndex((p, i) => !p.bounds.every(b => {
+    const bound = written(b);
+    return withinBound(ctx, args[i], bound, upper(bound));
+  }));
+  if (bad < 0) bad = illFormedArgument(env, t) ?? -1;
+  if (bad < 0) return;
+  const arg = args[bad];
+  const text = isWildcard(arg) ? `? ${arg.wildcard}${arg.bound ? ` ${typeName(arg.bound)}` : ""}` : typeName(arg);
+  throw new Error(`type argument ${text} is not within bounds of type-variable ${params[bad].name}`);
+}
+
+/**
+ * Whether type argument `a` is within `bound`, a bound of its type parameter
+ * with the written type arguments in place of the type parameters, which
+ * may make it a wildcard, `upper` its upper bound (javac's
+ * `Check.checkExtends`): a type is a subtype of it; `? extends U` may be cast
+ * to its upper bound; `? super L` is not proven to be no subtype of it
+ * (`notSoftSubtype`).
+ */
+function withinBound(ctx: CompileContext, a: TypeArg, bound: TypeArg, upper: Type): boolean {
+  if (!isWildcard(a)) return isSubtypeOfArg(ctx, bound, a);
+  if (a.wildcard === "any") return true;
+  if (a.wildcard === "extends") return isCastable(ctx, a.bound!, upper);
+  return !notSoftSubtype(ctx, a.bound!, bound);
+}
+
+/** `sub` is a subtype of `sup`, which may be a wildcard: then of its lower bound, the one type known to be below it. */
+function isSubtypeOfArg(ctx: CompileContext, sup: TypeArg, sub: Type): boolean {
+  if (!isWildcard(sup)) return isSubtypeOf(ctx, sup, sub);
+  return sup.wildcard === "super" && isSubtypeOf(ctx, sup.bound!, sub);
+}
+
+/**
+ * Whether no type that `t` may stand for can be a subtype of `s` (javac's
+ * `Types.notSoftSubtype`): a type variable may stand for a type below its
+ * bound, so it is one only where its bound cannot be cast to `s`; a type is
+ * one where it is no subtype of `s`. A type variable `s` stands as its
+ * upper bound with wildcards for the type variables that names (`relaxBound`).
+ */
+function notSoftSubtype(ctx: CompileContext, t: Type, s: TypeArg): boolean {
+  const relaxed = (u: TypeArg): TypeArg => {
+    if (isWildcard(u) || !classTypeOf(u)?.typeVar) return u;
+    let b: Type = u;
+    for (let c = classTypeOf(b); c?.typeVar; c = classTypeOf(b)) b = boundOf(c.typeVar);
+    return upward(genericEnv(ctx), b, () => true);
+  };
+  const v = classTypeOf(t)?.typeVar;
+  if (v) return !isCastable(ctx, upperBound(relaxed(s)), boundOf(v));
+  return !isSubtypeOfArg(ctx, relaxed(s), t);
 }
 
 /**
@@ -3460,11 +3530,11 @@ function isStatementExpression(e: Expr): boolean {
 function isInvocationCompatible(ctx: CompileContext, param: Type, a: Arg, loose: boolean): boolean {
   const argExpr = a.expr;
   if (argExpr && isFunctionalArg(argExpr)) return isFunctionalArgCompatible(ctx, param, argExpr);
-  const poly = argExpr && polyResults(ctx, argExpr)?.every(r => isInvocationCompatible(ctx, param, argOf(ctx, r), loose));
+  const poly = argExpr && polyResults(ctx, argExpr)?.every(r => isInvocationCompatible(ctx, param, argOf(ctx, r, a.result), loose));
   if (poly !== undefined) return poly;
   const inv = argExpr && polyInvocation(ctx, argExpr);
   if (inv) return isPolyCompatible(ctx, inv, param, loose);
-  const arg = a.type;
+  const arg = checkedType(a, param);
   if (isPrimitiveType(param) && isPrimitiveType(arg) && isPrimitiveWidening(param, arg)) return true;
   // A reference converts by widening, and a raw type to a parameterization of it by unchecked conversion (JLS 5.3).
   if (!isPrimitiveType(param) && !isPrimitiveType(arg) && (isWideningReference(ctx, param, arg) || isUncheckedConvertible(genericEnv(ctx), param, arg))) return true;
@@ -3581,8 +3651,8 @@ function checkAssignable(ctx: CompileContext, target: Type, expr: Expr, what: st
 function isCastable(ctx: CompileContext, target: Type, type: Type): boolean {
   // A cast to or from a type variable is one to or from its bound, and one to or from an intersection type to or from each of its types (JLS 5.5.1).
   const [t, s] = [classTypeOf(target), classTypeOf(type)];
-  if (t && (t.typeVar || t.bounds)) return memberTypes(t).every(b => isCastable(ctx, b, type));
-  if (s && (s.typeVar || s.bounds)) return memberTypes(s).every(b => isCastable(ctx, target, b));
+  if (t && (t.typeVar || t.bounds)) return boundTypes(t).every(b => isCastable(ctx, b, type));
+  if (s && (s.typeVar || s.bounds)) return boundTypes(s).every(b => isCastable(ctx, target, b));
   if (isPrimitiveType(target) && isPrimitiveType(type)) {
     return target === type || (target !== "boolean" && type !== "boolean");
   }
@@ -3591,8 +3661,12 @@ function isCastable(ctx: CompileContext, target: Type, type: Type): boolean {
     return unboxed ? isPrimitiveWidening(target, unboxed) : isWideningReference(ctx, type, boxedType(target)!);
   }
   if (isPrimitiveType(type)) return isWideningReference(ctx, target, boxedType(type)!);
-  // No two supertypes of the types are provably distinct parameterizations of one generic class (JLS 5.5.1).
-  if (s && t && hasDistinctParameterizations(genericEnv(ctx), s, t)) return false;
+  // No two supertypes of the types are provably distinct parameterizations of one generic class (JLS 5.5.1). javac
+  // casts still when the type whose erasure is a subtype of the other's is a subtype of it (`Types.isCastable`).
+  if (s && t && hasDistinctParameterizations(genericEnv(ctx), s, t)) {
+    if (genericEnv(ctx).supertypesOf(s.className).includes(t.className)) return isSubtypeOf(ctx, t, s);
+    return genericEnv(ctx).supertypesOf(t.className).includes(s.className) && isSubtypeOf(ctx, s, t);
+  }
   if (type === "null" || isWideningReference(ctx, target, type) || isWideningReference(ctx, type, target)) return true;
   if (isArrayType(target) && isArrayType(type)) {
     return !isPrimitiveType(target.array) && !isPrimitiveType(type.array) && isCastable(ctx, target.array, type.array);
