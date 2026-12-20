@@ -2958,7 +2958,7 @@ function resolveName(ctx: CompileContext, name: string, node?: Expr): LocalVar |
   }
   if (field.isStatic) return { owner: cls, name, field, valueType: field.type };
   if (cls === ctx.className && ctx.ownerIsStatic) throw noCurrentInstance(ctx, `variable '${name}'`, name);
-  enclosingInstancePath(ctx, cls === ctx.className ? undefined : cls);
+  enclosingInstancePath(ctx, cls === ctx.className ? undefined : cls, `variable '${name}'`);
   const receiver: Expr = cls === ctx.className ? { kind: "this" } : { kind: "this", qualifier: cls };
   const valueType = field.owner === cls ? field.type : memberType(ctx, field.type, field.owner, thisTypeOf(ctx, cls));
   return { owner: cls, name, field, valueType, receiver };
@@ -3000,14 +3000,19 @@ function noCurrentInstance(ctx: CompileContext, what: string, name: string): Err
 /**
  * The classes whose enclosing instances lead from `this` to the innermost
  * enclosing instance of `qualifier`, none for `this` itself; an error where
- * there is no such instance (JLS 15.8.3, 15.8.4, 8.1.3).
+ * there is no such instance (JLS 15.8.3, 15.8.4, 8.1.3): where a class
+ * between is static or declared in a static context, the code is in a
+ * static context for `what` of `qualifier`.
  */
-function enclosingInstancePath(ctx: CompileContext, qualifier?: string): ClassDecl[] {
-  if (ctx.ownerIsStatic) throw noCurrentInstance(ctx, "variable this", "this");
+function enclosingInstancePath(ctx: CompileContext, qualifier?: string, what = "variable this"): ClassDecl[] {
+  if (ctx.ownerIsStatic) throw noCurrentInstance(ctx, what, "this");
   const path: ClassDecl[] = [];
   for (let cls = ctx.className; qualifier && !isClassSupertype(ctx, qualifier, cls);) {
     const decl = ctx.classDecls.get(cls);
-    if (!decl?.outer || !decl.hasEnclosingInstance) throw new Error(`No enclosing instance of type ${qualifier.replace(/\//g, ".")} is in scope`);
+    if (!decl?.outer || !decl.hasEnclosingInstance && decl.inEarlyConstruction) {
+      throw new Error(`No enclosing instance of type ${qualifier.replace(/\//g, ".")} is in scope`);
+    }
+    if (!decl.hasEnclosingInstance) throw new Error(`Non-static ${what} cannot be referenced from a static context`);
     path.push(decl);
     cls = decl.outer;
   }
@@ -4890,6 +4895,7 @@ function resolveCallIn(ctx: CompileContext, expr: Expr & { kind: "call" }): Call
       const method = resolve(cls, thisTypeOf(ctx, cls));
       if (method.isStatic) return { kind: "static", owner: cls, method };
       if (cls === ctx.className && ctx.ownerIsStatic) throw staticContext();
+      if (cls !== ctx.className) enclosingInstancePath(ctx, cls, `method '${expr.method}'`);
       return { kind: "virtual", owner: cls, method, receiver: cls === ctx.className ? { kind: "this" } : { kind: "this", qualifier: cls } };
     }
     // The methods all the imports of one kind name are the candidates together (JLS 6.4.1, 15.12.2.1).
@@ -6164,7 +6170,7 @@ function counted(items: number[][]): number[] {
 function classFlags(decl: ClassDecl, nested: boolean): number {
   const access = decl.access === "public" ? 0x0001 : decl.access === "protected" ? 0x0004 : decl.access === "private" ? 0x0002 : 0;
   let flags = nested ? access : (access & 0x0005 ? 0x0001 : 0);
-  if (nested && decl.outer && !decl.hasEnclosingInstance && !decl.isLocal) flags |= 0x0008;
+  if (nested && decl.isStatic) flags |= 0x0008;
   if (decl.kind === "interface" || decl.kind === "annotation") {
     flags |= 0x0600 | (decl.kind === "annotation" ? 0x2000 : 0); // ACC_INTERFACE | ACC_ABSTRACT, ACC_ANNOTATION
   } else {

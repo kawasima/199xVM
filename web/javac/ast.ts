@@ -72,12 +72,26 @@ export interface ClassDecl {
   /** Binary name of the class whose body declares this one. */
   outer?: string;
   /**
+   * Static (JLS 8.1.1.4, 8.1.3): a nested class or interface declared
+   * static, or static by its kind or place, as an interface, enum or record
+   * is and a member of an interface is (JLS 8.5.1, 8.9, 8.10, 9.5, 14.3).
+   * Neither a top-level class nor an anonymous class is static. A nested
+   * class that is not static is inner.
+   */
+  isStatic?: boolean;
+  /**
    * With an enclosing instance (JLS 8.1.3, 15.9.2): an inner class not
    * declared in a static context. This is not the negation of being static:
    * a top-level class is not static and has none, and neither has a local
    * class declared in a static method, which is inner.
    */
   hasEnclosingInstance?: boolean;
+  /**
+   * Declared in an early construction context (JLS 8.8.7.1): a local or
+   * anonymous class in a constructor's prologue, which has no enclosing
+   * instance of the class being constructed, though not static nor in a static context.
+   */
+  inEarlyConstruction?: boolean;
   /** Declared in a block, or by a class instance creation (JLS 14.3, 15.9.5). */
   isLocal?: boolean;
   access?: "public" | "protected" | "private";

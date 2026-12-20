@@ -58,7 +58,7 @@ export const createdOuterOf = new WeakMap<Expr, ClassType>();
  * themselves.
  */
 export function genericOuterOf(decl: ClassDecl, lookup: (cls: string) => ClassDecl | undefined): string | undefined {
-  if (!decl.outer || !decl.hasEnclosingInstance || decl.isLocal || decl.kind !== "class") return undefined;
+  if (!decl.outer || decl.isStatic || decl.isLocal) return undefined;
   const o = lookup(decl.outer);
   return o && (o.typeParams?.length || genericOuterOf(o, lookup)) ? decl.outer : undefined;
 }
@@ -478,12 +478,15 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     register(decl);
     header(decl, outer);
   };
-  /** Add `decl` to the classes of the unit, whose binary names are distinct: two member types of one name in one body are one error (JLS 8.5, 9.5, 13.1). */
+  /**
+   * Add `decl` to the classes of the unit, whose binary names are distinct
+   * (JLS 13.1). The parser rejects the declarations whose names the language
+   * forbids and names each local and anonymous class apart, so that two
+   * classes of one binary name are a member of a local class named as
+   * another class of the unit, which javac rejects too.
+   */
   const register = (decl: ClassDecl): void => {
-    if (classes.has(decl.name)) {
-      const shown = (name: string) => name.replace(/\//g, ".").replace(/\$/g, ".");
-      throw new Error(decl.outer ? `${decl.simpleName} is already defined in ${shown(decl.outer)}` : `duplicate class: ${shown(decl.name)}`);
-    }
+    if (classes.has(decl.name)) throw new Error(`duplicate class: ${decl.name.replace(/\//g, ".")}`);
     classes.set(decl.name, decl);
     order.push(decl);
   };
@@ -625,9 +628,12 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
 
   /** Bind a simple name in an expression (JLS 6.5.6.1): a local in scope, else a field of a class around it, else a type. */
   const name = (e: Expr & { kind: "ident" }, scope: Scope, frame: Frame): void => {
+    // A local of a method is not used from a static member or a static class declared within it (JLS 6.5.6.1, 8.1.3).
+    let fromStatic = false;
     for (let s: Scope | undefined = scope; s; s = s.parent) {
       const sym = s.vars?.get(e.name);
       if (sym) {
+        if (fromStatic) throw new Error(`Non-static variable '${e.name}' cannot be referenced from a static context`);
         symOf.set(e, sym);
         use(sym, frame);
         return;
@@ -637,6 +643,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         fieldOf.set(e, field);
         return;
       }
+      fromStatic ||= !!s.isStatic || !!s.cls?.isStatic;
     }
     const imported = importedField(e.name);
     if (imported) {
@@ -845,7 +852,11 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
 
   /** A class declared in a constructor's prologue has no enclosing instance of the class being constructed (JLS 8.1.3, 15.9.2). */
   const inPrologue = (decl: ClassDecl, frame: Frame): void => {
-    for (let f: Frame | undefined = frame; f && f.cls === frame.cls; f = f.parent) if (f.early) decl.hasEnclosingInstance = false;
+    for (let f: Frame | undefined = frame; f && f.cls === frame.cls; f = f.parent) {
+      if (!f.early) continue;
+      decl.hasEnclosingInstance = false;
+      decl.inEarlyConstruction = true;
+    }
   };
 
   /**
@@ -885,10 +896,10 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     });
   };
 
-  /** Whether class `cls` is an inner member class, which has an enclosing instance (JLS 8.1.3). */
+  /** Whether class `cls` is an inner member class, which has an enclosing instance (JLS 8.1.3, 8.5). */
   const isInner = (cls: string): boolean => {
     const decl = classes.get(cls);
-    return decl ? !!decl.hasEnclosingInstance : !!getKnownClassInfo(cls)?.outer;
+    return decl ? !!decl.outer && !decl.isLocal && !decl.isStatic : !!getKnownClassInfo(cls)?.outer;
   };
 
   /** `scope` as it is now: the declarations later in its blocks are not in it (JLS 6.3). */
@@ -922,7 +933,10 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         }
         return scope;
       case "localClass": {
-        if (scope.types?.has(s.decl.simpleName)) throw new Error(`Duplicate class: ${s.decl.simpleName}`);
+        // A local class is not named as another local class in scope, but in a class declared within its scope (JLS 14.3).
+        for (let o: Scope | undefined = scope; o && !o.cls; o = o.parent) {
+          if (o.types?.has(s.decl.simpleName)) throw new Error(`${s.decl.kind === "annotation" ? "@interface" : s.decl.kind} ${s.decl.simpleName} is already defined in the scope`);
+        }
         (scope.types ??= new Map()).set(s.decl.simpleName, s.decl.name);
         localClass(s.decl, scope, frame);
         return scope;

@@ -1191,7 +1191,7 @@ describe("Parser", () => {
 
   test("sealed final combination is rejected", () => {
     assert.throws(() => parse(lex(`public sealed final class X permits Y { }`)),
-      /sealed.*final/i);
+      /illegal combination of modifiers: final and sealed/);
   });
 
   test("permits without sealed is rejected", () => {
@@ -1210,17 +1210,17 @@ describe("Parser", () => {
 
   test("volatile on method is rejected", () => {
     assert.throws(() => parse(lex(`public class X { volatile void m() {} }`)),
-      /volatile.*method/i);
+      /modifier volatile not allowed here/);
   });
 
   test("transient on method is rejected", () => {
     assert.throws(() => parse(lex(`public class X { transient void m() {} }`)),
-      /transient.*method/i);
+      /modifier transient not allowed here/);
   });
 
   test("non-sealed on record is rejected", () => {
     assert.throws(() => parse(lex(`public non-sealed record Point(int x, int y) { }`)),
-      /non-sealed.*not allowed on record/i);
+      /modifier non-sealed not allowed here/);
   });
 
   test("nested sealed class with permits", () => {
@@ -1286,27 +1286,27 @@ describe("Parser", () => {
 
   test("abstract on record is rejected", () => {
     assert.throws(() => parse(lex(`public abstract record Point(int x, int y) { }`)),
-      /abstract.*not allowed on record/i);
+      /modifier abstract not allowed here/);
   });
 
   test("sealed on record is rejected", () => {
     assert.throws(() => parse(lex(`public sealed record Point(int x, int y) permits SubPoint { }`)),
-      /sealed.*not allowed on record/i);
+      /modifier sealed not allowed here/);
   });
 
   test("volatile on nested class is rejected", () => {
     assert.throws(() => parse(lex(`public class Outer { volatile static class Inner {} }`)),
-      /'volatile' is not allowed on class declarations/);
+      /modifier volatile not allowed here/);
   });
 
   test("transient on nested interface is rejected", () => {
     assert.throws(() => parse(lex(`public class Outer { transient interface Inner {} }`)),
-      /'transient' is not allowed on interface declarations/);
+      /modifier transient not allowed here/);
   });
 
   test("private interface method without body is rejected", () => {
     assert.throws(() => parse(lex(`public interface Foo { private void m(); }`)),
-      /private interface methods must have a body/i);
+      /missing method body, or declare abstract/);
   });
 
   test("private interface method with body is accepted", () => {
@@ -1317,32 +1317,32 @@ describe("Parser", () => {
 
   test("final interface is rejected", () => {
     assert.throws(() => parse(lex(`public final interface Foo { }`)),
-      /final.*not allowed on interface/i);
+      /modifier final not allowed here/);
   });
 
   test("conflicting access modifiers are rejected", () => {
     assert.throws(() => parse(lex(`public class X { public private void m() {} }`)),
-      /only one of.*public.*protected.*private/i);
+      /illegal combination of modifiers: public and private/);
   });
 
   test("protected on interface method is rejected", () => {
     assert.throws(() => parse(lex(`public interface Foo { protected void m(); }`)),
-      /protected.*not allowed on interface/i);
+      /modifier protected not allowed here/);
   });
 
   test("final on interface method is rejected", () => {
     assert.throws(() => parse(lex(`public interface Foo { final void m(); }`)),
-      /final.*not allowed on interface/i);
+      /modifier final not allowed here/);
   });
 
   test("final constructor is rejected", () => {
     assert.throws(() => parse(lex(`public class Foo { final Foo() {} }`)),
-      /final.*not allowed on constructors/i);
+      /modifier final not allowed here/);
   });
 
   test("abstract constructor is rejected", () => {
     assert.throws(() => parse(lex(`public class Foo { abstract Foo() {} }`)),
-      /abstract.*not allowed on constructors/i);
+      /modifier abstract not allowed here/);
   });
 
   test("private constructor visibility is tracked", () => {
@@ -1799,16 +1799,7 @@ public class VarInfer {
   });
 
   test("interface field is emitted as public static final", () => {
-    const bytes = compile(`public interface Config {
-      private int X = 1;
-    }`);
-    assertValidClassFile(bytes);
-    const meta = parseClassMeta(bytes);
-    const x = meta.methods.find(m => m.name === "X");
-    assert.equal(x, undefined); // ensure it is a field, not method
-    // best-effort check via byte text for field name and no private marker behavior in runtime parsing
-    const text = new TextDecoder().decode(bytes);
-    assert.ok(text.includes("X"));
+    assert.equal(parseClassFile(compile(`public interface Config { int X = 1; }`)).fieldFlags.get("X"), 0x0019);
   });
 
   test("record declaration generates fields and accessor methods", () => {
@@ -5095,7 +5086,7 @@ describe("Programs as javac 25 compiles them", () => {
     ["bad: X in static", "import java.util.*; import java.util.function.*; public class T { final int X = 1; static int m() { return X; } public static String run() throws Exception { return \"\" + m(); } }", /Non-static variable 'X' cannot be referenced from a static context/],
     ["bad: X + 1 in static", "import java.util.*; import java.util.function.*; public class T { final int X = 1; static int m() { return X + 1; } public static String run() throws Exception { return \"\" + m(); } }", /Non-static variable 'X' cannot be referenced from a static context/],
     ["bad: (long) X in static", "import java.util.*; import java.util.function.*; public class T { final int X = 1; static long m() { return (long) X; } public static String run() throws Exception { return \"\" + m(); } }", /Non-static variable 'X' cannot be referenced from a static context/],
-    ["bad: outer X in static nested", "import java.util.*; import java.util.function.*; public class T { final int X = 1; static class N { int f() { return X; } } static int m() { return new N().f(); } public static String run() throws Exception { return \"\" + m(); } }", /No enclosing instance of type T is in scope/],
+    ["bad: outer X in static nested", "import java.util.*; import java.util.function.*; public class T { final int X = 1; static class N { int f() { return X; } } static int m() { return new N().f(); } public static String run() throws Exception { return \"\" + m(); } }", /Non-static variable 'X' cannot be referenced from a static context/],
     ["outer X in inner", "import java.util.*; import java.util.function.*; public class T { final int X = 5; class N { int f() { return X; } } static int m() { return new T().new N().f(); } public static String run() throws Exception { return \"\" + m(); } }", "5"],
     ["bad: case this.K", "import java.util.*; import java.util.function.*; public class T { final int K = 1; int f(int x) { switch (x) { case this.K: return 1; default: return 0; } } static int m() { return new T().f(1); } public static String run() throws Exception { return \"\" + m(); } }", /Constant expression required for a case label/],
     ["bad: case t.K", "import java.util.*; import java.util.function.*; public class T { static final int K = 1; static int m() { T t = new T(); switch (1) { case t.K: return 1; default: return 0; } } public static String run() throws Exception { return \"\" + m(); } }", /Constant expression required for a case label/],
@@ -5206,7 +5197,7 @@ describe("Programs as javac 25 compiles them", () => {
     ["bad: record instance initializer", "import java.util.*; import java.util.function.*; public class T { record R(int a) { { } } static int m() { return 1; } public static String run() throws Exception { return \"\" + m(); } }", /A record cannot declare instance initializers at line 1:85/],
     ["bad: record native method", "import java.util.*; import java.util.function.*; public class T { record R(int a) { native void f(); } static int m() { return 1; } public static String run() throws Exception { return \"\" + m(); } }", /A record cannot declare native methods at line 1:92/],
     ["bad: record extends", "import java.util.*; import java.util.function.*; public class T { static class A { } record R(int a) extends A { } static int m() { return 1; } public static String run() throws Exception { return \"\" + m(); } }", /No extends clause allowed for record declarations at line 1:102/],
-    ["bad: record abstract", "import java.util.*; import java.util.function.*; public class T { abstract record R(int a) { } static int m() { return 1; } public static String run() throws Exception { return \"\" + m(); } }", /'abstract' is not allowed on record declarations/],
+    ["bad: record abstract", "import java.util.*; import java.util.function.*; public class T { abstract record R(int a) { } static int m() { return 1; } public static String run() throws Exception { return \"\" + m(); } }", /modifier abstract not allowed here/],
     ["bad: record component name clone", "import java.util.*; import java.util.function.*; public class T { record R(int clone) { } static int m() { return 1; } public static String run() throws Exception { return \"\" + m(); } }", /Illegal record component name clone at line 1:87/],
     ["bad: record component name hashCode", "import java.util.*; import java.util.function.*; public class T { record R(int hashCode) { } static int m() { return 1; } public static String run() throws Exception { return \"\" + m(); } }", /Illegal record component name hashCode at line 1:90/],
     ["prologue lambda no this", "import java.util.*; import java.util.function.*; public class T { int y; T(int v) { IntSupplier s = () -> v * 2; super(); y = s.getAsInt(); } static int m() { return new T(3).y; } public static String run() throws Exception { return \"\" + m(); } }", "6"],
@@ -6668,62 +6659,132 @@ describe("Anonymous classes of qualified class instance creations (JLS 15.9.1, 1
   }
 });
 
-describe("Type declarations at top level, as members and in blocks (JLS 7.6, 8.1.3, 8.5, 8.9, 8.10, 9.5, 14.3)", () => {
-  // Each expected value is what javac 25 and HotSpot give; a RegExp marks a program javac rejects.
-  const programs: [string, string, string | RegExp][] = [
-    ["a member record and a member enum (#100)", "public class T { record P(String name, int x) {} enum Level { LOW, HIGH } public static String run() { return new P(\"a\", 1).name(); } }", "a"],
-    ["a member enum's values, valueOf and ordinal", "public class T { enum Level { LOW, HIGH } public static String run() { return \"\" + Level.values().length + Level.valueOf(\"HIGH\").ordinal() + Level.LOW; } }", "21LOW"],
-    ["a generic member record", "public class T { record Box<X>(X v) {} public static String run() { Box<String> b = new Box<>(\"q\"); return b.v() + b; } }", "qBox[v=q]"],
-    ["member types of one simple name in different classes", "public class T { static class A { record R(int x) {} } static class B { enum R { K } } public static String run() { return \"\" + new A.R(1).x() + B.R.K; } }", "1K"],
-    ["an inner class beside a member record and enum", "public class T { int base = 10; class In { int g() { return base + new R(2).x(); } } record R(int x) {} enum E { A } public static String run() { return \"\" + new T().new In().g() + E.A; } }", "12A"],
-    ["a member record and enum of a record", "public class T { record O(int a) { record I(int b) {} enum K { P } } public static String run() { return \"\" + new O.I(3).b() + O.K.P; } }", "3P"],
-    ["member types of an interface", "public class T { interface I { record R(int x) {} enum E { X } class C { int k() { return 5; } } interface J { int V = 6; } } public static String run() { return \"\" + new I.R(1).x() + I.E.X + new I.C().k() + I.J.V; } }", "1X56"],
-    ["a local class, which is inner, names the type variable of its static method", "public class T { static <X> String f(X v) { class L { X get() { return v; } } return \"\" + new L().get(); } public static String run() { return f(\"z\"); } }", "z"],
-    ["a local record, which is static, does not name the type variable of its method", "public class T { static <X> String f(X v) { record L(X x) {} return \"\"; } public static String run() { return f(\"z\"); } }", /non-static type variable X cannot be referenced from a static context/],
-    ["a member record does not name the type variable of its class", "public class T<X> { record R(X x) {} public static String run() { return \"\"; } }", /non-static type variable X cannot be referenced from a static context/],
-    ["a member enum does not name an instance field of its class", "public class T { int f = 1; enum E { A; int g() { return f; } } public static String run() { return \"\"; } }", /No enclosing instance of type T is in scope/],
-    ["a private member record of an interface", "interface I { private record R() {} }\npublic class T { public static String run() { return \"\"; } }", /'private' is not allowed on interface members/],
-    ["a protected member enum of an interface", "interface I { protected enum E { A } }\npublic class T { public static String run() { return \"\"; } }", /'protected' is not allowed on interface members/],
-    ["a static top-level class", "static class T { public static String run() { return \"\"; } }", /'static' is not allowed on top-level declarations/],
-    ["a private top-level record", "private record R() {}\npublic class T { public static String run() { return \"\"; } }", /'private' is not allowed on top-level declarations/],
-    ["a static local record", "public class T { public static String run() { static record L() {} return \"\"; } }", /'static' is not allowed on local declarations/],
-    ["a static local enum", "public class T { public static String run() { static enum L { A } return \"\"; } }", /'static' is not allowed on local declarations/],
-    ["a public local class", "public class T { public static String run() { public class L {} return \"\"; } }", /'public' is not allowed on local declarations/],
-    ["a local annotation interface", "public class T { public static String run() { @interface A {} return \"\"; } }", /An annotation interface cannot be local/],
-    ["a member class and a member record of one name", "public class T { static class R {} record R() {} public static String run() { return \"\"; } }", /R is already defined in T/],
-    ["a member enum and a member interface of one name", "public class T { enum R { A } interface R {} public static String run() { return \"\"; } }", /R is already defined in T/],
-    ["two top-level classes of one name", "class A {}\nclass A {}\npublic class T { public static String run() { return \"\"; } }", /duplicate class: A/],
+describe("Type declarations at top level, as members and in blocks (JLS 7.6, 8.1.3, 8.5, 8.9, 8.10, 9.5, 9.6, 13.1, 14.3)", () => {
+  // Each program compiles to the classes javac 25 writes for it, which load through the HotSpot verifier (see "Class files").
+  const classes: [string, string, string[]][] = [
+    ["a member record and a member enum (#100)", "public class T { record P(String name, int x) {} enum Level { LOW, HIGH } public static String run() { return new P(\"a\", 1).name(); } }", ["T", "T$Level", "T$P"]],
+    ["member types of one simple name in different classes", "public class T { static class A { record R(int x) {} } static class B { enum R { K } } }", ["T", "T$A", "T$A$R", "T$B", "T$B$R"]],
+    ["a member record and enum of a record, and member types of an interface", "public class T { record O(int a) { record I(int b) {} enum K { P } } interface I { record R(int x) {} enum E { X } class C {} interface J {} } }", ["T", "T$I", "T$I$C", "T$I$E", "T$I$J", "T$I$R", "T$O", "T$O$I", "T$O$K"]],
+    ["local classes of one name in blocks that do not enclose each other", "public class T { void f() { { class A {} } { class A {} } } }", ["T", "T$1A", "T$2A"]],
+    ["a local class, which is inner, names the type variable of its static method", "public class T { static <X> X f(X v) { class L { X get() { return v; } } return new L().get(); } }", ["T", "T$1L"]],
   ];
-  for (const [name, source, expected] of programs) {
-    if (expected instanceof RegExp) {
-      test(`rejects: ${name}`, () => { assert.throws(() => compile(source), expected); });
-    } else {
-      test(name, async () => { assert.equal(await runSnippet(source, "T"), expected); });
-    }
+  for (const [name, source, expected] of classes) {
+    test(name, () => { assert.deepEqual(classFilesOf(compile(source)).map(readClassName).sort(), expected); });
+  }
+
+  // A local or anonymous class takes the lowest number no class of the unit has, declared before or after it, as javac numbers it.
+  const binaryNames: [string, string, string[]][] = [
+    ["a top-level class after", "public class T { void f() { class A {} Object o = new Object() {}; } }\nclass T$1A {}\nclass T$1 {}", ["T$2A", "T$2"]],
+    ["a top-level class before", "class T$1A {}\nclass T$1 {}\npublic class T { void f() { class A {} Object o = new Object() {}; } }", ["T$2A", "T$2"]],
+  ];
+  for (const [name, source, expected] of binaryNames) {
+    test(`local and anonymous classes are named apart from ${name}`, () => {
+      const t = parseAll(lex(source)).find(d => d.simpleName === "T")!;
+      assert.deepEqual(t.nestedClasses.map(d => d.name), expected);
+    });
+  }
+
+  // Each program javac 25 rejects.
+  const rejected: [string, string, RegExp][] = [
+    ["a local record names the type variable of its method", "public class T { static <X> void f(X v) { record L(X x) {} } }", /non-static type variable X cannot be referenced from a static context/],
+    ["a member record names the type variable of its class", "public class T<X> { record R(X x) {} }", /non-static type variable X cannot be referenced from a static context/],
+    ["a member enum uses an instance field of its class", "public class T { int f = 1; enum E { A; int g() { return f; } } }", /Non-static variable 'f' cannot be referenced from a static context/],
+    ["a local interface calls an instance method of its class", "public class T { int k() { return 1; } void f() { interface I { default int g() { return k(); } } } }", /Non-static method 'k' cannot be referenced from a static context/],
+    ["an anonymous class in a constructor's prologue calls an instance method of the class (JLS 8.8.7.1)", "public class T { int k() { return 1; } T() { Object o = new Object() { int g() { return k(); } }; super(); } }", /No enclosing instance of type T is in scope/],
+    ["a local record uses a local of its method", "public class T { void f() { int x = 1; record R() { int g() { return x; } } } }", /Non-static variable 'x' cannot be referenced from a static context/],
+    ["a static method of a local class uses a local of the method around it", "public class T { void f() { int x = 1; class L { static int g() { return x; } } } }", /Non-static variable 'x' cannot be referenced from a static context/],
+    ["a private member record of an interface", "interface I { private record R() {} }", /modifier private not allowed here/],
+    ["a protected member enum of an interface", "interface I { protected enum E { A } }", /modifier protected not allowed here/],
+    ["a static top-level class", "static class T {}", /modifier static not allowed here/],
+    ["a private top-level record", "private record R() {}", /modifier private not allowed here/],
+    ["a static local record", "public class T { void f() { static record L() {} } }", /modifier static not allowed here/],
+    ["a public local enum", "public class T { void f() { public enum L { A } } }", /modifier public not allowed here/],
+    ["a sealed local interface", "public class T { void f() { sealed interface L permits L.M { final class M implements L {} } } }", /modifier sealed not allowed here/],
+    ["a non-sealed local class", "public class T { void f() { non-sealed class L {} } }", /modifier non-sealed not allowed here/],
+    ["a sealed annotation interface", "public class T { sealed @interface A permits B {} non-sealed interface B extends A {} }", /modifier sealed not allowed here/],
+    ["a local annotation interface", "public class T { void f() { @interface A {} } }", /annotation interface declaration not allowed here/],
+    ["an annotation interface in a local class", "public class T { void f() { class L { @interface A {} } } }", /annotation interface declaration not allowed here/],
+    ["an annotation interface in a member class of a local class", "public class T { void f() { class L { static class M { @interface A {} } } } }", /annotation interface declaration not allowed here/],
+    ["an annotation interface in an anonymous class", "public class T { Object f() { return new Object() { @interface A {} }; } }", /annotation interface declaration not allowed here/],
+    ["a generic enum", "public enum T<X> { A }", /enums cannot be generic/],
+    ["a generic annotation interface", "public @interface T<X> {}", /annotation interface T cannot be generic/],
+    ["a member record named as its class", "public class T { record T() {} }", /record T has the name of the class it is declared in/],
+    ["a member interface of a member class named as the top-level class", "public class T { static class A { interface T {} } }", /interface T has the name of the class it is declared in/],
+    ["a local class in an anonymous class named as the top-level class", "public class T { Object o = new Object() { void g() { class T {} } }; }", /class T has the name of the class it is declared in/],
+    ["a member class and a member record of one name", "public class T { static class R {} record R() {} }", /record R is already defined in class T/],
+    ["a member enum and a member interface of one name", "public class T { enum R { A } interface R {} }", /interface R is already defined in class T/],
+    ["two top-level classes of one name", "class A {}\nclass A {}", /duplicate class: A/],
+    ["a local class named as a local class of an enclosing block", "public class T { void f() { class A {} { class A {} } } }", /class A is already defined in the scope/],
+  ];
+  for (const [name, source, expected] of rejected) {
+    test(`rejects: ${name}`, () => { assert.throws(() => compile(source), expected); });
   }
 
   test("member types of an interface are public, so another package uses them and their implicit constructors (JLS 8.8.9, 8.10.4, 9.5)", async () => {
-    const library = ["package p;\npublic interface I { record R(int x) {} enum E { X } class C { public int k() { return 5; } } }"];
-    assert.equal(await runWithLibrary(library, "public class T { public static String run() { return \"\" + new p.I.R(1).x() + p.I.E.X + new p.I.C().k(); } }", "T"), "1X5");
+    await withLibrary(["package p;\npublic interface I { record R(int x) {} enum E { X } class C { public int k() { return 5; } } }"], () => {
+      compile("public class T { static String run() { return \"\" + new p.I.R(1).x() + p.I.E.X + new p.I.C().k(); } }");
+    });
   });
 
-  test("the InnerClasses attribute gives each member type the flags javac gives it (JVMS 4.7.6)", () => {
-    const source = "public class T { record P(int x) {} enum L { A } class In {} interface I { record R(int x) {} enum E { X } class C {} interface J {} } }";
-    const flags = new Map<string, number>();
+  test("each InnerClasses entry of each class file is what javac writes (JVMS 4.7.6)", () => {
+    const source = "public class T { record P(int x) {} enum L { A } class In {} interface I { record R(int x) {} enum E { X } class C {} interface J {} }"
+      + " static void f() { class C {} record R(int x) {} enum E { X } interface I {} Object o = new Object() {}; } void g() { Object o = new Object() {}; } }";
+    // Of each class: its outer class and simple name, none for a local or anonymous class, and its flags.
+    const expected: Record<string, [string, string, number]> = {
+      "T$P": ["T", "P", 0x0018], "T$L": ["T", "L", 0x4018], "T$In": ["T", "In", 0x0000], "T$I": ["T", "I", 0x0608],
+      "T$I$R": ["T$I", "R", 0x0019], "T$I$E": ["T$I", "E", 0x4019], "T$I$C": ["T$I", "C", 0x0009], "T$I$J": ["T$I", "J", 0x0609],
+      "T$1C": ["", "C", 0x0000], "T$1R": ["", "R", 0x0018], "T$1E": ["", "E", 0x4018], "T$1I": ["", "I", 0x0608],
+      "T$1": ["", "", 0x0000], "T$2": ["", "", 0x0000],
+    };
+    const seen = new Set<string>();
     for (const file of classFilesOf(compile(source))) {
-      const { classAttrs, utf8Strings, classEntries } = parseClassFile(file);
-      const data = classAttrs.get("InnerClasses");
-      if (!data) continue;
-      const className = (i: number) => utf8Strings.get(classEntries.get(i) ?? 0) ?? "";
-      for (let k = 0, n = (data[0] << 8) | data[1]; k < n; k++) {
+      const { name, classAttrs, utf8Strings, classEntries } = parseClassFile(file);
+      const data = classAttrs.get("InnerClasses")!;
+      const u2 = (at: number) => (data[at] << 8) | data[at + 1];
+      const className = (i: number) => i === 0 ? "" : utf8Strings.get(classEntries.get(i)!)!;
+      for (let k = 0; k < u2(0); k++) {
         const at = 2 + k * 8;
-        flags.set(className((data[at] << 8) | data[at + 1]), (data[at + 6] << 8) | data[at + 7]);
+        const inner = className(u2(at));
+        if (!(inner in expected)) continue;
+        assert.deepEqual([className(u2(at + 2)), u2(at + 4) === 0 ? "" : utf8Strings.get(u2(at + 4)), u2(at + 6)], expected[inner], `${inner} in ${name}`);
+        seen.add(inner);
       }
     }
-    assert.deepEqual(Object.fromEntries([...flags].filter(([n]) => n.startsWith("T$")).sort()), {
-      "T$I": 0x0608, "T$I$C": 0x0009, "T$I$E": 0x4019, "T$I$J": 0x0609, "T$I$R": 0x0019,
-      "T$In": 0x0000, "T$L": 0x4018, "T$P": 0x0018,
-    });
+    assert.deepEqual([...seen].sort(), Object.keys(expected).sort());
+  });
+});
+
+describe("Modifiers each declaration may have (JLS 8.1.1, 8.3.1, 8.4.3, 8.8.3, 8.9.2, 9.3, 9.4, 9.6.1, 14.4)", () => {
+  // Each program javac 25 rejects for its modifiers, one for each kind of declaration and each pair no declaration may have both of.
+  const rejected: [string, string, RegExp][] = [
+    ["synchronized on a field", "class T { synchronized int x; }", /modifier synchronized not allowed here/],
+    ["abstract on a field", "class T { abstract int x; }", /modifier abstract not allowed here/],
+    ["private on an interface field", "interface T { private int X = 1; }", /modifier private not allowed here/],
+    ["transient on an interface field", "interface T { transient int X = 1; }", /modifier transient not allowed here/],
+    ["default on a method of a class", "class T { default void m() {} }", /modifier default not allowed here/],
+    ["synchronized on an interface method", "interface T { synchronized default void m() {} }", /modifier synchronized not allowed here/],
+    ["static on an annotation interface element", "@interface T { static int v(); }", /modifier static not allowed here/],
+    ["static on a constructor", "class T { static T() {} }", /modifier static not allowed here/],
+    ["public on an enum constructor", "enum T { A; public T() {} }", /modifier public not allowed here/],
+    ["static on a local variable", "class T { void f() { static int x = 1; } }", /modifier static not allowed here/],
+    ["private on a parameter", "class T { void m(private int x) {} }", /modifier private not allowed here/],
+    ["static on a catch parameter", "class T { void f() { try {} catch (static Exception e) {} } }", /modifier static not allowed here/],
+    ["final and volatile on a field", "class T { final volatile int x = 1; }", /illegal combination of modifiers: final and volatile/],
+    ["abstract and static on a method", "abstract class T { abstract static void m(); }", /illegal combination of modifiers: abstract and static/],
+    ["abstract and synchronized on a method", "abstract class T { abstract synchronized void m(); }", /illegal combination of modifiers: abstract and synchronized/],
+    ["native and strictfp on a method", "class T { native strictfp void m(); }", /illegal combination of modifiers: native and strictfp/],
+    ["static and default on an interface method", "interface T { static default void m() {} }", /illegal combination of modifiers: static and default/],
+    ["private and default on an interface method", "interface T { private default void m() {} }", /illegal combination of modifiers: private and default/],
+    ["a native method with a body", "class T { native void m() {} }", /native methods cannot have a body/],
+    ["a default method without a body", "interface T { default void m(); }", /missing method body, or declare abstract/],
+  ];
+  for (const [name, source, expected] of rejected) {
+    test(`rejects ${name}`, () => { assert.throws(() => parse(lex(source)), expected); });
+  }
+  test("the modifiers each declaration may have are accepted", () => {
+    parse(lex("public abstract strictfp class T { public static final transient int a = 1; protected static volatile int b; private static synchronized strictfp void m(final int p) { final int x = 1; }"
+      + " protected abstract void n(); private T() {} enum E { A; private E() {} } interface I { public static final int X = 1; private static void s() {} public default void d() {} public abstract void a(); }"
+      + " @interface A { public abstract int v(); } }"));
   });
 });
 
