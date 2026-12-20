@@ -61,10 +61,10 @@ import type { Bindings, GenericClass, GenericMethod } from "./generics.js";
 import { capture, classesCastable, hasDistinctParameterizations, illFormedArgument, isSubtype, isUncheckedConvertible, lub, mentions, sameType, typeKey, typeText, upward, upwardSynthetic } from "./types.js";
 import { BoundSet } from "./infer.js";
 import type { InferenceEnv } from "./infer.js";
-import { bindCreatedBody, bindUnit, capturesOf, createdMemberClass, createdOuterOf, genericClassOfDecl, closeBinding, pendingCreations, qualifiedBodies, symOf, typeNameOf, typeVarNameOf, writtenTypesOf } from "./bind.js";
+import { bindCreatedBody, bindUnit, capturesOf, createdMemberClass, createdOuterOf, genericClassOfDecl, closeBinding, fieldOf, importedMethodsOf, pendingCreations, qualifiedBodies, symOf, typeNameOf, typeVarNameOf, writtenTypesOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
 import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences, syntheticName } from "./lower.js";
-import { accessOf, isInherited, mayOverride, membersNamed, packageOf } from "./access.js";
+import { accessOf, importable, isInherited, mayOverride, membersNamed, packageOf } from "./access.js";
 import { childrenOf, containsNode, forEachNode, type Node } from "./tree.js";
 import { computeCodeLimits, methodDescriptorSlots } from "./code-limits.js";
 import { canCompleteNormally, checkFlow, isEffectivelyFinal } from "./flow.js";
@@ -464,7 +464,6 @@ interface CompileContext extends CompilationUnitState {
   className: string;
   decl: ClassDecl;
   superClass: string;
-  staticImports: ClassDecl["staticImports"];
   method: MethodDecl;
   /** The local variables of the method being compiled, by declaration. */
   vars: Map<LocalSym, LocalVar>;
@@ -491,7 +490,6 @@ function classContext(decl: ClassDecl, unit: CompilationUnitState): CompileConte
     className: decl.name,
     decl,
     superClass: decl.superClass,
-    staticImports: decl.staticImports,
     method: CLASS_INIT,
     vars: new Map(),
     nextSlot: 0,
@@ -2841,7 +2839,8 @@ interface FieldTarget {
 }
 
 /** The field `object.field` names. */
-function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: string): FieldTarget {
+function resolveFieldAccessTarget(ctx: CompileContext, access: Expr & { kind: "fieldAccess" }): FieldTarget {
+  const { object, field } = access;
   // `super.f` and `T.super.f` name a field of the superclass of this class or of T, in this object or T's (JLS 15.11.2).
   if (object.kind === "super") {
     const { self, superType: sup, receiver } = superOf(ctx, object.qualifier);
@@ -2852,8 +2851,15 @@ function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: stri
   const classRef = staticClassRefOf(ctx, object);
   if (classRef) {
     // A type variable's static fields are its notional class's (JLS 4.4), referred to through the bound that has it (JLS 13.1).
+    // The field is the one the binder found (fieldOf); where it found none, what is wrong is reported.
     const tv = typeVarNameOf.get(object);
-    const resolved = requireField(ctx, tv ?? classRef, field, classRef, tv);
+    const ref = fieldOf.get(access);
+    const resolved = ref ? declaredField(ctx, ref.owner, field) : undefined;
+    if (!resolved) {
+      requireField(ctx, tv ?? classRef, field, classRef, tv);
+      throw new Error(`Cannot find symbol: field ${classRef.replace(/\//g, ".")}.${field}`);
+    }
+    checkFieldAccess(ctx, resolved, field, tv?.className ?? classRef, classRef, tv);
     if (!resolved.isStatic) throw new Error(`Non-static variable '${field}' cannot be referenced from a static context`);
     const owner = tv ? memberTypes(tv).map(t => t.className).find(c => memberFields(ctx, { className: c }, field).some(f => f.owner === resolved.owner)) ?? classRef : classRef;
     return { owner, name: field, field: resolved, valueType: resolved.type };
@@ -2932,36 +2938,26 @@ function localAccess(ctx: CompileContext, sym: LocalSym): LocalVar | FieldTarget
 }
 
 /**
- * The field a simple name `name` that no local variable has denotes (JLS
- * 6.5.6.1): one of the innermost enclosing class that has a field so named,
- * else one a static import brings in.
+ * The field a simple name that no local variable has denotes (JLS 6.5.6.1),
+ * as the binder decided it (fieldOf): one of the innermost enclosing class
+ * that has a field so named, else one a static import brings in. It is
+ * referred to through that class.
  */
-function findField(ctx: CompileContext, name: string): { cls: string; field: ResolvedField } | undefined {
-  // A field that is not accessible is not one the name denotes: the search goes on, and reports it if it finds no other.
-  let denied: string | undefined;
-  const usable = (cls: string, field: ResolvedField | undefined) => {
-    const error = field && accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via: cls });
-    denied ??= error && `${name} ${error}`;
-    return !!field && !error;
-  };
-  for (let cls: string | undefined = ctx.className; cls; cls = enclosingClass(ctx, cls)) {
-    const field = lookupField(ctx, cls, name);
-    if (usable(cls, field)) return { cls, field: field! };
-  }
-  for (const imported of ctx.staticImports) {
-    if (imported.name !== undefined && imported.name !== name) continue;
-    const field = lookupField(ctx, imported.owner, name);
-    if (field?.isStatic && usable(imported.owner, field)) return { cls: imported.owner, field };
-  }
-  if (denied) throw new Error(denied);
-  return undefined;
+function boundField(ctx: CompileContext, node: Expr | undefined): { cls: string; field: ResolvedField } | undefined {
+  const ref = node && fieldOf.get(node);
+  if (!ref?.via) return undefined;
+  const field = declaredField(ctx, ref.owner, ref.name);
+  if (!field) throw new Error(`internal error: no field ${ref.name} in ${ref.owner}`);
+  const error = accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via: ref.via });
+  if (error) throw new Error(`${ref.name} ${error}`);
+  return { cls: ref.via, field };
 }
 
 /** The variable the simple name `node` denotes where it is used. */
 function resolveName(ctx: CompileContext, name: string, node?: Expr): LocalVar | FieldTarget | undefined {
   const sym = node && symOf.get(node);
   if (sym) return localAccess(ctx, sym);
-  const found = findField(ctx, name);
+  const found = boundField(ctx, node);
   if (!found) return undefined;
   const { cls, field } = found;
   if (cls === ctx.className && field.owner === cls && ctx.forwardFields?.has(name)) {
@@ -3040,7 +3036,7 @@ function constantValue(ctx: CompileContext, expr: Expr): Constant | undefined {
   if (!c) return undefined;
   forEachNode(expr, n => {
     const field = n.kind === "ident" && !symOf.has(n) ? requireName(ctx, n.name, n)
-      : n.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, n.object, n.field) : undefined;
+      : n.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, n) : undefined;
     // An instance field is read from its object, which must be there to read from.
     if (field && "receiver" in field && field.receiver?.kind === "this" && !field.field.isStatic) requireInstance(ctx, field.receiver.qualifier);
     return n.kind !== "fieldAccess";
@@ -3050,8 +3046,15 @@ function constantValue(ctx: CompileContext, expr: Expr): Constant | undefined {
 
 function requireName(ctx: CompileContext, name: string, node?: Expr): LocalVar | FieldTarget {
   const resolved = resolveName(ctx, name, node);
-  if (!resolved) throw new Error(`Cannot find symbol: variable ${name}`);
-  return resolved;
+  if (resolved) return resolved;
+  // A name that denotes nothing, where a supertype of a class around it declares a field of it that is not
+  // inherited, is reported as that field not accessible, as javac reports it.
+  for (let cls: string | undefined = ctx.className; cls; cls = enclosingClass(ctx, cls)) {
+    const field = lookupField(ctx, cls, name);
+    const error = field && accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via: cls });
+    if (error) throw new Error(`${name} ${error}`);
+  }
+  throw new Error(`Cannot find symbol: variable ${name}`);
 }
 
 /** Emit field instruction `op` on the field `target` names. */
@@ -3094,7 +3097,7 @@ function variableAccess(ctx: CompileContext, emitter: BytecodeEmitter, target: E
     };
   }
   const resolved = target.kind === "ident" ? requireName(ctx, target.name, target)
-    : target.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, target.object, target.field)
+    : target.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, target)
     : undefined;
   if (!resolved) throw new Error("Invalid assignment target: not a variable");
   const name = target.kind === "ident" ? target.name : (target as Expr & { kind: "fieldAccess" }).field;
@@ -3174,11 +3177,16 @@ function requireField(ctx: CompileContext, owner: string | ClassType, name: stri
   const field = lookupField(ctx, owner, name);
   const via = typeof owner === "string" ? owner : owner.className;
   if (!field) throw new Error(`Cannot find symbol: field ${via.replace(/\//g, ".")}.${name}`);
+  checkFieldAccess(ctx, field, name, via, qualifier, self);
+  return field;
+}
+
+/** An error where `field`, found in `via`, is not accessible where the code is (requireField). */
+function checkFieldAccess(ctx: CompileContext, field: ResolvedField, name: string, via: string, qualifier?: string, self?: ClassType): void {
   const error = self && !isMemberOf(ctx, field.owner, field.access, self)
     ? inaccessible(field.owner, field.access)
     : accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via, qualifier });
   if (error) throw new Error(`${name} ${error}`);
-  return field;
 }
 
 /**
@@ -3208,6 +3216,8 @@ function resolveMethodCandidate(
 interface CallSite {
   from?: string;
   unqualified?: boolean;
+  /** Of a method static imports import, a class of the compilation unit: only the methods importable into it are (importable). */
+  importedInto?: string;
 }
 
 /** Arguments that are no expressions, only types: a function type's parameters, which a method reference passes on. */
@@ -3247,7 +3257,7 @@ function resolveMethodCandidateByTypes(
   // chosen, is reported as not accessible, as javac reports it.
   const qualifier = site.unqualified ? undefined : toInternalClassName(ctx, uncaptured ?? "void");
   const denied = (m: MethodOverload) => accessError(ctx, m.owner, m.access, m.isStatic, { from: site.from ?? ctx.className, via: m.owner, qualifier });
-  const all = members.filter(m => wantStatic === undefined || m.isStatic === wantStatic);
+  const all = members.filter(m => (wantStatic === undefined || m.isStatic === wantStatic) && (site.importedInto === undefined || importable(m.owner, m.access, site.importedInto)));
   const overloads = all.filter(m => !denied(m));
   const chosen = chooseMethod(ctx, method, overloads, args, receiver, typeArgs);
   if (chosen || overloads.length === all.length) return chosen;
@@ -3967,7 +3977,7 @@ function inferType(ctx: CompileContext, expr: Expr, target?: Type): Type {
     case "call": return invocationOf(ctx, resolveCall(ctx, expr).method, target, expr).resultType;
     case "fieldAccess": {
       if (expr.field === "length" && !staticClassRefOf(ctx, expr.object) && arrayView(inferType(ctx, expr.object))) return "int";
-      return resolveFieldAccessTarget(ctx, expr.object, expr.field).valueType;
+      return resolveFieldAccessTarget(ctx, expr).valueType;
     }
     case "cast": return expr.type;
     case "instanceof": return "boolean";
@@ -4915,16 +4925,16 @@ function resolveCallIn(ctx: CompileContext, expr: Expr & { kind: "call" }): Call
       if (cls !== ctx.className) enclosingInstancePath(ctx, cls, `method '${expr.method}'`);
       return { kind: "virtual", owner: cls, method, receiver: cls === ctx.className ? { kind: "this" } : { kind: "this", qualifier: cls } };
     }
-    // The methods all the imports of one kind name are the candidates together (JLS 6.4.1, 15.12.2.1).
-    const single = ctx.staticImports.filter(i => i.name === expr.method);
-    for (const imports of [single, ctx.staticImports.filter(i => i.name === undefined)]) {
-      const owners = [...new Set(imports.map(i => i.owner))].filter(o => memberMethods(ctx, o, expr.method).some(m => m.isStatic));
-      if (owners.length === 0) continue;
-      const method = resolveMethodCandidate(ctx, owners, expr.method, expr.args, true, undefined, expr.typeArgs);
-      if (!method) throw cannotResolveMethod(ctx, owners[0], expr.method, expr.args);
-      return { kind: "static", owner: qualifyingType(ctx, owners, expr.method, method), method };
-    }
-    throw cannotResolveMethod(ctx, ctx.className, expr.method, expr.args);
+    // The methods all the imports of one kind import are the candidates together (JLS 6.4.1, 15.12.2.1), as the binder
+    // found them (importedMethodsOf): those of the single-static-imports shadow the others, as javac takes them.
+    // A call the compiler makes names a method of a class around it, never one only an import brings in.
+    const imported = importedMethodsOf.get(expr) ?? { single: [], onDemand: [] };
+    const owners = imported.single.length > 0 ? imported.single : imported.onDemand;
+    if (owners.length === 0) throw cannotResolveMethod(ctx, ctx.className, expr.method, expr.args);
+    // Every class of the unit is in its package, which is all importability asks of the unit.
+    const method = resolveMethodCandidate(ctx, owners, expr.method, expr.args, true, undefined, expr.typeArgs, { importedInto: ctx.className });
+    if (!method) throw cannotResolveMethod(ctx, owners[0], expr.method, expr.args);
+    return { kind: "static", owner: qualifyingType(ctx, owners, expr.method, method), method };
   }
   if (object.kind === "super") {
     if (ctx.ownerIsStatic) throw noCurrentInstance(ctx, "variable super", "super");
@@ -4998,7 +5008,7 @@ function compileFieldAccess(ctx: CompileContext, emitter: BytecodeEmitter, expr:
     emitter.emit(0xbe); // arraylength
     return;
   }
-  emitFieldRead(ctx, emitter, resolveFieldAccessTarget(ctx, expr.object, expr.field));
+  emitFieldRead(ctx, emitter, resolveFieldAccessTarget(ctx, expr));
 }
 
 /** Run `fn`, freeing the locals it allocates when it returns: they are out of scope after it (JLS 6.3). */
@@ -6098,7 +6108,7 @@ function checkResource(ctx: CompileContext, decl: VarDecl, type: Type): void {
   }
   const ref = resourceReferences.has(decl) ? decl.init! : undefined;
   if (!ref || symOf.has(ref)) return;
-  const field = ref.kind === "ident" ? resolveName(ctx, ref.name, ref) : ref.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, ref.object, ref.field) : undefined;
+  const field = ref.kind === "ident" ? resolveName(ctx, ref.name, ref) : ref.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, ref) : undefined;
   if (!field || "slot" in field) return;
   const declared = ctx.classDecls.get(field.field.owner)?.fields.find(f => f.name === field.name);
   if (!(declared ? declared.isFinal : getKnownClassInfo(field.field.owner)?.fields.get(field.name)?.isFinal)) {
@@ -6228,25 +6238,75 @@ function enclosingMethods(decls: ClassDecl[]): Map<ClassDecl, MethodDecl | null>
 }
 
 /**
- * Bind the qualified class instance creations `o.new C()`, whose class C is
- * a member class of the type of `o` (JLS 15.9.1), and the bodies of the
- * anonymous classes `o.new C() {...}` that extend it (bindCreatedBody): the
- * code of each class that has one is typed as it is compiled, and what it
- * compiles to is not kept, as javac attributes a class before it lowers it
- * and generates its code. Which class a creation creates decides the
- * variables the code that creates it captures, and a body bound declares
- * classes and uses variables, so code is generated only once every class is
- * typed (closeBinding). A class with no such creation is not typed here.
+ * Type the code of class `decl` on the way to each of its qualified class
+ * instance creations `o.new C()` not bound yet (pendingCreations): typing
+ * `o` finds the member class C of its type, and binds the body of an
+ * anonymous class that extends it (JLS 15.9.1, bindCreatedBody). Each
+ * expression on the way is typed with the target type code generation
+ * gives it (contextTarget), and a lambda body with the parameter types its
+ * function type gives it (JLS 15.27.3), as javac attributes a class before
+ * it generates its code; nothing else is typed, and nothing is generated.
+ */
+function typeCreations(decl: ClassDecl, unit: CompilationUnitState): void {
+  const pending = new Set<Node>([...pendingCreations].filter(([, creator]) => creator === decl).map(([e]) => e));
+  const onPath = new Set<Node>();
+  const stack: Node[] = [];
+  const mark = (n: Node): void => {
+    stack.push(n);
+    if (pending.has(n)) for (const a of stack) onPath.add(a);
+    for (const c of childrenOf(n)) mark(c);
+    stack.pop();
+  };
+  const visit = (ctx: CompileContext, n: Node, target: Type | undefined, where: BodyPlace): void => {
+    switch (n.kind) {
+      case "lambda": {
+        // Without a function type as its target, the lambda is an error code generation reports.
+        if (target === undefined) return;
+        const { fn } = functionalSigForType(ctx, target);
+        const lctx = lambdaBodyContext(ctx, n, fn.params);
+        const inner: BodyPlace = { result: fn.returnType };
+        if (n.bodyExpr) visit(lctx, n.bodyExpr, fn.returnType === "void" ? undefined : fn.returnType, inner);
+        else for (const st of n.bodyStmts ?? []) if (onPath.has(st)) visit(lctx, st, undefined, inner);
+        return;
+      }
+      case "newExpr": if (n.outer && pending.has(n)) newExprType(ctx, n); break;
+      case "switchExpr": where = { ...where, yields: { result: target ?? inferType(ctx, n), standalone: target === undefined } }; break;
+    }
+    for (const child of childrenOf(n)) if (onPath.has(child)) visit(ctx, child, contextTarget(ctx, n, child, target, where), where);
+  };
+  const classCtx = classContext(decl, unit);
+  const body = (ctx: CompileContext, nodes: Node[], where: BodyPlace) => {
+    for (const n of nodes) mark(n);
+    for (const n of nodes) if (onPath.has(n)) visit(ctx, n, undefined, where);
+  };
+  for (const m of decl.methods) body(methodContext(classCtx, m, new Map(), m.isStatic ? 0 : 1), m.body, { result: m.returnType });
+  for (const isStatic of [true, false]) {
+    const init: MethodDecl = isStatic ? CLASS_INIT : { name: "<init>", returnType: "void", params: [], body: [], isStatic: false };
+    // A variable initializer is assigned to its field (JLS 8.3.2).
+    const nodes = decl.initializers.flatMap((d): Node[] => d.isStatic !== isStatic ? [] : "body" in d ? d.body
+      : d.initializer ? [{ kind: "varDecl", name: d.name, type: d.type, init: d.initializer }] : []);
+    body(methodContext(classCtx, init, new Map(), isStatic ? 0 : 1), nodes, {});
+  }
+}
+
+/**
+ * Bind every qualified class instance creation of the unit before any code
+ * is generated (typeCreations), then end binding (closeBinding): the class
+ * a creation creates decides the variables the code that has it captures,
+ * and a body it binds declares classes and uses variables, which may have
+ * qualified creations of their own. A creation no typing reaches is in code
+ * that does not compile, which code generation reports.
  */
 function bindQualifiedCreations(decls: ClassDecl[]): void {
-  while (pendingCreations.size > 0) {
-    const creators = new Set(pendingCreations.values());
-    const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls), accessors: new Map() };
-    for (const decl of decls) if (creators.has(decl)) generateClassFile(decl, unit);
-    for (const creator of pendingCreations.values()) {
-      // Every expression of a class is typed as it is compiled, so its code reaches every creation it has.
-      if (creators.has(creator)) throw new Error(`a qualified class instance creation in ${creator.name} was not reached`);
-    }
+  const unit: CompilationUnitState = {
+    cp: new ConstantPoolBuilder(), allMethods: decls.flatMap(d => d.methods), classSupers: new Map(decls.map(d => [d.name, d.superClass])),
+    classDecls: new Map(decls.map(d => [d.name, d])), lambdaCounter: { value: 0 }, generatedMethods: [], lambdaBootstraps: [], accessors: new Map(),
+  };
+  for (;;) {
+    const before = new Set(pendingCreations.keys());
+    if (before.size === 0) break;
+    for (const decl of decls) if ([...pendingCreations.values()].includes(decl)) typeCreations(decl, unit);
+    if ([...before].every(e => pendingCreations.has(e))) break;
   }
   closeBinding();
 }

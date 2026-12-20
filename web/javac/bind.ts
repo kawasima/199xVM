@@ -12,7 +12,7 @@ import { completion } from "./flow.js";
 import { lowerRecord, resourceReferences } from "./lower.js";
 import { asSuper, isReifiable, typeVariable, wildcardOf, type GenericClass, type GenericEnv } from "./generics.js";
 import { getKnownClassInfo, hasKnownMethodOwnerPrefix, knownMethodsOf, loadedGenericClass } from "./method-registry.js";
-import { accessOf, importable, membersNamed, packageOf, staticallyImported } from "./access.js";
+import { accessOf, importable, isInherited, membersNamed, packageOf, staticallyImported } from "./access.js";
 
 /** A local variable, parameter, exception parameter or pattern variable (JLS 4.12.3). */
 export interface LocalSym {
@@ -92,9 +92,29 @@ export interface FieldRef {
   owner: string;
   name: string;
   decl?: FieldDecl;
+  /**
+   * Of a simple name, the class it is a field of where it is used: the
+   * enclosing class it is a member of, or the class a static import names,
+   * which code refers to it through (JLS 6.5.6.1, 13.1).
+   */
+  via?: string;
 }
 
-/** The field each name denotes that is a simple name, `this.name` or `Type.name` (JLS 6.5.6). */
+/**
+ * Of each method invocation by a simple name, the classes whose static
+ * methods of the name the static imports import (JLS 6.4.1, 7.5.3, 7.5.4,
+ * 15.12.1): those of the single-static-imports, then those of the
+ * static-imports-on-demand, which are searched when no enclosing class has a
+ * member method of the name. Only an importable method is imported
+ * (importable): `importedMethod` says which of a class's.
+ */
+export const importedMethodsOf = new WeakMap<Expr, { single: string[]; onDemand: string[] }>();
+
+/**
+ * The field each name denotes that is a simple name, `this.name` or
+ * `Type.name` (JLS 6.5.6): the binder decides it, and code generation
+ * refers to the field it says, not to one it looks up again.
+ */
 export const fieldOf = new WeakMap<Expr, FieldRef>();
 
 let prepare: ((f: FieldDecl) => void) | undefined;
@@ -129,9 +149,12 @@ export const pendingCreations = new Map<Expr, ClassDecl>();
  * of the compiler, not a class file that reads a field it lacks.
  */
 let bindingOpen = true;
-/** End the binding of the unit: what each class and lambda captures is final from here on. */
+/**
+ * End the binding of the unit: what each class and lambda captures is final
+ * from here on. A creation still pending is in code that does not compile,
+ * which code generation reports before it reaches it.
+ */
 export function closeBinding(): void {
-  if (pendingCreations.size > 0) throw new Error("internal error: a qualified class instance creation was not typed");
   bindingOpen = false;
 }
 
@@ -262,55 +285,102 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     const decl = classes.get(c);
     return decl ? decl.kind === "interface" || decl.kind === "annotation" : !!getKnownClassInfo(c)?.isInterface;
   };
-  /** The field `name` that is a member of `cls`, declared or inherited (JLS 8.3, membersNamed); the compiler reports an ambiguous one. */
-  const findField = (cls: string, name: string): FieldRef | undefined => {
-    const declared = (c: string) => {
+  /**
+   * The members named `name` of each of `owners`, of one kind, each once
+   * (`key` tells them apart): of a class, its own (membersNamed); of a type
+   * variable, those of its bounds, the members of its notional class (JLS
+   * 4.4, 4.9). The order of the bounds is no priority: more than one is an
+   * ambiguous name, which `one` reports where the name is used.
+   */
+  const membersOf = <M>(owners: string[], members: (owner: string) => M[], key: (m: M) => string): M[] => {
+    const found = new Map<string, M>();
+    for (const o of owners) for (const m of members(o)) if (!found.has(key(m))) found.set(key(m), m);
+    return [...found.values()];
+  };
+  /** The one member of `found` a name names, none, or an error where it is ambiguous (JLS 8.3, 8.5). */
+  const one = <M>(found: M[], name: string): M | undefined => {
+    if (found.length > 1) throw new Error(`reference to ${name} is ambiguous`);
+    return found[0];
+  };
+  /** A field, with what an import or an access asks of it. */
+  type FieldMember = FieldRef & { access: number; isStatic: boolean };
+  /** The fields named `name` that are members of `cls`, declared or inherited (JLS 8.3, membersNamed). */
+  const fieldsNamed = (cls: string, name: string): FieldMember[] => {
+    const declared = (c: string): FieldMember | undefined => {
       const decl = classes.get(c);
       const f = decl ? decl.fields.find(f => f.name === name) : getKnownClassInfo(c)?.fields.get(name);
-      return f && { owner: c, name, access: accessOf(f, ofInterface(c)), ...(decl ? { decl: f as FieldDecl } : {}) };
+      return f && { owner: c, name, access: accessOf(f, ofInterface(c)), isStatic: !!f.isStatic, ...(decl ? { decl: f as FieldDecl } : {}) };
     };
-    const found = membersNamed(cls, declared, supertypes, superclassOf)[0];
-    return found && { owner: found.owner, name, ...(found.decl ? { decl: found.decl } : {}) };
+    return membersNamed(cls, declared, supertypes, superclassOf);
   };
-  /** The access field `f` of class `f.owner` is declared with, and whether it is static. */
-  const fieldAccess = (f: FieldRef): { access: number; isStatic: boolean } => {
-    const declared = f.decl ?? getKnownClassInfo(f.owner)?.fields.get(f.name);
-    return { access: declared ? accessOf(declared, ofInterface(f.owner)) : 3, isStatic: !!declared?.isStatic };
+  /** The field `name` that is a member of `cls` (fieldsNamed); an error where it is ambiguous. */
+  const findField = (cls: string, name: string): FieldRef | undefined => {
+    const f = one(fieldsNamed(cls, name), name);
+    return f && { owner: f.owner, name, ...(f.decl ? { decl: f.decl } : {}) };
   };
-  /** The importable static field `name` of class `cls`, declared or inherited, if it has one. */
-  const staticField = (cls: string, name: string): FieldRef[] => {
-    const f = findField(cls, name);
-    const { access, isStatic } = f ? fieldAccess(f) : { access: 0, isStatic: false };
-    return f && isStatic && importable(f.owner, access, tops[0]!.name) ? [f] : [];
+  /** The member types named `name` of `cls`, declared or inherited (JLS 8.5, membersNamed). */
+  const memberTypesNamed = (cls: string, name: string): string[] => {
+    const declared = (c: string) => {
+      const member = declaredMemberType(c, name);
+      return member === undefined ? undefined : { owner: c, access: classAccess(member), member };
+    };
+    return membersNamed(cls, declared, supertypes, superclassOf).map(m => m.member);
+  };
+  /** The member type `name` of `cls` (memberTypesNamed); an error where it is ambiguous. */
+  const memberType = (cls: string, name: string): string | undefined => one(memberTypesNamed(cls, name), name);
+
+  /*
+   * What a static import imports (JLS 7.5.3, 7.5.4): the static members of
+   * the name of the class it names, of each kind, that are importable,
+   * accessible where the import is (importable), by the class that declares
+   * each. A single-static-import must import one of some kind, and each kind
+   * is looked up where a name of that kind is used, so a field and a member
+   * type of one name are no ambiguity of each other.
+   */
+  const unitClass = (): string => tops[0]!.name;
+  const staticFieldsOf = (cls: string, name: string): FieldMember[] =>
+    fieldsNamed(cls, name).filter(f => f.isStatic && importable(f.owner, f.access, unitClass()));
+  const staticMemberTypesOf = (cls: string, name: string): string[] =>
+    memberTypesNamed(cls, name).filter(c => !isInner(c) && importable(c, classAccess(c), unitClass()));
+  /** The static methods named `name` of class `cls`: declared, or inherited from a superclass; an interface's are not inherited (JLS 8.4.8). */
+  const staticMethodsOf = (cls: string, name: string): { owner: string; access: number }[] => {
+    const out: { owner: string; access: number }[] = [];
+    for (let c: string | undefined = cls; c; c = ofInterface(c) ? undefined : superclassOf(c)) {
+      const decl = classes.get(c);
+      const methods = decl ? decl.methods.filter(m => m.name === name && m.isStatic) : knownMethodsOf(c, name).filter(m => m.isStatic);
+      for (const m of methods) {
+        const access = accessOf(m, ofInterface(c));
+        if (isInherited(c, access, cls, superclassOf) && importable(c, access, unitClass())) out.push({ owner: c, access });
+      }
+    }
+    return out;
+  };
+  /** The classes whose static methods named `name` the static imports import, of each kind (importedMethodsOf). */
+  const importedMethodClasses = new Map<string, { single: string[]; onDemand: string[] }>();
+  const importedMethods = (name: string): { single: string[]; onDemand: string[] } => {
+    let found = importedMethodClasses.get(name);
+    if (!found) {
+      const imports = tops[0]?.staticImports ?? [];
+      const of = (single: boolean) => [...new Set(imports.filter(i => single ? i.name === name : i.name === undefined).map(i => i.owner))]
+        .filter(owner => staticMethodsOf(owner, name).length > 0);
+      importedMethodClasses.set(name, found = { single: of(true), onDemand: of(false) });
+    }
+    return found;
   };
   /** The static field `name` a static import brings in, a single-static-import before an on-demand one (JLS 6.4.1, 7.5.3, 7.5.4). */
   const importedField = (name: string): FieldRef | undefined => {
     const imports = tops[0]?.staticImports ?? [];
     for (const single of [true, false]) {
-      const found = staticallyImported(imports, name, single, owner => staticField(owner, name), f => f.owner);
-      if (found.length > 1) throw new Error(`reference to ${name} is ambiguous`);
-      if (found.length === 1) return found[0];
+      // The class an import names is the one code refers to the field through (JLS 13.1).
+      const found = staticallyImported(imports, name, single, owner => staticFieldsOf(owner, name).map(f => ({ ...f, via: owner })), f => f.owner);
+      const f = one(found, name);
+      if (f) return { owner: f.owner, name, via: f.via, ...(f.decl ? { decl: f.decl } : {}) };
     }
     return undefined;
   };
-  /** The member type `name` of `cls`, declared or inherited (JLS 8.5, membersNamed); an error where it is ambiguous. */
-  const memberType = (cls: string, name: string): string | undefined => {
-    const declared = (c: string) => {
-      const member = declaredMemberType(c, name);
-      return member === undefined ? undefined : { owner: c, access: classAccess(member), member };
-    };
-    const found = membersNamed(cls, declared, supertypes, superclassOf);
-    if (found.length > 1) throw new Error(`reference to ${name} is ambiguous`);
-    return found[0]?.member;
-  };
-  /** The importable static member type `name` of class `cls`, declared or inherited, if it has one. */
-  const staticMemberType = (cls: string, name: string): string[] => {
-    const c = memberType(cls, name);
-    return c && !isInner(c) && importable(c, classAccess(c), tops[0]!.name) ? [c] : [];
-  };
   /** The static member types named `name` the static imports of the unit import, of one kind (`staticallyImported`). */
   const staticTypes = (single: boolean, name: string): string[] =>
-    staticallyImported(tops[0]?.staticImports ?? [], name, single, owner => staticMemberType(owner, name), c => c);
+    staticallyImported(tops[0]?.staticImports ?? [], name, single, owner => staticMemberTypesOf(owner, name), c => c);
   /** The member type `name` that class `cls` declares (JLS 8.5): the one a canonical name names (JLS 6.7). */
   const declaredMemberType = (cls: string, name: string): string | undefined => {
     const decl = classes.get(cls);
@@ -388,6 +458,11 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     const member = memberType(cls, name);
     return member && accessible(scope, member, typeAccessError);
   };
+  /** The member type `name` of type variable `p`, one of its bounds' (membersOf), accessible in `scope`. */
+  const boundMemberType = (scope: Scope | undefined, p: TypeParam, name: string): string | undefined => {
+    const member = one(membersOf(boundClasses(p), c => memberTypesNamed(c, name), c => c), name);
+    return member && accessible(scope, member, typeAccessError);
+  };
 
   /**
    * What a simple type name names in `scope` (JLS 6.5.5.1): a class, or a
@@ -428,14 +503,6 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (typeof first !== "object" || !("className" in first)) return [OBJECT];
     if (first.typeVar) return boundClasses(first.typeVar);
     return p.bounds.flatMap(b => typeof b === "object" && "className" in b ? [b.className] : []);
-  };
-  /** The member `name` of the first of `owners` that has one. */
-  const firstMember = <M>(owners: string[], member: (owner: string) => M | undefined): M | undefined => {
-    for (const owner of owners) {
-      const found = member(owner);
-      if (found) return found;
-    }
-    return undefined;
   };
   /**
    * The class a simple type name names outside the classes it is written in
@@ -483,7 +550,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     let i = 1;
     if (typeof first === "object") {
       // A member type of a type variable is one of its bounds' (JLS 4.9), as javac takes it.
-      cls = firstMember(boundClasses(first), c => memberAccess(scope, c, segments[1]));
+      cls = boundMemberType(scope, first, segments[1]);
       if (cls === undefined) return undefined;
       i = 2;
     } else cls = first;
@@ -870,7 +937,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       }
       const field = s.cls && findField(s.cls.name, e.name);
       if (field) {
-        fieldOf.set(e, field);
+        fieldOf.set(e, { ...field, via: s.cls!.name });
         return;
       }
       fromStatic ||= !!s.isStatic || !!s.cls?.isStatic;
@@ -906,13 +973,12 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     const owner = typeNameOf.get(e.object);
     if (owner) {
       const tv = typeVarNameOf.get(e.object)?.typeVar;
-      const owners = tv ? boundClasses(tv) : [owner];
-      const field = firstMember(owners, c => findField(c, e.field));
+      const field = tv ? one(membersOf(boundClasses(tv), c => fieldsNamed(c, e.field), f => f.owner), e.field) : findField(owner, e.field);
       if (field) {
-        fieldOf.set(e, field);
+        fieldOf.set(e, { owner: field.owner, name: e.field, ...(field.decl ? { decl: field.decl } : {}) });
         return;
       }
-      const member = firstMember(owners, c => memberAccess(scope, c, e.field));
+      const member = tv ? boundMemberType(scope, tv, e.field) : memberAccess(scope, owner, e.field);
       if (member) typeNameOf.set(e, member);
       return;
     }
@@ -1013,6 +1079,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       }
       case "call":
         if (e.typeArgs) e.typeArgs = e.typeArgs.map(a => resolveTypeArg(scope, a));
+        if (!e.object) importedMethodsOf.set(e, importedMethods(e.method));
         exprs([e.object, ...e.args], scope, frame);
         return NONE;
       case "ctorCall": exprs([e.outer, ...e.args], scope, frame); return NONE;
@@ -1152,6 +1219,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       bindBody: created => {
         const anon = body!;
         pendingCreations.delete(e);
+        if (!bindingOpen && !bound) throw new Error(`internal error: the anonymous class ${anon.name} was bound after code generation began`);
         if (bound) {
           // Typed again, as an inference types a lambda body again for each type it tries, the body extends the class it was bound with.
           if (created.className !== anon.superClass) throw new Error(`the anonymous class ${anon.name} is typed as a subclass of both ${anon.superClass} and ${created.className}`);
@@ -1377,28 +1445,13 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   /** Simple name → name written, of the single-type-imports of names this compiler knows no class by. */
   const unknownImports = new Map<string, string>();
   /**
-   * Why the single-static-import of member `name` of class `cls` imports
-   * nothing, if it does not (JLS 7.5.3, 6.6): it must name an importable static
-   * member, a field, a member type, or a method the class declares or
-   * inherits from a superclass; an interface's static methods are not
-   * inherited (JLS 8.4.8).
+   * Whether the single-static-import of member `name` of class `cls`
+   * imports anything (JLS 7.5.3): what it imports of each kind, as a name of
+   * that kind finds it. An inaccessible member is not imported, and javac
+   * reports it as one it does not find.
    */
-  const staticImportError = (cls: string, name: string): string | undefined => {
-    const unitClass = tops[0]!.name;
-    const access: number[] = [];
-    const field = findField(cls, name);
-    if (field && fieldAccess(field).isStatic) access.push(fieldAccess(field).access);
-    const type = memberType(cls, name);
-    if (type && !isInner(type)) access.push(classAccess(type));
-    for (let c: string | undefined = cls; c; c = superclassOf(c)) {
-      const decl = classes.get(c);
-      const methods = decl ? decl.methods.filter(m => m.name === name && m.isStatic) : knownMethodsOf(c, name).filter(m => m.isStatic);
-      access.push(...methods.map(m => accessOf(m, ofInterface(c))));
-      if (ofInterface(c)) break;
-    }
-    // An inaccessible member is not imported, and javac reports it as one it does not find.
-    return access.some(a => importable(cls, a, unitClass)) ? undefined : `Cannot find symbol: static ${name}`;
-  };
+  const importsSomething = (cls: string, name: string): boolean =>
+    staticFieldsOf(cls, name).length > 0 || staticMemberTypesOf(cls, name).length > 0 || staticMethodsOf(cls, name).length > 0;
   for (const top of tops) registerMembers(top, undefined);
   const notCanonical = resolveImports();
   for (const decl of [...order]) ensureHeader(decl);
@@ -1427,9 +1480,8 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   // A single-static-import imports an importable static member, and a type it imports is not another type of the unit or of a single-type-import (JLS 7.5.3); two of them that import types of one name are an ambiguity where the name is used, as javac takes them.
   for (const i of tops[0]?.staticImports ?? []) {
     if (i.name === undefined) continue;
-    const error = staticImportError(i.owner, i.name);
-    if (error) throw new Error(error);
-    for (const type of staticMemberType(i.owner, i.name)) {
+    if (!importsSomething(i.owner, i.name)) throw new Error(`Cannot find symbol: static ${i.name}`);
+    for (const type of staticMemberTypesOf(i.owner, i.name)) {
       if (unitTypes.has(i.name) && unitTypes.get(i.name) !== type) throw new Error(`${i.name} is already defined in this compilation unit`);
       const other = tops[0]!.importMap.get(i.name);
       if (other && other !== type) throw new Error(`a type with the same simple name ${i.name} is already defined by the static single-type-import of ${type.replace(/[/$]/g, ".")}`);

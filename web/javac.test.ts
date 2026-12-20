@@ -6815,6 +6815,15 @@ describe("Type names the source writes: classes, type variables, imports, and bi
   test("two unused single-static-imports of classes of one name", () => {
     compile("package p; import static p.A.X; import static p.B.X; public class T {} class A { static class X {} } class B { static class X {} }");
   });
+  // The binder decides what a name a static import imports denotes, and the code refers to that, whatever order the imports are in (JLS 6.4.1).
+  test("a single-static-import shadows a static-import-on-demand of a field and a method, and an on-demand import imports no private member", () => {
+    const lib = "class A { static int x = 1; static int m() { return 1; } } class B { static int x = 2; static int m() { return 2; } } class C { private static int x = 3; private static int m() { return 3; } }";
+    expectOnHotSpot(`package p; import static p.A.*; import static p.B.x; import static p.B.m; public class T { public static String run() { return "" + x + m(); } } ${lib}`, "p.T", "22");
+    expectOnHotSpot(`package p; import static p.C.*; import static p.B.*; public class T { public static String run() { return "" + x + m(); } } ${lib}`, "p.T", "22");
+  });
+  test("a field a single-static-import imports, though the class has two member types of its name", () => {
+    expectOnHotSpot("package p; import static p.C.X; public class V { public static String run() { return \"\" + X; } } interface A { class X {} } interface B { class X {} } class C implements A, B { static int X = 7; }", "p.V", "7");
+  });
   // A name that names a type variable qualifies its members, which are its bounds' (JLS 4.4, 4.9, 15.13.1).
   test("a type variable qualifies a method reference and a static field of its bound", () => {
     expectOnHotSpot("import java.util.function.*; public class T { static <X extends CharSequence> ToIntFunction<X> f() { return X::length; } static <X extends B & I> int g() { return X.K + X.v; } public static String run() { return T.<String>f().applyAsInt(\"abc\") + \"\" + T.<C>g(); } } class B { static int v = 1; } interface I { int K = 7; } class C extends B implements I {}", "T", "38");
@@ -6853,6 +6862,10 @@ describe("Type names the source writes: classes, type variables, imports, and bi
     ["a single-static-import of a private field", "package p; import static p.A.x; public class T {} class A { private static int x; }", /Cannot find symbol: static x/],
     ["a single-static-import of a private method", "package p; import static p.A.m; public class T {} class A { private static void m() {} }", /Cannot find symbol: static m/],
     ["a class only a static-import-on-demand of a private class has", "package p; import static p.A.*; public class T { X f; } class A { private static class X {} }", /Cannot find symbol: class X/],
+    // The bounds of a type variable are in no order for its members (JLS 4.9).
+    ["a member class two bounds of a type variable declare", "public class T { interface I { class A {} } interface J { class A {} } static <X extends I & J> void f() { X.A a = null; } }", /reference to A is ambiguous/],
+    ["a member class a bound declares and another hides", "public class T { interface I { class A { static int x; } } interface J extends I { class A { static int x; } } static <X extends I & J> int f() { return X.A.x; } }", /reference to A is ambiguous/],
+    ["a field two bounds of a type variable declare", "public class T { interface I { int K = 1; } interface J { int K = 2; } static <X extends I & J> int f() { return X.K; } }", /reference to K is ambiguous/],
     ["a member class in a type parameter's bound, where it is not in scope", "public class T<X extends M> { static class M {} }", /Cannot find symbol: class M/],
     ["a single-type-import of a class named as a class of the unit", "import java.util.List; public class T {} class List {}", /List is already defined in this compilation unit/],
     ["two single-type-imports of classes of one simple name", "package p; import p.A.M; import p.B.M; public class T {} class A { static class M {} } class B { static class M {} }", /a type with the same simple name M is already defined by the single-type-import of p.A.M/],
@@ -6864,6 +6877,15 @@ describe("Type names the source writes: classes, type variables, imports, and bi
     ["an inherited field named as a package, qualifying a name", "public class T { static class S { static int java = 1; } static class U extends S { int f() { return java.lang.Integer.MAX_VALUE; } } }", /int cannot be dereferenced/],
   ];
   for (const [name, source, expected] of wrong) test(`rejects ${name}`, () => { assert.throws(() => compile(source), expected); });
+  // Whether an import imports a member is asked of the class that declares it, not of the class the import names (JLS 6.6.2, 7.5.3).
+  test("a single-static-import of a protected member a class of another package inherits", async () => {
+    await withLibrary(["package a; public class Base { protected static int x = 1; protected static void m() {} protected static class N {} }", "package b; public class Sub extends a.Base {}"], () => {
+      for (const member of ["x", "m", "N"]) {
+        compileSource(`package a; import static b.Sub.${member}; public class T {}`);
+        assert.throws(() => compileSource(`package b; import static b.Sub.${member}; public class T {}`), new RegExp(`Cannot find symbol: static ${member}`));
+      }
+    });
+  });
   test("a member class or field of a class file named as a property of every JavaScript object", async () => {
     await withLibrary(["package p; public class Lib { public static class __proto__ {} public static int constructor = 3; }"], () => {
       compileSource("public class T { p.Lib.__proto__ f; static int g() { return p.Lib.constructor; } }");
@@ -6893,6 +6915,9 @@ describe("Variables a class declared in a body uses, and the classes that create
     ["a local class that creates a member class of another, qualified", "public class T { public static String run() { int v = 7; class L { class M { int g() { return v; } } } class N { int h(L l) { return l.new M().g(); } } return \"\" + new N().h(new L()); } }", "7"],
     ["a member class of a local class that creates its sibling, qualified", "public class T { public static String run() { int v = 8; class L { class M { int g() { return v; } } class N { int h(L l) { return l.new M().g(); } } } L l = new L(); return \"\" + l.new N().h(l); } }", "8"],
     ["a local class that creates one that creates a member class, qualified, declared before it", "public class T { public static String run() { int v = 9; class L { class M { int g() { return v; } } } class N { int h(L l) { return l.new M().g(); } } class P { int k() { return new N().h(new L()); } } return \"\" + new P().k(); } }", "9"],
+    // Typing a creation needs no code generated: a lambda in a lambda has its function type before its body's code is.
+    ["a lambda in a lambda that creates a member class of a local class, qualified", "public class T { public static String run() { int v = 26; class L { class M { int g() { return v; } } } L l = new L(); java.util.function.Supplier<java.util.function.IntSupplier> a = () -> () -> l.new M().g(); return \"\" + a.get().getAsInt(); } }", "26"],
+    ["an anonymous class in a lambda in a lambda, qualified", "public class T { public static String run() { int v = 27; class L { class M { int g() { return 0; } } } L l = new L(); java.util.function.Supplier<java.util.function.IntSupplier> a = () -> () -> l.new M() { int g() { return v; } }.g(); return \"\" + a.get().getAsInt(); } }", "27"],
     ["a lambda in a local class that creates a member class, qualified twice", "public class T { public static String run() { int v = 10; class L { class M { class O { int g() { return v; } } } } class N { int h(L l) { java.util.function.IntSupplier s = () -> l.new M().new O().g(); return s.getAsInt(); } } return \"\" + new N().h(new L()); } }", "10"],
   ];
   for (const [name, source, result] of used) test(name, () => { expectOnHotSpot(source, "T", result); });
