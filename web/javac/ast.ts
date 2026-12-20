@@ -20,6 +20,14 @@ export interface ClassType {
   typeVar?: TypeParam;
   /** The types of an intersection type (JLS 4.9); `className` is then the erasure of the first (JLS 4.6). */
   bounds?: ClassType[];
+  /**
+   * Of an inner member class whose enclosing classes declare type
+   * parameters, the type it is a member of (JLS 4.5, 8.1.3): the type it is
+   * qualified by, `O<String>` in `O<String>.I`, or else a class it is named
+   * in, as that class has it; the type arguments of the class declaring it
+   * are this type's as a subtype of that class. Raw where it is raw.
+   */
+  outer?: ClassType;
 }
 
 /** A type argument: a reference type or a wildcard (JLS 4.5.1). */

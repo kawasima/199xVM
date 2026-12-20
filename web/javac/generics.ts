@@ -15,6 +15,8 @@ export interface GenericClass {
   typeParams: TypeParam[];
   superType?: ClassType;
   interfaces: ClassType[];
+  /** Of an inner member class whose enclosing classes declare type parameters, the class that declares it, whose type parameters it may use (JLS 8.1.3). */
+  outer?: string;
 }
 
 /** Type parameters and generic parameter and return types of a method (JLS 8.4.4). */
@@ -113,6 +115,10 @@ export function substitute(t: Type, bindings: Bindings): Type {
     const b = bindings.get(t.typeVar);
     return b === undefined ? t : upperBound(b);
   }
+  if (t.outer) {
+    const outer = substitute(t.outer, bindings) as ClassType;
+    return t.typeArgs ? { ...t, typeArgs: t.typeArgs.map(a => substituteArg(a, bindings)), outer } : { ...t, outer };
+  }
   if (!t.typeArgs) return t;
   return { ...t, typeArgs: t.typeArgs.map(a => substituteArg(a, bindings)) };
 }
@@ -126,16 +132,28 @@ function substituteArg(a: TypeArg, bindings: Bindings): TypeArg {
   return substitute(a, bindings);
 }
 
-/** Bind the type parameters of `className` to the type arguments of `t`; a raw `t` binds them to their erasures. */
+/**
+ * Bind the type parameters of `className` to the type arguments of `t`; a
+ * raw `t` binds them to their erasures. Those of the classes an inner class
+ * is declared in are bound as `t.outer`, the type it is a member of, has
+ * them (JLS 4.5, 8.1.3), and stand for themselves where it has none.
+ */
 export function classBindings(env: GenericEnv, t: ClassType, className: string): Bindings {
-  const bindings: Bindings = new Map();
-  const params = env.genericClass(className)?.typeParams ?? [];
+  const g = env.genericClass(className);
+  const bindings = g?.outer && t.outer ? outerBindings(env, t, className) : new Map<TypeParam, TypeArg>();
+  const params = g?.typeParams ?? [];
   const args = t.typeArgs;
   params.forEach((p, i) => {
     const arg = args && args.length === params.length ? args[i] : undefined;
     bindings.set(p, arg ?? erasureOfParam(p));
   });
   return bindings;
+}
+
+/** The bindings of the type parameters of the classes inner class `className` is declared in, as `t.outer` has them (JLS 4.5, 8.1.3); none where it has no outer type. */
+export function outerBindings(env: GenericEnv, t: ClassType, className: string): Bindings {
+  const outer = env.genericClass(className)?.outer;
+  return outer && t.outer ? classBindings(env, asSuper(env, t.outer, outer) ?? { className: outer }, outer) : new Map();
 }
 
 // A class, not an object literal with a getter: all type variables then share one shape, which keeps reading

@@ -328,13 +328,17 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   function parseClassType(): ClassType {
     let name = ident();
     let typeArgs = parseTypeArgs();
+    // `O<A>.I` is the member class I of O<A> (JLS 4.5): a segment with type arguments is the type the rest is a member of.
+    let outer: ClassType | undefined;
     while (at(TokenKind.Dot) && peek(1).kind === TokenKind.Ident) {
       advance();
+      if (typeArgs) outer = { className: name, typeArgs, ...outer ? { outer } : {} };
       name += "." + ident();
-      typeArgs = parseTypeArgs() ?? typeArgs;
+      typeArgs = parseTypeArgs();
     }
     const param = name.includes(".") || typeArgs ? undefined : lookupTypeVar(name);
     if (param) return typeVariable(param);
+    if (outer) return typeArgs ? { className: name, typeArgs, outer } : { className: name, outer };
     return typeArgs ? { className: name, typeArgs } : { className: name };
   }
   function intersection(types: Type[]): ClassType {

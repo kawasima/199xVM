@@ -23,6 +23,7 @@ import {
   isUncheckedConvertible,
   lub,
   mentions,
+  sameType,
   typeKey,
 } from "./types.js";
 import type { TypeEnv } from "./types.js";
@@ -284,6 +285,7 @@ export class BoundSet {
     if (this.failed || !this.step()) return false;
     s = norm(s);
     t = norm(t);
+    if (this.isProper(s) && this.isProper(t)) return sameType(this.env, s, t) || this.fail();
     if (isWildcard(s) || isWildcard(t)) {
       if (!isWildcard(s) || !isWildcard(t)) return this.fail();
       const sb = s.wildcard === "any" ? OBJECT : s.bound!;
@@ -291,7 +293,6 @@ export class BoundSet {
       if (s.wildcard === "super" || t.wildcard === "super") return s.wildcard === t.wildcard ? this.equal(sb, tb) : this.fail();
       return this.equal(sb, tb);
     }
-    if (this.isProper(s) && this.isProper(t)) return identicalTypes(s, t) || this.fail();
     if (s === "null" || t === "null") return this.fail();
     if (this.varOf(s) && !isPrimitive(t)) return this.addBound({ kind: "=", s, t });
     if (this.varOf(t) && !isPrimitive(s)) return this.addBound({ kind: "=", s: t, t: s });

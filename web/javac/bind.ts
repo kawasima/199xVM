@@ -47,6 +47,21 @@ export const symOf = new WeakMap<object, LocalSym>();
 export const typeNameOf = new WeakMap<Expr, string>();
 /** The parameterized and intersection types written in each class, its members and their bodies (JLS 4.5, 4.9). */
 export const writtenTypesOf = new WeakMap<ClassDecl, ClassType[]>();
+/** Of a class instance creation `new I()` of an inner member class that names it unqualified, the type I is a member of there (see `ClassType.outer`). */
+export const createdOuterOf = new WeakMap<Expr, ClassType>();
+
+/**
+ * The class that declares inner member class `decl`, where it or a class
+ * enclosing it declares type parameters, which a type of `decl` then has
+ * as its `outer` type has them (JLS 4.5, 8.1.3). Not a local or anonymous
+ * class, which is named only where those type parameters stand for
+ * themselves.
+ */
+export function genericOuterOf(decl: ClassDecl, lookup: (cls: string) => ClassDecl | undefined): string | undefined {
+  if (!decl.outer || decl.isStatic || decl.isLocal || decl.kind !== "class") return undefined;
+  const o = lookup(decl.outer);
+  return o && (o.typeParams?.length || genericOuterOf(o, lookup)) ? decl.outer : undefined;
+}
 /** The local variables a lambda body or a local class uses from around it, in the order of first use. */
 export const capturesOf = new WeakMap<object, LocalSym[]>();
 /** Variables that must be final or effectively final where they are used, with why (JLS 6.5.6.1, 14.11.1, 14.20.3). */
@@ -341,9 +356,37 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (t.typeVar) return typeVariable(t.typeVar);
     const className = resolveClassName(scope, t.className);
     if (className === "java/lang/String" && !t.typeArgs && !t.typeVar) return "String";
-    if (!t.typeArgs) return { ...t, className };
-    return { ...t, className, typeArgs: t.typeArgs.map(a => resolveTypeArg(scope, a)) };
+    const outer = outerTypeOf(scope, t.className, className, t.outer);
+    const typeArgs = t.typeArgs?.map(a => resolveTypeArg(scope, a));
+    if (outer) return typeArgs ? { className, typeArgs, outer } : { className, outer };
+    return typeArgs ? { className, typeArgs } : { className };
   }
+  /** The type of class `decl` in its own body: its type parameters as its type arguments, and its outer type likewise (JLS 8.1.2). */
+  const selfType = (decl: ClassDecl): ClassType => {
+    const outer = genericOuterOf(decl, c => classes.get(c));
+    return {
+      className: decl.name,
+      ...decl.typeParams?.length ? { typeArgs: decl.typeParams.map(typeVariable) } : {},
+      ...outer ? { outer: selfType(classes.get(outer)!) } : {},
+    };
+  };
+  /**
+   * The type inner member class `cls`, named `name` in `scope`, is a member
+   * of (`ClassType.outer`): `written`, the type `O<A>` of `O<A>.I`; for
+   * another qualified name the type its qualifier names, raw where that is
+   * generic (JLS 4.8); for a simple name the innermost class it is in the
+   * body of that has `cls` as a member, as its own body has that class (JLS
+   * 6.5.5.1, 8.1.3). None for a class whose type has no outer type.
+   */
+  const outerTypeOf = (scope: Scope | undefined, name: string, cls: string, written?: ClassType): ClassType | undefined => {
+    const decl = classes.get(cls);
+    if (!decl || !genericOuterOf(decl, c => classes.get(c))) return undefined;
+    if (written) return resolveClassType(scope, written);
+    const dot = name.lastIndexOf(".");
+    if (dot >= 0) return { className: resolveClassName(scope, name.slice(0, dot)) };
+    for (let s = scope; s; s = s.parent) if (s.cls && memberType(s.cls.name, name) === cls) return selfType(s.cls);
+    return { className: decl.outer! };
+  };
   const resolveTypeArg = (scope: Scope | undefined, a: TypeArg): TypeArg =>
     typeof a === "object" && "wildcard" in a ? wildcardOf(a.wildcard, a.bound && resolveType(scope, a.bound)) : resolveType(scope, a);
   const resolveClassType = (scope: Scope | undefined, t: ClassType): ClassType => {
@@ -607,9 +650,15 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       case "newExpr": {
         exprs([e.outer], scope, frame);
         // `outer.new C()` names a member class of the outer object's type, which the compiler resolves.
-        if (!e.outer) e.className = resolveClassName(scope, e.className);
+        if (!e.outer) {
+          const name = e.className;
+          e.className = resolveClassName(scope, name);
+          const outer = outerTypeOf(scope, name, e.className);
+          if (outer) createdOuterOf.set(e, outer);
+        }
         if (e.typeArgs) e.typeArgs = e.typeArgs.map(a => resolveTypeArg(scope, a));
-        const created: ClassType = { className: e.className, ...e.typeArgs ? { typeArgs: e.typeArgs } : {} };
+        const outer = createdOuterOf.get(e);
+        const created: ClassType = { className: e.className, ...e.typeArgs ? { typeArgs: e.typeArgs } : {}, ...outer ? { outer } : {} };
         written(scope, created);
         exprs(e.args, scope, frame);
         if (e.body) {

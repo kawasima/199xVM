@@ -157,9 +157,47 @@ function isObject(t: Type): boolean {
   return !!c && c.className === OBJECT.className && !c.typeVar && !c.bounds;
 }
 
+/**
+ * Whether `a` and `b` are the same type (JLS 4.3.4), as javac takes it
+ * (`Types.isSameType`): their type arguments are the same, or wildcards that
+ * contain each other (`containsTypeEquivalent`), where the upper bound of `?`
+ * and `? super` is the declared bound of its type parameter
+ * (`wildUpperBound`), so that `C<?>` and `C<? extends B>` are one type for
+ * `C<X extends B>`.
+ */
+export function sameType(env: TypeEnv, a: TypeArg, b: TypeArg): boolean {
+  if (a === b) return true;
+  if (isWildcard(a) || isWildcard(b)) return isWildcard(a) && isWildcard(b) && identicalTypes(a, b);
+  [a, b] = [norm(a), norm(b)];
+  if (typeof a !== "object" || typeof b !== "object") return a === b;
+  if (isArray(a) || isArray(b)) return isArray(a) && isArray(b) && sameType(env, a.array, b.array);
+  if (a.typeVar || b.typeVar || a.bounds || b.bounds) return identicalTypes(a, b);
+  if (a.className !== b.className) return false;
+  const [xs, ys] = [a.typeArgs ?? [], b.typeArgs ?? []];
+  if (xs.length !== ys.length) return false;
+  if (xs.length === 0) return true;
+  let params: TypeParam[] | undefined;
+  const declared = (i: number): Type => {
+    params ??= env.genericClass(env.resolve(a.className))?.typeParams ?? [];
+    const bounds = params[i]?.bounds ?? [];
+    return bounds.length === 0 ? OBJECT : bounds.length === 1 ? bounds[0] : { className: classTypeOf(bounds[0])!.className, bounds: bounds as ClassType[] };
+  };
+  // javac's `containsType` of two wildcards: `?` and `? extends` have no lower bound to compare, `?` and `? super` no upper bound.
+  const containsWildcard = (i: number, t: Wildcard, s: Wildcard): boolean => {
+    const upper = (w: Wildcard) => w.wildcard === "extends" ? w.bound! : declared(i);
+    return (t.wildcard !== "super" || s.wildcard === "super" && isSubtype(env, s.bound!, t.bound!))
+      && (t.wildcard !== "extends" || isSubtype(env, t.bound!, upper(s)));
+  };
+  return xs.every((s, i) => {
+    const t = ys[i];
+    if (!isWildcard(s) || !isWildcard(t)) return !isWildcard(s) && !isWildcard(t) && sameType(env, s, t);
+    return identicalTypes(s, t) || containsWildcard(i, s, t) && containsWildcard(i, t, s);
+  });
+}
+
 /** Type argument `inner` is contained by `outer`, `inner <= outer` (JLS 4.5.1). */
 export function contains(env: TypeEnv, outer: TypeArg, inner: TypeArg): boolean {
-  if (!isWildcard(outer)) return !isWildcard(inner) && identicalTypes(inner, outer);
+  if (!isWildcard(outer)) return !isWildcard(inner) && sameType(env, inner, outer);
   if (isUnbounded(outer)) return true;
   if (outer.wildcard === "extends") {
     const u = outer.bound!;
