@@ -157,6 +157,8 @@ export interface ParamDecl {
   name: string;
   type: Type;
   isFinal?: boolean;
+  /** Added by the compiler, not declared: the name and ordinal an enum constructor takes (JLS 8.9.2). */
+  isSynthetic?: boolean;
 }
 
 /** A pattern (JLS 14.30.1). A type pattern without a type is `var`; without a name it is the type of a plain `instanceof`. */

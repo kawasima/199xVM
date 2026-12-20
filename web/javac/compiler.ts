@@ -50,6 +50,9 @@ import {
   parseFieldSignature,
   parseMethodSignature,
   substitute,
+  writeClassSignature,
+  writeFieldSignature,
+  writeMethodSignature,
   upperBound,
 } from "./generics.js";
 import type { Bindings, GenericClass, GenericMethod } from "./generics.js";
@@ -6229,15 +6232,20 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
     if (members.has(key)) throw new Error(`the symbol ${name} conflicts with a compiler-synthesized symbol in ${simpleNameOf(decl.name)}`);
     members.add(key);
   };
+  // A declaration has a Signature attribute where its signature says more than what the class file records without
+  // one, its erased types (JVMS 4.7.9): the descriptor, of a class its superclass and superinterfaces. What the
+  // compiler adds, synthetic, has none, as javac writes none for it.
+  const isInterface = (cls: string) => isInterfaceType(ctx, cls);
+  const signature = (sig: string, erased: string) => sig === erased ? [] : [attribute(cp, "Signature", u2(cp.addUtf8(sig)))];
   const fields: number[][] = [];
-  const field = (flags: number, name: string, type: Type) => {
+  const field = (flags: number, name: string, type: Type, attributes: number[][] = []) => {
     unique("field", name, typeToDescriptor(type));
-    fields.push([...u2(flags), ...u2(cp.addUtf8(name)), ...u2(cp.addUtf8(typeToDescriptor(type))), ...u2(0)]);
+    fields.push([...u2(flags), ...u2(cp.addUtf8(name)), ...u2(cp.addUtf8(typeToDescriptor(type))), ...counted(attributes)]);
   };
   for (const f of decl.fields) {
     const flags = memberAccess(f) | (f.isStatic ? 0x0008 : 0) | (f.isFinal ? 0x0010 : 0) | (f.isVolatile ? 0x0040 : 0)
       | (f.isTransient ? 0x0080 : 0) | (f.isSynthetic ? 0x1000 : 0) | (f.isEnumConstant ? 0x4000 : 0);
-    field(flags, f.name, f.type);
+    field(flags, f.name, f.type, f.isSynthetic ? [] : signature(writeFieldSignature(f.type), typeToDescriptor(f.type)));
   }
   checkDeclaration(ctx, decl);
   const extras = constructorExtras(ctx, decl.name);
@@ -6256,7 +6264,9 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
     return attribute(cp, "Code", [...u2(maxStack), ...u2(maxLocals), ...u4(code.length), ...code, ...counted(entries), ...u2(0)]);
   };
   const queue = [...decl.methods];
-  if (decl.simpleName === "" && decl.outer) queue.unshift(anonymousConstructor(ctx));
+  // The constructor of an anonymous class takes the types its superclass constructor is invoked with, which may not be denotable.
+  const anonymous = decl.simpleName === "" && decl.outer ? anonymousConstructor(ctx) : undefined;
+  if (anonymous) queue.unshift(anonymous);
   if (decl.initializers.some(i => i.isStatic && ("body" in i || i.initializer))) {
     queue.push({ name: "<clinit>", returnType: "void", params: [], body: [], isStatic: true });
   }
@@ -6272,6 +6282,14 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
     const attributes: number[][] = [];
     if (!isAbstract) attributes.push(codeAttribute(descriptor, m.isStatic, compileMethod(ctx, m)));
     if (m.throwsTypes?.length) attributes.push(attribute(cp, "Exceptions", counted(m.throwsTypes.map(t => u2(cp.addClass(t.className))))));
+    if (!m.isSynthetic && m !== anonymous) {
+      // The signature has the parameters a method declares. As javac takes a constructor's erasure, it has the
+      // parameters the compiler adds but the enclosing instance: an enum constructor or the constructor of a class
+      // that captures variables has a Signature attribute for the parameters it declares alone.
+      const declared = { typeParams: m.typeParams ?? [], params: m.params.filter(p => !p.isSynthetic).map(p => p.type), returnType: m.returnType };
+      const erased = m.name === "<init>" ? methodTypeDescriptor([...m.params.map(p => p.type), ...extras.captures.map(symType)], "void") : descriptor;
+      attributes.push(...signature(writeMethodSignature({ ...declared, ...m.throwsTypes ? { throwsTypes: m.throwsTypes } : {} }, isInterface), erased));
+    }
     method(flags, m.name, descriptor, attributes);
     queue.push(...generatedMethods.splice(0).map(g => (ctx.allMethods.push(g), g)));
   }
@@ -6285,7 +6303,9 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
       method(0x1008, accessor.name, descriptor, [codeAttribute(descriptor, true, accessorCode(ctx, accessor, descriptor))]); // ACC_STATIC | ACC_SYNTHETIC
     }
 
-    const attributes: number[][] = [];
+    // After every class's code is compiled, which gives an anonymous class created with a diamond its supertype.
+    const attributes: number[][] = signature(writeClassSignature(genericClassOfDecl(decl, n => unit.byName.get(n)), isInterface),
+      [decl.superClass, ...decl.interfaces ?? []].map(c => typeToDescriptor({ className: c })).join(""));
     if (lambdaBootstraps.length > 0) {
       const altMetafactory = () => cp.addMethodHandle(6, cp.addMethodref("java/lang/invoke/LambdaMetafactory", "altMetafactory",
         "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"));
@@ -6306,7 +6326,7 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
     }
     if (decl.kind === "record") {
       attributes.push(attribute(cp, "Record", counted((decl.recordComponents ?? []).map(c =>
-        [...u2(cp.addUtf8(c.name)), ...u2(cp.addUtf8(typeToDescriptor(c.type))), ...u2(0)]))));
+        [...u2(cp.addUtf8(c.name)), ...u2(cp.addUtf8(typeToDescriptor(c.type))), ...counted(signature(writeFieldSignature(c.type), typeToDescriptor(c.type)))]))));
     }
     if (decl.isSealed) attributes.push(attribute(cp, "PermittedSubclasses", counted(decl.permittedSubclasses!.map(s => u2(cp.addClass(s))))));
     // The nest of a top-level class is it and every class it contains (JVMS 4.7.28–29).

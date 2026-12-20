@@ -6679,6 +6679,92 @@ describe("Anonymous classes of qualified class instance creations (JLS 15.9.1, 1
   }
 });
 
+describe("Signature attributes (JVMS 4.7.9)", () => {
+  test("a class and its members have the Signature attributes javac 25 writes", () => {
+    const source = `import java.util.*;
+import java.util.function.*;
+public class S<T extends Comparable<T>, U extends T> implements Iterable<T> {
+  List<String> names; Map<String, List<? extends Number>> m; T[] arr; int plain; List<?>[] wild; Function<? super T, ? extends List<T>> fn;
+  S(List<T> init) {}
+  static <A, B extends A> B id(A a, B b) { return b; }
+  <X extends Exception> void boom(X x) throws X, java.io.IOException { throw x; }
+  <V extends Runnable & Comparable<V>> V both(V v) { return v; }
+  public Iterator<T> iterator() { return null; }
+  class In<Q> { Q q; In<Q> self; In(String s) {} }
+  static class N { class NI<Q> {} }
+  S<T, U>.In<String> in; N.NI<String> ni;
+  enum E { A(List.of()); E(List<String> l) {} }
+  enum F { A; F() {} }
+  <W> void local(W w, int cap) { class L { L(String s) { System.out.println(cap); } } class L2 { L2(W w) {} } }
+  ArrayList<String> anon = new ArrayList<>() { };
+  record R<Z extends Comparable<? super Z>>(Z z, int i) {}
+  interface J<P> extends Function<P, P>, Runnable {}
+  abstract static class Base<E> { abstract E get(); }
+  static class Sub extends Base<String> { String get() { return ""; } }
+}`;
+    // What parseClassMeta reads from the class files javac 25 writes for `source`. An enum constructor and the
+    // constructor of a class that captures variables have one for the parameters they declare, even when erased.
+    const expected = [
+      ["S$1", "Ljava/util/ArrayList<Ljava/lang/String;>;"],
+      ["S$1L.<init>(LS;Ljava/lang/String;I)V", "(Ljava/lang/String;)V"],
+      ["S$1L2.<init>(LS;Ljava/lang/Object;)V", "(TW;)V"],
+      ["S$Base", "<E:Ljava/lang/Object;>Ljava/lang/Object;"],
+      ["S$Base.get()Ljava/lang/Object;", "()TE;"],
+      ["S$E", "Ljava/lang/Enum<LS$E;>;"],
+      ["S$E.<init>(Ljava/lang/String;ILjava/util/List;)V", "(Ljava/util/List<Ljava/lang/String;>;)V"],
+      ["S$F", "Ljava/lang/Enum<LS$F;>;"],
+      ["S$F.<init>(Ljava/lang/String;I)V", "()V"],
+      ["S$In", "<Q:Ljava/lang/Object;>Ljava/lang/Object;"],
+      ["S$In.q", "TQ;"],
+      ["S$In.self", "LS<TT;TU;>.In<TQ;>;"],
+      ["S$J", "<P:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/function/Function<TP;TP;>;Ljava/lang/Runnable;"],
+      ["S$N$NI", "<Q:Ljava/lang/Object;>Ljava/lang/Object;"],
+      ["S$R", "<Z::Ljava/lang/Comparable<-TZ;>;>Ljava/lang/Record;"],
+      ["S$R.<init>(Ljava/lang/Comparable;I)V", "(TZ;I)V"],
+      ["S$R.z()Ljava/lang/Comparable;", "()TZ;"],
+      ["S$R.z", "TZ;"],
+      ["S$Sub", "LS$Base<Ljava/lang/String;>;"],
+      ["S", "<T::Ljava/lang/Comparable<TT;>;U:TT;>Ljava/lang/Object;Ljava/lang/Iterable<TT;>;"],
+      ["S.<init>(Ljava/util/List;)V", "(Ljava/util/List<TT;>;)V"],
+      ["S.anon", "Ljava/util/ArrayList<Ljava/lang/String;>;"],
+      ["S.arr", "[TT;"],
+      ["S.boom(Ljava/lang/Exception;)V", "<X:Ljava/lang/Exception;>(TX;)V^TX;^Ljava/io/IOException;"],
+      ["S.both(Ljava/lang/Runnable;)Ljava/lang/Runnable;", "<V::Ljava/lang/Runnable;:Ljava/lang/Comparable<TV;>;>(TV;)TV;"],
+      ["S.fn", "Ljava/util/function/Function<-TT;+Ljava/util/List<TT;>;>;"],
+      ["S.id(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "<A:Ljava/lang/Object;B:TA;>(TA;TB;)TB;"],
+      ["S.in", "LS<TT;TU;>.In<Ljava/lang/String;>;"],
+      ["S.iterator()Ljava/util/Iterator;", "()Ljava/util/Iterator<TT;>;"],
+      ["S.local(Ljava/lang/Object;I)V", "<W:Ljava/lang/Object;>(TW;I)V"],
+      ["S.m", "Ljava/util/Map<Ljava/lang/String;Ljava/util/List<+Ljava/lang/Number;>;>;"],
+      ["S.names", "Ljava/util/List<Ljava/lang/String;>;"],
+      ["S.ni", "LS$N$NI<Ljava/lang/String;>;"],
+      ["S.wild", "[Ljava/util/List<*>;"],
+    ];
+    const actual: string[][] = [];
+    for (const f of classFilesOf(compile(source))) {
+      const meta = parseClassMeta(f);
+      if (meta.signature) actual.push([meta.name, meta.signature]);
+      for (const x of meta.fields) if (x.signature) actual.push([`${meta.name}.${x.name}`, x.signature]);
+      for (const x of meta.methods) if (x.signature) actual.push([`${meta.name}.${x.name}${x.descriptor}`, x.signature]);
+    }
+    assert.deepEqual(actual.sort(), expected.sort());
+  });
+  test("another compilation reads the generic types of a class file the compiler writes", async () => {
+    const box = `package lib;
+import java.util.function.Function;
+public class Box<T> {
+  private final T value;
+  public Box(T value) { this.value = value; }
+  public T get() { return value; }
+  public <R> Box<R> map(Function<? super T, ? extends R> f) { return new Box<>(f.apply(value)); }
+  public class Ref { public T peek() { return value; } }
+}`;
+    const user = `import lib.Box;
+public class T { public static String run() { Box<String> b = new Box<>("a"); String s = b.map(x -> x + "b").get(); Box<String>.Ref r = b.new Ref(); return s + r.peek().length(); } }`;
+    assert.equal(await runWithLibrary([box], user, "T"), "ab1");
+  });
+});
+
 describe("Class files", () => {
   // VerifyClasses.java uses the Class-File API, final since JDK 24.
   const java = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", "java") : "java";

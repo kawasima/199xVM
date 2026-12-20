@@ -19,7 +19,8 @@ import java.util.*;
  * "ERROR: " and its simple class name. The method is run on HotSpot too, the
  * classes defined again so that it initializes them in its own order, and a
  * different result fails the class: loading verifies a class but resolves
- * none of the methods it invokes.
+ * none of the methods it invokes. Last, reflection reads the Signature
+ * attributes of each class that loads, which loading does not.
  */
 public class VerifyClasses {
     public static void main(String[] args) throws Exception {
@@ -76,6 +77,10 @@ public class VerifyClasses {
                 } catch (Throwable e) {
                     result = "FAIL " + e;
                 }
+                if (result.equals("OK")) {
+                    String malformed = malformedSignature(Class.forName(name, false, loader));
+                    if (malformed != null) result = "FAIL " + malformed;
+                }
                 results.put(name, result);
             }
             if (Files.exists(expectedRun)) {
@@ -85,6 +90,29 @@ public class VerifyClasses {
                 if ("OK".equals(results.get(name))) results.put(name, run(loaderOf(n -> rebuilt.getOrDefault(n, classes.get(n))), name, expected));
             }
             results.forEach((name, result) -> System.out.println(dir.getFileName() + " " + name + " " + result.replace('\n', ' ')));
+        }
+    }
+
+    /**
+     * What reflection finds wrong in the Signature attributes of class `c` and
+     * its members (JVMS 4.7.9), which loading does not read; null when it reads
+     * them all, or cannot as a class they name is not on the JDK.
+     */
+    static String malformedSignature(Class<?> c) {
+        try {
+            List<String> types = new ArrayList<>();
+            for (var v : c.getTypeParameters()) for (var b : v.getBounds()) types.add(b.getTypeName());
+            if (c.getGenericSuperclass() != null) types.add(c.getGenericSuperclass().getTypeName());
+            for (var i : c.getGenericInterfaces()) types.add(i.getTypeName());
+            for (var f : c.getDeclaredFields()) types.add(f.toGenericString());
+            for (var m : c.getDeclaredMethods()) types.add(m.toGenericString());
+            for (var k : c.getDeclaredConstructors()) types.add(k.toGenericString());
+            if (c.isRecord()) for (var r : c.getRecordComponents()) types.add(r.getGenericType().getTypeName());
+            return null;
+        } catch (java.lang.reflect.GenericSignatureFormatError | java.lang.reflect.MalformedParameterizedTypeException e) {
+            return "Signature " + e;
+        } catch (Throwable e) {
+            return null;
         }
     }
 

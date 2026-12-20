@@ -244,7 +244,7 @@ function lowerEnumConstructors(decl: ClassDecl): void {
   for (const m of decl.methods) {
     if (m.name !== "<init>") continue;
     m.isPrivate = true;
-    m.params.unshift({ name, type: { className: "java.lang.String" } }, { name: ordinal, type: "int" });
+    m.params.unshift({ name, type: { className: "java.lang.String" }, isSynthetic: true }, { name: ordinal, type: "int", isSynthetic: true });
     const first = m.body.find(s => s.kind === "exprStmt" && s.expr.kind === "ctorCall");
     const ctorCall = first?.kind === "exprStmt" && first.expr.kind === "ctorCall" ? first.expr : undefined;
     if (ctorCall?.isSuper) throw new Error("An enum constructor cannot invoke a superclass constructor");
