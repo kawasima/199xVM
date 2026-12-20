@@ -596,6 +596,9 @@ pub struct Vm {
     /// as indices into `jar_archives`, in the order they were loaded. A
     /// loader's resources are the entries of these JARs.
     class_paths: FxHashMap<LoaderId, Vec<usize>>,
+    /// Last, so that it runs once every other field has let go of its objects:
+    /// frees the cycles among them as the VM is dropped.
+    _cycles: crate::heap::CollectOnDrop,
 }
 
 /// The built-in class loader a `resource:` URL names
@@ -672,6 +675,7 @@ impl Vm {
             monitors: FxHashMap::default(),
             jar_archives: Vec::new(),
             class_paths: FxHashMap::default(),
+            _cycles: crate::heap::CollectOnDrop,
         }
     }
 

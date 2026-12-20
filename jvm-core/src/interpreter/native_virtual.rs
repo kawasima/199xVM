@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::class_file::Attribute;
@@ -1216,12 +1215,12 @@ impl super::Vm {
                     NativePayload::IntArray(v) => NativePayload::IntArray(v.clone()),
                     NativePayload::LongArray(v) => NativePayload::LongArray(v.clone()),
                 };
-                let cloned = Rc::new(RefCell::new(crate::heap::JObject {
+                let cloned = crate::heap::JObject::allocate(crate::heap::JObject {
                     class_name: src.class_name.clone(),
                     fields,
                     native,
                     class_id: src.class_id,
-                }));
+                });
                 Some(JValue::Ref(Some(cloned)))
             }
             ("jdk/internal/io/ProcessPipeInputStream", "read0") if _descriptor == "()I" => {

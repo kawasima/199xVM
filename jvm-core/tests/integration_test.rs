@@ -2090,3 +2090,62 @@ fn currency_reads_the_iso_4217_table_and_formats() {
         )
     );
 }
+
+/// Each method returns an object that refers to a cycle, objects of a class
+/// that refer to each other, which reference counting alone never frees.
+/// Once the test lets go of the object, a collection frees them.
+#[test]
+fn cycles_are_freed_once_nothing_refers_to_them() {
+    use jvm_core::heap::{JRef, JValue, NativePayload};
+    use std::rc::{Rc, Weak};
+
+    /// The objects of class `class_name` that `object` refers to, directly or not, itself included.
+    fn reachable(object: &JRef, class_name: &str) -> Vec<Weak<std::cell::RefCell<jvm_core::heap::JObject>>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![Rc::clone(object)];
+        let mut found = Vec::new();
+        while let Some(o) = pending.pop() {
+            if !seen.insert(Rc::as_ptr(&o)) {
+                continue;
+            }
+            let b = o.borrow();
+            if b.class_name == class_name {
+                found.push(Rc::downgrade(&o));
+            }
+            let elements = match &b.native {
+                NativePayload::Array(elements) => elements.as_slice(),
+                _ => &[],
+            };
+            for value in b.fields.values().chain(elements) {
+                if let JValue::Ref(Some(r)) = value {
+                    pending.push(Rc::clone(r));
+                }
+            }
+        }
+        found
+    }
+
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("failed to load test JAR");
+    for (method, cycle) in [
+        ("throwable", "java/lang/IllegalStateException"),
+        ("linkedList", "java/util/LinkedList$Node"),
+        ("treeMap", "java/util/TreeMap$Entry"),
+        ("parameters", "java/lang/reflect/Parameter"),
+        ("genericInfo", "sun/reflect/generics/repository/MethodRepository"),
+    ] {
+        let returned = vm
+            .invoke_static_threaded("CycleReleaseTest", method, "()Ljava/lang/Object;", vec![])
+            .unwrap_or_else(|e| panic!("{method}: {e}"));
+        let JValue::Ref(Some(object)) = returned else {
+            panic!("{method} returned {returned:?}");
+        };
+        let objects = reachable(&object, cycle);
+        assert!(!objects.is_empty(), "{method}: refers to no {cycle}");
+        drop(object);
+        assert!(objects.iter().all(|w| w.upgrade().is_some()), "{method}: the objects of {cycle} refer to each other");
+        jvm_core::heap::collect_cycles();
+        assert!(objects.iter().all(|w| w.upgrade().is_none()), "{method}: a collection frees them");
+    }
+}
