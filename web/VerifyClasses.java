@@ -20,9 +20,9 @@ import java.util.*;
  * "ERROR: " and its simple class name. The method is run on HotSpot too, the
  * classes defined again so that it initializes them in its own order, and a
  * different result fails the class: loading verifies a class but resolves
- * none of the methods it invokes. Last, reflection reads the Signature
- * attributes of each class that loads, which loading does not (see
- * `checkSignatures`).
+ * none of the methods it invokes. Last, the Signature and MethodParameters
+ * attributes of each class are checked, which loading does not read (see
+ * `Signatures`).
  */
 public class VerifyClasses {
     public static void main(String[] args) throws Exception {
@@ -36,60 +36,70 @@ public class VerifyClasses {
                     classes.put(file.getFileName().toString().replace(".class", ""), Files.readAllBytes(file));
                 }
             }
-            Map<String, byte[]> rebuilt = new HashMap<>();
-            ClassLoader loader = loaderOf(name -> rebuilt.getOrDefault(name, classes.get(name)));
-            ClassHierarchyResolver ownClasses = ClassHierarchyResolver.ofResourceParsing(desc -> {
-                byte[] bytes = classes.get(desc.descriptorString().replaceAll("^L|;$", "").replace('/', '.'));
-                return bytes == null ? null : new ByteArrayInputStream(bytes);
-            });
-            ClassFile cf = ClassFile.of(
-                ClassFile.ClassHierarchyResolverOption.of(
-                    ownClasses.orElse(ClassHierarchyResolver.ofClassLoading(VerifyClasses.class.getClassLoader()))),
-                ClassFile.ConstantPoolSharingOption.NEW_POOL);
-            Map<String, String> results = new TreeMap<>();
-            for (String name : classes.keySet()) {
-                try {
-                    byte[] original = classes.get(name);
-                    ClassFileVersion version = ClassFileVersion.of((original[6] & 0xff) << 8 | (original[7] & 0xff), 0);
-                    byte[] asVersion50 = original.clone();
-                    asVersion50[6] = 0;
-                    asVersion50[7] = 50;
-                    ClassModel model = cf.parse(asVersion50);
-                    byte[] bytes = cf.transformClass(model, ClassTransform.transformingMethodBodies(CodeTransform.ACCEPT_ALL)
-                        .andThen((builder, element) -> builder.with(element instanceof ClassFileVersion ? version : element)));
-                    String undersized = undersized(model, cf.parse(bytes));
-                    if (undersized != null) results.put(name, "FAIL " + undersized);
-                    else rebuilt.put(name, bytes);
-                } catch (IllegalArgumentException e) {
-                    var unresolved = e.getMessage() == null ? null : UNRESOLVED.matcher(e.getMessage());
-                    results.put(name, unresolved != null && unresolved.find() ? missing(classes, unresolved.group(1), e) : "FAIL " + e);
-                } catch (Throwable e) {
-                    results.put(name, "FAIL " + e);
-                }
-            }
-            for (String name : rebuilt.keySet()) {
-                String result;
-                try {
-                    Class.forName(name, true, loader);
-                    result = "OK";
-                } catch (ExceptionInInitializerError e) {
-                    result = "OK";
-                } catch (NoClassDefFoundError e) {
-                    result = missing(classes, e.getMessage(), e);
-                } catch (Throwable e) {
-                    result = "FAIL " + e;
-                }
-                if (result.equals("OK")) result = checkSignatures(classes, Class.forName(name, false, loader));
-                results.put(name, result);
-            }
-            if (Files.exists(expectedRun)) {
-                String text = Files.readString(expectedRun);
-                int nl = text.indexOf('\n');
-                String name = text.substring(0, nl), expected = text.substring(nl + 1);
-                if ("OK".equals(results.get(name))) results.put(name, run(loaderOf(n -> rebuilt.getOrDefault(n, classes.get(n))), name, expected));
-            }
-            results.forEach((name, result) -> System.out.println(dir.getFileName() + " " + name + " " + result.replace('\n', ' ')));
+            String run = Files.exists(expectedRun) ? Files.readString(expectedRun) : null;
+            verify(classes, run).forEach((name, result) -> System.out.println(dir.getFileName() + " " + name + " " + result.replace('\n', ' ')));
         }
+    }
+
+    /**
+     * The result for each class of one compilation, `classes` by binary
+     * name; `run` is what a file `run.expected` holds, or null.
+     */
+    static Map<String, String> verify(Map<String, byte[]> classes, String run) throws Exception {
+        Map<String, byte[]> rebuilt = new HashMap<>();
+        ClassLoader loader = loaderOf(name -> rebuilt.getOrDefault(name, classes.get(name)));
+        ClassHierarchyResolver ownClasses = ClassHierarchyResolver.ofResourceParsing(desc -> {
+            byte[] bytes = classes.get(desc.descriptorString().replaceAll("^L|;$", "").replace('/', '.'));
+            return bytes == null ? null : new ByteArrayInputStream(bytes);
+        });
+        ClassFile cf = ClassFile.of(
+            ClassFile.ClassHierarchyResolverOption.of(
+                ownClasses.orElse(ClassHierarchyResolver.ofClassLoading(VerifyClasses.class.getClassLoader()))),
+            ClassFile.ConstantPoolSharingOption.NEW_POOL);
+        Map<String, String> results = new TreeMap<>();
+        for (String name : classes.keySet()) {
+            try {
+                byte[] original = classes.get(name);
+                ClassFileVersion version = ClassFileVersion.of((original[6] & 0xff) << 8 | (original[7] & 0xff), 0);
+                byte[] asVersion50 = original.clone();
+                asVersion50[6] = 0;
+                asVersion50[7] = 50;
+                ClassModel model = cf.parse(asVersion50);
+                byte[] bytes = cf.transformClass(model, ClassTransform.transformingMethodBodies(CodeTransform.ACCEPT_ALL)
+                    .andThen((builder, element) -> builder.with(element instanceof ClassFileVersion ? version : element)));
+                String undersized = undersized(model, cf.parse(bytes));
+                if (undersized != null) results.put(name, "FAIL " + undersized);
+                else rebuilt.put(name, bytes);
+            } catch (IllegalArgumentException e) {
+                var unresolved = e.getMessage() == null ? null : UNRESOLVED.matcher(e.getMessage());
+                results.put(name, unresolved != null && unresolved.find() ? missing(classes, unresolved.group(1), e) : "FAIL " + e);
+            } catch (Throwable e) {
+                results.put(name, "FAIL " + e);
+            }
+        }
+        for (String name : rebuilt.keySet()) {
+            String result;
+            try {
+                Class.forName(name, true, loader);
+                result = "OK";
+            } catch (ExceptionInInitializerError e) {
+                result = "OK";
+            } catch (NoClassDefFoundError e) {
+                result = missing(classes, e.getMessage(), e);
+            } catch (Throwable e) {
+                result = "FAIL " + e;
+            }
+            results.put(name, result);
+        }
+        // Every class, however it loaded: what its signatures say does not depend on what loading needs.
+        Signatures signatures = new Signatures(classes, loader);
+        for (String name : classes.keySet()) results.merge(name, signatures.check(name), VerifyClasses::worse);
+        if (run != null) {
+            int nl = run.indexOf('\n');
+            String name = run.substring(0, nl), expected = run.substring(nl + 1);
+            if ("OK".equals(results.get(name))) results.put(name, run(loaderOf(n -> rebuilt.getOrDefault(n, classes.get(n))), name, expected));
+        }
+        return results;
     }
 
     private static final java.util.regex.Pattern UNRESOLVED = java.util.regex.Pattern.compile("Could not resolve class (\\S+)");
@@ -105,102 +115,254 @@ public class VerifyClasses {
     static String missing(Map<String, byte[]> classes, String className, Throwable e) {
         String name = className.replace('/', '.');
         int nested = name.indexOf('$', name.lastIndexOf('.') + 1);
-        return nested > 0 && classes.containsKey(name.substring(0, nested)) ? "FAIL " + e : "SKIP " + e;
+        String what = e == null ? "missing class " + name : e.toString();
+        return (nested > 0 && classes.containsKey(name.substring(0, nested)) ? "FAIL " : "SKIP ") + what;
+    }
+
+    /** Of two results, the one that says less is right: "FAIL" before "SKIP" before "OK". */
+    static String worse(String a, String b) {
+        for (String kind : List.of("FAIL", "SKIP")) {
+            if (a.startsWith(kind)) return a;
+            if (b.startsWith(kind)) return b;
+        }
+        return a;
     }
 
     /**
-     * Whether reflection reads the Signature attributes of class `c` and of
-     * each of its members (JVMS 4.7.9), which loading does not: "OK", or the
-     * first declaration it fails on and why. A generic type is read when
-     * reflection resolves every name in it, and every type variable to one in
-     * scope; it is right when its erasure is the type the descriptor gives
-     * (JLS 4.6), which reflection takes on trust. "SKIP" when a declaration
-     * names a class missing from the JDK (see `missing`), which leaves the
-     * other declarations checked.
+     * Checks the Signature attributes (JVMS 4.7.9) and the MethodParameters
+     * attributes (JVMS 4.7.24) of the classes of one compilation, by the rules
+     * themselves, on the class files: reflection reads both, but falls back to
+     * the descriptor where they disagree with it, and lists the members of a
+     * class only when it can load every class they name. Each declaration is
+     * checked on its own:
+     * <ul>
+     * <li>its signature parses;
+     * <li>each type variable in it is declared in its scope: of the method,
+     *     then of the class, then of the method or class it is declared in,
+     *     as reflection resolves it ({@code sun.reflect.generics.scope});
+     * <li>each parameterized class type has as many type arguments as its
+     *     class has type parameters;
+     * <li>it erases (JLS 4.6) to the types the class file gives without it:
+     *     the superclass and superinterfaces, the field type, the return
+     *     type, the thrown types where it gives them, and the parameter types
+     *     of a method, or for a constructor, of a run of the descriptor's
+     *     parameters, which may have an enclosing instance and an enum's name
+     *     and ordinal before it and captured variables after it, but none the
+     *     MethodParameters attribute marks synthetic;
+     * <li>its MethodParameters attribute has a parameter for each of the
+     *     descriptor's, with flags and names JVMS 4.7.24 allows.
+     * </ul>
+     * A declaration that names a class missing from the JDK is skipped, the
+     * others still checked (see {@code missing}).
      */
-    static String checkSignatures(Map<String, byte[]> classes, Class<?> c) {
-        List<Map.Entry<String, Runnable>> declarations = new ArrayList<>();
-        declarations.add(Map.entry(c.getName(), () -> {
-            typeParameters(c.getTypeParameters());
-            if (c.getGenericSuperclass() != null) erasesTo(c.getGenericSuperclass(), c.getSuperclass());
-            erasesTo(c.getGenericInterfaces(), c.getInterfaces());
-        }));
-        String skip = null;
-        try {
-            for (var f : c.getDeclaredFields()) declarations.add(Map.entry(f.toString(), () -> erasesTo(f.getGenericType(), f.getType())));
-            for (var m : c.getDeclaredMethods()) declarations.add(Map.entry(m.toString(), () -> {
-                executable(m);
-                erasesTo(m.getGenericReturnType(), m.getReturnType());
-            }));
-            for (var k : c.getDeclaredConstructors()) declarations.add(Map.entry(k.toString(), () -> executable(k)));
-            if (c.isRecord()) for (var r : c.getRecordComponents()) declarations.add(Map.entry(c.getName() + "." + r.getName(), () -> erasesTo(r.getGenericType(), r.getType())));
-        } catch (NoClassDefFoundError e) {
-            skip = missing(classes, e.getMessage(), e);
-            if (skip.startsWith("FAIL")) return skip;
+    static final class Signatures {
+        private final Map<String, byte[]> classes;
+        private final ClassLoader loader;
+        private final Map<String, ClassModel> models = new HashMap<>();
+        private final Map<String, Scope> classScopes = new HashMap<>();
+
+        Signatures(Map<String, byte[]> classes, ClassLoader loader) {
+            this.classes = classes;
+            this.loader = loader;
+            classes.forEach((name, bytes) -> models.put(name.replace('.', '/'), ClassFile.of().parse(bytes)));
         }
-        for (var d : declarations) {
+
+        /** A class a declaration names that is not in the compilation nor on the JDK. */
+        static final class Missing extends RuntimeException {
+            final String className;
+            Missing(String className, Throwable cause) { super(className, cause); this.className = className; }
+        }
+
+        /** Type variables in scope: those a declaration declares, then those of the scope around it. */
+        record Scope(List<Signature.TypeParam> declared, Scope enclosing) {
+            /** The scope type variable `name` is declared in, with its declaration. */
+            Map.Entry<Signature.TypeParam, Scope> lookup(String name) {
+                for (Scope s = this; s != null; s = s.enclosing)
+                    for (var p : s.declared) if (p.identifier().equals(name)) return Map.entry(p, s);
+                throw new AssertionError("type variable " + name + " is not in scope");
+            }
+        }
+
+        String check(String className) {
+            ClassModel model = models.get(className.replace('.', '/'));
+            String c = model.thisClass().asInternalName();
+            List<Map.Entry<String, Runnable>> declarations = new ArrayList<>();
+            declarations.add(Map.entry(c, () -> model.findAttribute(Attributes.signature()).ifPresent(a -> {
+                ClassSignature cs = ClassSignature.parseFrom(a.signature().stringValue());
+                Scope scope = classScope(c);
+                typeParameters(cs.typeParameters(), scope);
+                walk(cs.superclassSignature(), scope);
+                cs.superinterfaceSignatures().forEach(i -> walk(i, scope));
+                same("superclass", erase(cs.superclassSignature(), scope), "L" + model.superclass().map(e -> e.asInternalName()).orElse("") + ";");
+                same("superinterfaces", cs.superinterfaceSignatures().stream().map(i -> erase(i, scope)).toList(),
+                    model.interfaces().stream().map(i -> "L" + i.asInternalName() + ";").toList());
+            })));
+            for (FieldModel f : model.fields())
+                declarations.add(Map.entry(c + "." + f.fieldName(), () -> field(c, f, f.fieldType().stringValue())));
+            model.findAttribute(Attributes.record()).ifPresent(r -> {
+                for (var rc : r.components())
+                    declarations.add(Map.entry(c + "." + rc.name() + " (component)", () -> field(c, rc, rc.descriptor().stringValue())));
+            });
+            for (MethodModel m : model.methods())
+                declarations.add(Map.entry(c + "." + m.methodName() + m.methodType(), () -> method(c, m)));
+            // A nested class of the compilation, which the InnerClasses attribute names, is in it (JLS 13.1).
+            declarations.add(Map.entry(c + " InnerClasses", () -> model.findAttribute(Attributes.innerClasses()).ifPresent(a -> {
+                for (var i : a.classes()) {
+                    String inner = i.innerClass().asInternalName();
+                    if (!models.containsKey(inner) && missing(classes, inner, null).startsWith("FAIL")) throw new Missing(inner, null);
+                }
+            })));
+            String skip = null;
+            for (var d : declarations) {
+                try {
+                    d.getValue().run();
+                } catch (Missing e) {
+                    String result = missing(classes, e.className, e.getCause());
+                    if (result.startsWith("FAIL")) return "FAIL " + d.getKey() + ": " + result.substring(5);
+                    if (skip == null) skip = "SKIP " + d.getKey() + ": " + result.substring(5);
+                } catch (Throwable e) {
+                    return "FAIL " + d.getKey() + ": " + e;
+                }
+            }
+            return skip == null ? "OK" : skip;
+        }
+
+        /** A field or record component of class `c` with descriptor `descriptor`. */
+        private void field(String c, AttributedElement e, String descriptor) {
+            e.findAttribute(Attributes.signature()).ifPresent(a -> {
+                Signature sig = Signature.parseFrom(a.signature().stringValue());
+                Scope scope = classScope(c);
+                walk(sig, scope);
+                same("type", erase(sig, scope), descriptor);
+            });
+        }
+
+        private void method(String c, MethodModel m) {
+            var type = java.lang.constant.MethodTypeDesc.ofDescriptor(m.methodType().stringValue());
+            List<String> params = type.parameterList().stream().map(java.lang.constant.ClassDesc::descriptorString).toList();
+            var parameters = m.findAttribute(Attributes.methodParameters()).map(a -> a.parameters()).orElse(null);
+            if (parameters != null) {
+                same("MethodParameters count", parameters.size(), params.size());
+                for (var p : parameters) {
+                    if ((p.flagsMask() & ~(0x0010 | 0x1000 | 0x8000)) != 0) throw new AssertionError("parameter flags 0x" + Integer.toHexString(p.flagsMask()));
+                    p.name().map(n -> n.stringValue()).filter(n -> n.isEmpty() || n.chars().anyMatch(ch -> ".;[/".indexOf(ch) >= 0))
+                        .ifPresent(n -> { throw new AssertionError("parameter name \"" + n + "\""); });
+                }
+            }
+            m.findAttribute(Attributes.signature()).ifPresent(a -> {
+                MethodSignature ms = MethodSignature.parseFrom(a.signature().stringValue());
+                Scope scope = new Scope(ms.typeParameters(), classScope(c));
+                typeParameters(ms.typeParameters(), scope);
+                ms.arguments().forEach(x -> walk(x, scope));
+                walk(ms.result(), scope);
+                ms.throwableSignatures().forEach(x -> walk(x, scope));
+                same("return type", erase(ms.result(), scope), type.returnType().descriptorString());
+                List<String> args = ms.arguments().stream().map(x -> erase(x, scope)).toList();
+                if (!m.methodName().equalsString("<init>")) {
+                    same("parameters", args, params);
+                } else {
+                    var runs = java.util.stream.IntStream.rangeClosed(0, params.size() - args.size())
+                        .filter(at -> params.subList(at, at + args.size()).equals(args)).boxed().toList();
+                    if (runs.isEmpty()) throw new AssertionError("parameters " + args + " are no run of " + params);
+                    if (parameters != null && runs.stream().allMatch(at -> parameters.subList(at, at + args.size()).stream().anyMatch(p -> (p.flagsMask() & 0x1000) != 0)))
+                        throw new AssertionError("parameters " + args + " are a run of " + params + " only with one MethodParameters marks synthetic");
+                }
+                if (!ms.throwableSignatures().isEmpty()) {
+                    same("thrown types", ms.throwableSignatures().stream().map(x -> erase(x, scope)).toList(),
+                        m.findAttribute(Attributes.exceptions()).map(e -> e.exceptions().stream().map(x -> "L" + x.asInternalName() + ";").toList()).orElse(List.of()));
+                }
+            });
+        }
+
+        /**
+         * The type variables in scope in class `c`: its own, then those of the
+         * method or class it is declared in, as reflection resolves them,
+         * whether the class is static or not ({@code ClassScope}).
+         */
+        private Scope classScope(String c) {
+            if (classScopes.containsKey(c)) return classScopes.get(c);
+            ClassModel model = models.get(c);
+            if (model == null) throw new Missing(c, null);
+            Scope enclosing = null;
+            var em = model.findAttribute(Attributes.enclosingMethod());
+            if (em.isPresent()) {
+                String outer = em.get().enclosingClass().asInternalName();
+                enclosing = classScope(outer);
+                var name = em.get().enclosingMethodName();
+                var desc = em.get().enclosingMethodType();
+                if (name.isPresent() && desc.isPresent()) {
+                    MethodModel around = models.get(outer).methods().stream()
+                        .filter(x -> x.methodName().equals(name.get()) && x.methodType().equals(desc.get())).findFirst()
+                        .orElseThrow(() -> new AssertionError("EnclosingMethod names no method of " + outer));
+                    var sig = around.findAttribute(Attributes.signature());
+                    if (sig.isPresent()) enclosing = new Scope(MethodSignature.parseFrom(sig.get().signature().stringValue()).typeParameters(), enclosing);
+                }
+            } else {
+                var outer = model.findAttribute(Attributes.innerClasses()).stream().flatMap(a -> a.classes().stream())
+                    .filter(i -> i.innerClass().asInternalName().equals(c) && i.outerClass().isPresent()).findFirst();
+                if (outer.isPresent()) enclosing = classScope(outer.get().outerClass().get().asInternalName());
+            }
+            var sig = model.findAttribute(Attributes.signature());
+            Scope scope = new Scope(sig.map(a -> ClassSignature.parseFrom(a.signature().stringValue()).typeParameters()).orElse(List.of()), enclosing);
+            classScopes.put(c, scope);
+            return scope;
+        }
+
+        private void typeParameters(List<Signature.TypeParam> params, Scope scope) {
+            for (var p : params) {
+                p.classBound().ifPresent(b -> walk(b, scope));
+                p.interfaceBounds().forEach(b -> walk(b, scope));
+            }
+        }
+
+        /** Check that every type variable in `sig` is in `scope` and every parameterized type has its class's number of type arguments. */
+        private void walk(Signature sig, Scope scope) {
+            switch (sig) {
+                case Signature.ClassTypeSig t -> {
+                    t.outerType().ifPresent(o -> walk(o, scope));
+                    if (!t.typeArgs().isEmpty()) same("type arguments of " + binaryName(t), t.typeArgs().size(), typeParameterCount(binaryName(t)));
+                    for (var a : t.typeArgs()) if (a instanceof Signature.TypeArg.Bounded b) walk(b.boundType(), scope);
+                }
+                case Signature.ArrayTypeSig a -> walk(a.componentSignature(), scope);
+                case Signature.TypeVarSig v -> scope.lookup(v.identifier());
+                default -> { }
+            }
+        }
+
+        /** The erasure of `sig` (JLS 4.6) in `scope`, as a descriptor: of a type variable, the erasure of its leftmost bound. */
+        private String erase(Signature sig, Scope scope) {
+            return switch (sig) {
+                case Signature.ClassTypeSig t -> "L" + binaryName(t) + ";";
+                case Signature.ArrayTypeSig a -> "[" + erase(a.componentSignature(), scope);
+                case Signature.TypeVarSig v -> {
+                    var declared = scope.lookup(v.identifier());
+                    Signature.TypeParam p = declared.getKey();
+                    yield p.classBound().map(b -> erase(b, declared.getValue()))
+                        .orElseGet(() -> p.interfaceBounds().isEmpty() ? "Ljava/lang/Object;" : erase(p.interfaceBounds().getFirst(), declared.getValue()));
+                }
+                default -> sig.signatureString();
+            };
+        }
+
+        private static String binaryName(Signature.ClassTypeSig t) {
+            return t.outerType().map(o -> binaryName(o) + "$" + t.className()).orElse(t.className());
+        }
+
+        /** How many type parameters class `c` has, from its class file in the compilation or as the JDK has it. */
+        private int typeParameterCount(String c) {
+            ClassModel model = models.get(c);
+            if (model != null)
+                return model.findAttribute(Attributes.signature()).map(a -> ClassSignature.parseFrom(a.signature().stringValue()).typeParameters().size()).orElse(0);
             try {
-                d.getValue().run();
-            } catch (TypeNotPresentException e) {
-                // Reflection throws it for a type variable not in scope too, with no cause.
-                if (!(e.getCause() instanceof ClassNotFoundException)) return "FAIL " + d.getKey() + ": " + e;
-                String result = missing(classes, e.typeName(), e);
-                if (result.startsWith("FAIL")) return "FAIL " + d.getKey() + ": " + e;
-                skip = skip == null ? "SKIP " + d.getKey() + ": " + e : skip;
-            } catch (Throwable e) {
-                return "FAIL " + d.getKey() + ": " + e;
+                return Class.forName(c.replace('/', '.'), false, loader).getTypeParameters().length;
+            } catch (ClassNotFoundException | LinkageError e) {
+                throw new Missing(c, e);
             }
         }
-        return skip == null ? "OK" : skip;
-    }
 
-    /** Check the generic types of executable `e`: of its type parameters, its parameters as `Parameter` matches them to the descriptor's, and what it throws. */
-    static void executable(java.lang.reflect.Executable e) {
-        typeParameters(e.getTypeParameters());
-        for (var p : e.getParameters()) erasesTo(p.getParameterizedType(), p.getType());
-        erasesTo(e.getGenericExceptionTypes(), e.getExceptionTypes());
-    }
-
-    /** Resolve the bounds of each type parameter of `vars`, which reflection reads only when asked. */
-    static void typeParameters(java.lang.reflect.TypeVariable<?>[] vars) {
-        for (var v : vars) for (var b : v.getBounds()) resolve(b);
-    }
-
-    static void erasesTo(java.lang.reflect.Type[] generic, Class<?>[] erased) {
-        if (generic.length != erased.length) throw new AssertionError(Arrays.toString(generic) + " for " + Arrays.toString(erased));
-        for (int i = 0; i < generic.length; i++) erasesTo(generic[i], erased[i]);
-    }
-
-    static void erasesTo(java.lang.reflect.Type generic, Class<?> erased) {
-        resolve(generic);
-        if (erasure(generic) != erased) throw new AssertionError(generic.getTypeName() + " does not erase to " + erased.getTypeName());
-    }
-
-    /** Resolve every type in `t`: reflection resolves a class name when asked, and leaves a type variable not in scope null. */
-    static void resolve(java.lang.reflect.Type t) {
-        switch (Objects.requireNonNull(t, "a type variable not in scope")) {
-            case java.lang.reflect.ParameterizedType p -> {
-                if (p.getOwnerType() != null) resolve(p.getOwnerType());
-                for (var a : p.getActualTypeArguments()) resolve(a);
-            }
-            case java.lang.reflect.GenericArrayType a -> resolve(a.getGenericComponentType());
-            case java.lang.reflect.WildcardType w -> {
-                for (var b : w.getUpperBounds()) resolve(b);
-                for (var b : w.getLowerBounds()) resolve(b);
-            }
-            default -> { }
+        private static void same(String what, Object actual, Object expected) {
+            if (!actual.equals(expected)) throw new AssertionError(what + " " + actual + " where the class file has " + expected);
         }
-    }
-
-    /** The erasure of `t` (JLS 4.6). */
-    static Class<?> erasure(java.lang.reflect.Type t) {
-        return switch (t) {
-            case Class<?> k -> k;
-            case java.lang.reflect.ParameterizedType p -> (Class<?>) p.getRawType();
-            case java.lang.reflect.GenericArrayType a -> erasure(a.getGenericComponentType()).arrayType();
-            case java.lang.reflect.TypeVariable<?> v -> erasure(v.getBounds()[0]);
-            default -> throw new AssertionError("no erasure of " + t);
-        };
     }
 
     /** A class loader that defines each class from the bytes `bytes` gives for its name. */

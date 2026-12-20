@@ -6688,6 +6688,10 @@ public class S<T extends Comparable<T>, U extends T> implements Iterable<T> {
   <V extends Runnable & Comparable<V>> V both(V v) { return v; }
   public Iterator<T> iterator() { return null; }
   class In<Q> { Q q; In<Q> self; In(String s) {} }
+  private class PrivI { PrivI(T t) {} }
+  protected class ProtI { ProtI(T t) {} }
+  public class PubI { PubI(T t) {} }
+  private static class PrivS { PrivS(T2 t) {} static class T2 {} }
   static class N { class NI<Q> {} }
   S<T, U>.In<String> in; N.NI<String> ni;
   enum E { A(List.of()); E(List<String> l) {} }
@@ -6742,6 +6746,12 @@ public class S<T extends Comparable<T>, U extends T> implements Iterable<T> {
       ["S$J", "<P:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/function/Function<TP;TP;>;Ljava/lang/Runnable;"],
       ["S$N$NI", "<Q:Ljava/lang/Object;>Ljava/lang/Object;"],
       ["S$N$NI.<init>(LS$N;)V", "MethodParameters _ final|mandated"],
+      ["S$PrivI.<init>(LS;Ljava/lang/Comparable;)V", "(TT;)V"],
+      ["S$PrivI.<init>(LS;Ljava/lang/Comparable;)V", "MethodParameters _ final|synthetic, _"],
+      ["S$ProtI.<init>(LS;Ljava/lang/Comparable;)V", "(TT;)V"],
+      ["S$ProtI.<init>(LS;Ljava/lang/Comparable;)V", "MethodParameters _ final|mandated, _"],
+      ["S$PubI.<init>(LS;Ljava/lang/Comparable;)V", "(TT;)V"],
+      ["S$PubI.<init>(LS;Ljava/lang/Comparable;)V", "MethodParameters _ final|mandated, _"],
       ["S$R", "<Z::Ljava/lang/Comparable<-TZ;>;>Ljava/lang/Record;"],
       ["S$R.<init>(Ljava/lang/Comparable;I)V", "(TZ;I)V"],
       ["S$R.<init>(Ljava/lang/Comparable;I)V", "MethodParameters z, i"],
@@ -6869,6 +6879,10 @@ describe("Class files", () => {
     const report = execFileSync(java, [new URL("./VerifyClasses.java", import.meta.url).pathname, ...dirs], { encoding: "utf8" });
     const failures = report.split("\n").filter(line => line.includes(" FAIL "));
     assert.deepEqual(failures, []);
+  });
+  test("the checks above fail what they are to find wrong in class files javac writes", { skip: javaVersion < 24 && "needs JDK 24 or later" }, () => {
+    const report = execFileSync(java, [new URL("./VerifyClassesTest.java", import.meta.url).pathname], { encoding: "utf8" });
+    assert.equal(report.trim(), "ok");
   });
   test("a loaded method's type parameter bound may name a later one (JLS 6.3)", () => {
     // The Signature attribute javac writes for
