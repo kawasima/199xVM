@@ -387,12 +387,13 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   const importMap = new Map<string, string>();
   const packageImports: string[] = ["java/lang"];
   const staticImports: StaticImport[] = [];
-  while (at(TokenKind.KwImport) || at(TokenKind.KwPackage)) {
-    if (match(TokenKind.KwPackage)) {
-      parseQualifiedName();
-      expect(TokenKind.Semi);
-      continue;
-    }
+  // The package declaration puts the classes of the compilation unit in that package (JLS 7.4.1).
+  let packageName = "";
+  if (match(TokenKind.KwPackage)) {
+    packageName = parseQualifiedName().replace(/\./g, "/");
+    expect(TokenKind.Semi);
+  }
+  while (at(TokenKind.KwImport)) {
     advance();
     const isStatic = match(TokenKind.KwStatic);
     const base = parseQualifiedName();
@@ -410,7 +411,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     expect(TokenKind.Semi);
   }
 
-  const unit = { importMap, packageImports, staticImports };
+  const unit = { packageName, importMap, packageImports, staticImports };
   /** Binary names taken, for numbering local and anonymous classes (JLS 13.1). */
   const takenNames = new Set<string>();
   const anonymousCount = new Map<string, number>();
@@ -431,6 +432,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
 
   // A compact source file (JEP 512) declares the members of an implicit class.
   if (!at(TokenKind.EOF) && isCompactSource()) {
+    // A compact compilation unit is in the unnamed package (JLS 7.3).
+    if (packageName) fail("A compact source file cannot have a package declaration");
     const name = implicitClassName ?? "Main";
     const decl = newClassDecl(name, name, "class", { isStatic: true, isFinal: true, isImplicit: true });
     parseClassBodyMembers(decl, TokenKind.EOF);
@@ -531,7 +534,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         throw new Error("'volatile' and 'transient' are not allowed on class or interface declarations");
       }
       const simpleName = ident();
-      const name = !outer ? simpleName : local ? localClassName(outer.decl.name, simpleName) : `${outer.decl.name}$${simpleName}`;
+      const name = !outer ? (packageName ? `${packageName}/${simpleName}` : simpleName) : local ? localClassName(outer.decl.name, simpleName) : `${outer.decl.name}$${simpleName}`;
       // A member or local interface, enum or record is static (JLS 8.1.3, 8.9, 8.10, 9.1.1); so is a member of an interface.
       const implicitlyStatic = kind !== "class" || outer?.decl.kind === "interface" || outer?.decl.kind === "annotation";
       // Static: without an enclosing instance (JLS 8.1.3, 15.9.2).

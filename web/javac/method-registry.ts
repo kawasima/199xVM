@@ -3,12 +3,26 @@ import type { Type } from "./ast.js";
 /** Class shape the compiler needs to emit valid member references. */
 export interface KnownClassInfo {
   isInterface: boolean;
+  /** The access the class is declared with: as a member class, any of the three (JLS 6.6.1). */
+  isPublic?: boolean;
+  isPrivate?: boolean;
+  isProtected?: boolean;
   isFinal?: boolean;
   isAbstract?: boolean;
   superClass?: string;
   interfaces: string[];
-  /** Field name → declared descriptor, static flag, generic signature, ConstantValue and ACC_ENUM. */
-  fields: Record<string, { descriptor: string; isStatic: boolean; isFinal?: boolean; signature?: string; constant?: number | bigint | string; isEnumConstant?: boolean }>;
+  /** Field name → declared descriptor, static flag, access, generic signature, ConstantValue and ACC_ENUM. */
+  fields: Record<string, {
+    descriptor: string;
+    isStatic: boolean;
+    isPublic?: boolean;
+    isPrivate?: boolean;
+    isProtected?: boolean;
+    isFinal?: boolean;
+    signature?: string;
+    constant?: number | bigint | string;
+    isEnumConstant?: boolean;
+  }>;
   /** Class Signature attribute: type parameters and generic supertypes (JVMS 4.7.9.1). */
   signature?: string;
   /** A sealed class's PermittedSubclasses attribute (JVMS 4.7.31). */

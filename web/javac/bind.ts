@@ -12,6 +12,7 @@ import { completion } from "./flow.js";
 import { lowerRecord, resourceReferences } from "./lower.js";
 import { isReifiable, refreshTypeVars, typeVariable, wildcardOf } from "./generics.js";
 import { getKnownClassInfo, hasKnownMethodOwnerPrefix } from "./method-registry.js";
+import { accessOf, isInherited, packageOf } from "./access.js";
 
 /** A local variable, parameter, exception parameter or pattern variable (JLS 4.12.3). */
 export interface LocalSym {
@@ -112,14 +113,21 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     }
     return undefined;
   };
-  /** The field `name` of `cls`, declared or inherited (JLS 8.3). */
+  const ofInterface = (c: string) => {
+    const decl = classes.get(c);
+    return decl ? decl.kind === "interface" || decl.kind === "annotation" : !!getKnownClassInfo(c)?.isInterface;
+  };
+  /**
+   * The field `name` of `cls`, declared or inherited (JLS 8.3): the nearest
+   * one the hierarchy declares, none if that one is not inherited.
+   */
   const findField = (cls: string, name: string): FieldRef | undefined => {
     let found: FieldRef | undefined;
     inHierarchy(cls, c => {
       const decl = classes.get(c);
-      const f = decl?.fields.find(f => f.name === name);
-      if (decl ? !f : !getKnownClassInfo(c)?.fields[name]) return false;
-      found = { owner: c, name, ...(f ? { decl: f } : {}) };
+      const f = decl ? decl.fields.find(f => f.name === name) : getKnownClassInfo(c)?.fields[name];
+      if (!f) return false;
+      if (isInherited(c, accessOf(f, ofInterface(c)), cls)) found = { owner: c, name, ...(decl ? { decl: f as FieldDecl } : {}) };
       return true;
     });
     return found;
@@ -135,7 +143,10 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     }
     return undefined;
   };
-  /** The member type `name` of `cls`, declared or inherited (JLS 8.5). */
+  /**
+   * The member type `name` of `cls`, declared or inherited (JLS 8.5): the
+   * nearest one the hierarchy declares, none if that one is not inherited.
+   */
   const memberType = (cls: string, name: string): string | undefined => {
     let found: string | undefined;
     inHierarchy(cls, c => {
@@ -143,10 +154,64 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       const member = decl
         ? decl.nestedClasses.find(n => !n.isLocal && n.simpleName === name)?.name
         : isClass(`${c}$${name}`) ? `${c}$${name}` : undefined;
-      found = member;
+      if (member && isInherited(c, classAccess(member), cls)) found = member;
       return member !== undefined;
     });
     return found;
+  };
+  /** The class whose body declares class `c`, if it is a member class (JLS 8.5). */
+  const outerOf = (c: string): string | undefined => {
+    const decl = classes.get(c);
+    if (decl) return decl.outer;
+    const i = c.lastIndexOf("$");
+    return i > c.lastIndexOf("/") && isClass(c.slice(0, i)) ? c.slice(0, i) : undefined;
+  };
+  /** The access class `c` is declared with (JLS 6.6.1), from 0 to 3; a member of an interface is public. */
+  const classAccess = (c: string): number => {
+    const decl = classes.get(c);
+    const outer = outerOf(c);
+    const inInterface = !!outer && ofInterface(outer);
+    if (!decl) return accessOf(getKnownClassInfo(c) ?? { isPublic: true }, inInterface);
+    return accessOf({ isPrivate: decl.access === "private", isProtected: decl.access === "protected", isPublic: decl.access === "public" }, inInterface);
+  };
+  const outermost = (c: string): string => {
+    for (let o = outerOf(c); o; o = outerOf(c)) c = o;
+    return c;
+  };
+  /**
+   * Why class `cls` is not accessible in the body of class `from`, as javac
+   * says it, or none where it is (JLS 6.6.1): a member class is, if the class
+   * declaring it is and its access lets it be.
+   */
+  const typeAccessError = (from: string, cls: string): string | undefined => {
+    const outer = outerOf(cls);
+    const outerError = outer && typeAccessError(from, outer);
+    if (outerError) return outerError;
+    const name = cls.slice(Math.max(cls.lastIndexOf("/"), cls.lastIndexOf("$")) + 1);
+    const where = outer ? outer.slice(Math.max(outer.lastIndexOf("/"), outer.lastIndexOf("$")) + 1) : packageOf(cls).slice(0, -1).replace(/\//g, ".");
+    switch (classAccess(cls)) {
+      case 3:
+        return undefined;
+      case 0:
+        return outermost(from) === outermost(cls) ? undefined : `${name} has private access in ${where}`;
+      case 1:
+        return packageOf(from) === packageOf(cls) ? undefined : `${name} is not public in ${where}; cannot be accessed from outside package`;
+      default:
+        if (packageOf(from) === packageOf(cls)) return undefined;
+        for (let s: string | undefined = from; s; s = outerOf(s)) if (inHierarchy(s, c => c === outer)) return undefined;
+        return `${name} has protected access in ${where}`;
+    }
+  };
+  /** The class whose body `scope` is in. */
+  const classIn = (scope: Scope | undefined): string => {
+    for (let s = scope; s; s = s.parent) if (s.cls) return s.cls.name;
+    return tops[0]?.name ?? "";
+  };
+  /** `cls`, which a name in `scope` names; an error where it is not accessible there (JLS 6.6). */
+  const accessibleType = (scope: Scope | undefined, cls: string): string => {
+    const error = typeAccessError(classIn(scope), cls);
+    if (error) throw new Error(error);
+    return cls;
   };
 
   /** The class a simple type name names in `scope` (JLS 6.5.5.1). */
@@ -157,12 +222,16 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     }
     const unit = unitTypes.get(name) ?? tops[0]?.importMap.get(name);
     if (unit) return unit;
+    // The classes of the unit's package are in scope, ahead of the classes imported on demand (JLS 6.4.1, 7.4.1).
+    const pkg = tops[0]?.packageName;
+    if (pkg && isClass(`${pkg}/${name}`)) return `${pkg}/${name}`;
     const imports = tops[0]?.packageImports ?? ["java/lang"];
     const matches = new Set<string>();
     for (const pkg of imports) {
       // `import p.*` imports p's classes, `import T.*` T's member types.
+      // Of the classes it names, only accessible ones are imported (JLS 7.5.2).
       const candidate = isClass(pkg) ? memberType(pkg, name) : `${pkg}/${name}`;
-      if (candidate && isClass(candidate)) matches.add(candidate);
+      if (candidate && isClass(candidate) && !typeAccessError(classIn(scope), candidate)) matches.add(candidate);
     }
     if (matches.size > 1) throw new Error(`Ambiguous class name '${name}': found in ${[...matches].join(" and ")}`);
     return matches.values().next().value;
@@ -193,7 +262,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (name.includes("/") || classes.has(name)) return name;
     const resolved = name.includes(".") ? resolveQualified(scope, name) : resolveSimple(scope, name);
     if (resolved === undefined) throw new Error(`Cannot find symbol: class ${name}`);
-    return resolved;
+    return accessibleType(scope, resolved);
   };
 
   /**
@@ -389,7 +458,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       return;
     }
     const type = resolveSimple(scope, e.name);
-    if (type) typeNameOf.set(e, type);
+    if (type) typeNameOf.set(e, accessibleType(scope, type));
   };
 
   /** A field access whose qualifier names a type or package may name a type itself (JLS 6.5.2). */
@@ -408,12 +477,12 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         return;
       }
       const member = memberType(owner, e.field);
-      if (member) typeNameOf.set(e, member);
+      if (member) typeNameOf.set(e, accessibleType(scope, member));
       return;
     }
     // A package name: `java.util` in `java.util.List`.
     const path = packagePath(e);
-    if (path && isClass(path)) typeNameOf.set(e, path);
+    if (path && isClass(path)) typeNameOf.set(e, accessibleType(scope, path));
   };
 
   const packagePath = (e: Expr): string | undefined => {

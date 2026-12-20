@@ -66,25 +66,25 @@ const RAOH_TEST_CLASS_INFO: Record<string, KnownClassInfo> = Object.fromEntries(
     ["net/unit8/raoh/Err", "net/unit8/raoh/Result"],
   ] as const).map(([cls, iface]) => [
     cls,
-    { isInterface: false, superClass: "java/lang/Object", interfaces: [iface], fields: {} },
+    { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [iface], fields: {} },
   ]),
 );
 
 const RAOH_TEST_REGISTRY: Record<string, MethodSig> = {
-  "net/unit8/raoh/ObjectDecoders.string()": { owner: "net/unit8/raoh/ObjectDecoders", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [], isStatic: true },
-  "net/unit8/raoh/ObjectDecoders.int_()": { owner: "net/unit8/raoh/ObjectDecoders", returnType: { className: "net/unit8/raoh/builtin/IntDecoder" }, paramTypes: [], isStatic: true },
-  "net/unit8/raoh/builtin/StringDecoder.nonBlank()": { owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
-  "net/unit8/raoh/builtin/StringDecoder.trim()": { owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
-  "net/unit8/raoh/builtin/StringDecoder.toLowerCase()": { owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
-  "net/unit8/raoh/builtin/StringDecoder.email()": { owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
-  "net/unit8/raoh/builtin/StringDecoder.map(Ljava/util/function/Function;)": { owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/Decoder" }, paramTypes: [{ className: "java/util/function/Function", typeArgs: ["String", { className: "java/lang/Object" }] }] },
-  "net/unit8/raoh/builtin/IntDecoder.range(II)": { owner: "net/unit8/raoh/builtin/IntDecoder", returnType: { className: "net/unit8/raoh/builtin/IntDecoder" }, paramTypes: ["int", "int"] },
-  "net/unit8/raoh/builtin/IntDecoder.map(Ljava/util/function/Function;)": { owner: "net/unit8/raoh/builtin/IntDecoder", returnType: { className: "net/unit8/raoh/Decoder" }, paramTypes: [{ className: "java/util/function/Function" }] },
-  "net/unit8/raoh/map/MapDecoders.field(Ljava/lang/String;Lnet/unit8/raoh/Decoder;)": { owner: "net/unit8/raoh/map/MapDecoders", returnType: { className: "net/unit8/raoh/FieldDecoder" }, paramTypes: ["String", { className: "net/unit8/raoh/Decoder" }], isStatic: true },
-  "net/unit8/raoh/map/MapDecoders.combine(Lnet/unit8/raoh/Decoder;Lnet/unit8/raoh/Decoder;)": { owner: "net/unit8/raoh/map/MapDecoders", returnType: { className: "net/unit8/raoh/combinator/Combiner2" }, paramTypes: [{ className: "net/unit8/raoh/Decoder" }, { className: "net/unit8/raoh/Decoder" }], isStatic: true },
-  "net/unit8/raoh/combinator/Combiner2.map(Ljava/util/function/BiFunction;)": { owner: "net/unit8/raoh/combinator/Combiner2", returnType: { className: "net/unit8/raoh/Decoder" }, paramTypes: [{ className: "java/util/function/BiFunction" }] },
-  "net/unit8/raoh/Decoder.decode(Ljava/lang/Object;)": { owner: "net/unit8/raoh/Decoder", returnType: { className: "net/unit8/raoh/Result" }, paramTypes: [{ className: "java/lang/Object" }], isInterface: true },
-  "net/unit8/raoh/Result.getOrThrow()": { owner: "net/unit8/raoh/Result", returnType: { className: "java/lang/Object" }, paramTypes: [], isInterface: true },
+  "net/unit8/raoh/ObjectDecoders.string()": { isPublic: true, owner: "net/unit8/raoh/ObjectDecoders", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [], isStatic: true },
+  "net/unit8/raoh/ObjectDecoders.int_()": { isPublic: true, owner: "net/unit8/raoh/ObjectDecoders", returnType: { className: "net/unit8/raoh/builtin/IntDecoder" }, paramTypes: [], isStatic: true },
+  "net/unit8/raoh/builtin/StringDecoder.nonBlank()": { isPublic: true, owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
+  "net/unit8/raoh/builtin/StringDecoder.trim()": { isPublic: true, owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
+  "net/unit8/raoh/builtin/StringDecoder.toLowerCase()": { isPublic: true, owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
+  "net/unit8/raoh/builtin/StringDecoder.email()": { isPublic: true, owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/builtin/StringDecoder" }, paramTypes: [] },
+  "net/unit8/raoh/builtin/StringDecoder.map(Ljava/util/function/Function;)": { isPublic: true, owner: "net/unit8/raoh/builtin/StringDecoder", returnType: { className: "net/unit8/raoh/Decoder" }, paramTypes: [{ className: "java/util/function/Function", typeArgs: ["String", { className: "java/lang/Object" }] }] },
+  "net/unit8/raoh/builtin/IntDecoder.range(II)": { isPublic: true, owner: "net/unit8/raoh/builtin/IntDecoder", returnType: { className: "net/unit8/raoh/builtin/IntDecoder" }, paramTypes: ["int", "int"] },
+  "net/unit8/raoh/builtin/IntDecoder.map(Ljava/util/function/Function;)": { isPublic: true, owner: "net/unit8/raoh/builtin/IntDecoder", returnType: { className: "net/unit8/raoh/Decoder" }, paramTypes: [{ className: "java/util/function/Function" }] },
+  "net/unit8/raoh/map/MapDecoders.field(Ljava/lang/String;Lnet/unit8/raoh/Decoder;)": { isPublic: true, owner: "net/unit8/raoh/map/MapDecoders", returnType: { className: "net/unit8/raoh/FieldDecoder" }, paramTypes: ["String", { className: "net/unit8/raoh/Decoder" }], isStatic: true },
+  "net/unit8/raoh/map/MapDecoders.combine(Lnet/unit8/raoh/Decoder;Lnet/unit8/raoh/Decoder;)": { isPublic: true, owner: "net/unit8/raoh/map/MapDecoders", returnType: { className: "net/unit8/raoh/combinator/Combiner2" }, paramTypes: [{ className: "net/unit8/raoh/Decoder" }, { className: "net/unit8/raoh/Decoder" }], isStatic: true },
+  "net/unit8/raoh/combinator/Combiner2.map(Ljava/util/function/BiFunction;)": { isPublic: true, owner: "net/unit8/raoh/combinator/Combiner2", returnType: { className: "net/unit8/raoh/Decoder" }, paramTypes: [{ className: "java/util/function/BiFunction" }] },
+  "net/unit8/raoh/Decoder.decode(Ljava/lang/Object;)": { isPublic: true, owner: "net/unit8/raoh/Decoder", returnType: { className: "net/unit8/raoh/Result" }, paramTypes: [{ className: "java/lang/Object" }], isInterface: true },
+  "net/unit8/raoh/Result.getOrThrow()": { isPublic: true, owner: "net/unit8/raoh/Result", returnType: { className: "java/lang/Object" }, paramTypes: [], isInterface: true },
 };
 
 // Helper: parse single class (convenience wrapper)
@@ -755,12 +755,12 @@ describe("Parser", () => {
     assert.equal(ret.value?.kind, "binary");
   });
 
-  test("import and package are skipped", () => {
+  test("a package declaration puts the unit's classes in the package (JLS 7.4.1)", () => {
     const src = `package com.example;
     import java.util.List;
     public class Pkg {}`;
     const cls = parse(lex(src));
-    assert.equal(cls.name, "Pkg");
+    assert.equal(cls.name, "com/example/Pkg");
   });
 
   test("extends clause", () => {
@@ -1555,7 +1555,7 @@ describe("Code generator", () => {
       }
     `);
     assertValidClassFile(bytes);
-    assert.equal(readClassName(bytes), "WithPackage");
+    assert.equal(readClassName(bytes), "com/example/WithPackage");
   });
 
   test("a type-import-on-demand does not import static methods (JLS 7.5.2)", () => {
@@ -6087,6 +6087,63 @@ describe("Generic type inference as JLS 18 specifies it", () => {
   }
 });
 
+describe("Access control (JLS 6.6)", () => {
+  // Each program's expected value is what it returns when javac 25 compiles it and HotSpot runs it; a RegExp, that javac rejects it.
+  const programs: [string, string, string | RegExp][] = [
+    ["a record's private field is not accessible from another class (JLS 6.6.1)", "record Pt(String name, int x) {}\npublic class T { public static String run() { return \"\" + new Pt(\"a\", 1).x; } }", /x has private access in Pt/],
+    ["a private method is not accessible from another top level class", "class A { private int f() { return 1; } }\npublic class T { public static String run() { return \"\" + new A().f(); } }", /f\(\) has private access in A/],
+    ["a private constructor is not accessible from another top level class", "class A { private A() {} static A make() { return new A(); } }\npublic class T { public static String run() { return \"\" + new A(); } }", /A\(\) has private access in A/],
+    ["private members are accessible within the top level class", "public class T { static class A { private int x = 1; private int f() { return 2; } } public static String run() { A a = new A(); return \"\" + a.x + a.f(); } }", "12"],
+    ["a private field is not inherited, so a subclass's simple name does not reach it (JLS 8.2)", "class A { private int x = 1; }\nclass B extends A { int g() { return x; } }\npublic class T { public static String run() { return \"\" + new B().g(); } }", /x has private access in A/],
+    ["a private field is not a member of a subclass", "class A { private int x = 1; }\nclass B extends A { }\npublic class T { public static String run() { return \"\" + new B().x; } }", /x has private access in A/],
+    ["a private field of a nested superclass is not inherited by a nested subclass", "public class T { static class A { private int x = 1; } static class B extends A { int g() { return x; } } public static String run() { return \"\" + new B().g(); } }", /x has private access in A/],
+    ["a private field is accessed through a cast to its class and through super", "public class T { static class A { private int x = 1; } static class B extends A { int g() { return ((A) this).x + super.x; } } public static String run() { return \"\" + new B().g(); } }", "2"],
+    ["a private field of a loaded class is not accessible", "import java.util.*;\npublic class T { public static String run() { ArrayList<String> l = new ArrayList<>(); return \"\" + l.size; } }", /size has private access in ArrayList/],
+    ["a protected method of another package is not accessible through another class's object (JLS 6.6.2.1)", "public class T { public static String run() { Object o = new Object(); try { return \"\" + o.clone(); } catch (Exception e) { return \"x\"; } } }", /clone\(\) has protected access in Object/],
+    ["private static members of a nested class are accessible within the top level class", "public class T { static class A { private static int s = 3; private static int m() { return 4; } } public static String run() { return \"\" + A.s + A.m(); } }", "34"],
+    ["a private static field is not accessible from another top level class", "class A { private static int s = 3; }\npublic class T { public static String run() { return \"\" + A.s; } }", /s has private access in A/],
+    ["a method reference to a private method is not accessible from another class", "import java.util.function.*;\nclass A { private int f() { return 1; } }\npublic class T { public static String run() { Function<A, Integer> g = A::f; return \"\" + g.apply(new A()); } }", /f\(\) has private access in A/],
+    ["a protected field of another package is not accessible through a superclass's object", "import java.util.*;\npublic class T { static class L extends ArrayList<String> { int g() { return modCount; } int h(ArrayList<String> o) { return o.modCount; } } public static String run() { return \"\" + new L().g(); } }", /modCount has protected access in AbstractList/],
+    ["a protected field of another package is accessible in an inner class of a subclass, through an accessor", "import java.util.*;\npublic class T { static class L extends ArrayList<String> { int g() { return modCount; } int h(L o) { return o.modCount; } class In { int k() { return modCount + h(L.this); } } } public static String run() { L l = new L(); l.add(\"a\"); return \"\" + l.g() + l.new In().k(); } }", "12"],
+    ["a protected field of another package is not accessible outside a subclass", "import java.util.*;\npublic class T { public static String run() { return \"\" + new ArrayList<String>().modCount; } }", /modCount has protected access in AbstractList/],
+    ["an anonymous class may call a protected constructor of another package (JLS 6.6.2.2)", "import java.io.*;\npublic class T { public static String run() { InputStream in = new FilterInputStream(new ByteArrayInputStream(new byte[]{1})) {}; try { return \"\" + in.read(); } catch (IOException e) { return \"x\"; } } }", "1"],
+    ["new may not call a protected constructor of another package", "import java.io.*;\npublic class T { public static String run() { InputStream in = new FilterInputStream(new ByteArrayInputStream(new byte[]{1})); return \"\" + in; } }", /FilterInputStream\(InputStream\) has protected access in FilterInputStream/],
+    ["a subclass may use a protected field of another package through itself", "import java.io.*;\npublic class T { static class F extends FilterInputStream { F() { super(new ByteArrayInputStream(new byte[]{7})); } int g() { try { return in.read(); } catch (IOException e) { return -1; } } } public static String run() { return \"\" + new F().g(); } }", "7"],
+    ["a subclass may call a protected method of another package from a lambda", "import java.util.*;\npublic class T { static class L extends AbstractList<String> { public String get(int i) { return \"a\"; } public int size() { return 3; } void cut() { removeRange(0, 1); } } public static String run() { L l = new L(); Runnable r = () -> l.cut(); return \"\" + l.size(); } }", "3"],
+    ["protected members of another package in lambdas and method references of a subclass", "import java.util.*;\nimport java.util.function.*;\npublic class T { static class L extends ArrayList<String> { Supplier<Integer> s() { return () -> modCount; } IntSupplier t() { return this::size; } } public static String run() { return \"\" + new L().s().get() + new L().t().getAsInt(); } }", "00"],
+    ["a protected method is accessible through an enclosing class's object, through an accessor", "public class T implements Cloneable { static class U extends T { Object c(T other) throws Exception { return other.clone(); } } public static String run() throws Exception { return \"\" + (new U().c(new T()) != null); } }", "true"],
+    ["a field with package access is not accessible from another package", "import java.util.*;\npublic class T { public static String run() { return \"\" + new ArrayList<String>().elementData; } }", /elementData is not public in ArrayList; cannot be accessed from outside package/],
+    ["protected members of another package in lambdas of an inner class of a subclass", "import java.util.*;\nimport java.util.function.*;\npublic class T { static class L extends AbstractList<String> { public String get(int i) { return \"a\"; } public int size() { return 3; } class In { Runnable r() { return () -> removeRange(0, 0); } IntSupplier m() { return () -> modCount; } } } public static String run() { L l = new L(); l.new In().r().run(); return \"\" + l.new In().m().getAsInt(); } }", "0"],
+    ["an enum's private method is accessible within it", "enum E { A, B; private int k() { return ordinal(); } static int f() { return A.k() + B.k(); } }\npublic class T { public static String run() { return \"\" + E.f(); } }", "1"],
+    ["an interface's private method is accessible within it", "interface I { private int p() { return 4; } default int q() { return p(); } }\npublic class T implements I { public static String run() { return \"\" + new T().q(); } }", "4"],
+    ["an interface's private method is not a member of its implementing class", "interface I { private int p() { return 4; } }\npublic class T implements I { public static String run() { return \"\" + new T().p(); } }", /Cannot find symbol: method T\.p\(\)/],
+    ["a protected field of another package is read in an inner class of a subclass", "import java.io.*;\npublic class T { static class O extends ByteArrayOutputStream { class In { int n() { return count; } } } public static String run() { O o = new O(); o.write(1); return \"\" + o.new In().n(); } }", "1"],
+    ["a protected field of another package is assigned and incremented in an inner class of a subclass", "import java.io.*;\npublic class T { static class O extends ByteArrayOutputStream { class In { void n() { count = 5; buf[0] += 2; count++; } } } public static String run() { O o = new O(); o.write(1); o.new In().n(); return \"\" + o.size() + o.toByteArray()[0]; } }", "63"],
+    ["a method reference to a protected method of another package from an inner class of a subclass", "import java.util.*;\nimport java.util.function.*;\npublic class T { static class L extends AbstractList<String> { public String get(int i) { return \"a\"; } public int size() { return 3; } class In { BiConsumer<Integer,Integer> r() { return L.this::removeRange; } } } public static String run() { L l = new L(); try { l.new In().r().accept(0, 1); } catch (UnsupportedOperationException e) { return \"uoe\"; } return \"ok\"; } }", "uoe"],
+    ["a private static method is not inherited", "public class T { static class A { private A(int x) {} private static int s() { return 1; } } static class B extends A { B() { super(1); } } public static String run() { return \"\" + new B().s() + A.s(); } }", /Cannot find symbol: method T\$B\.s\(\)/],
+    ["a private field reaches an inner subclass's simple name through the enclosing class", "public class T { private int v = 3; static class N { int g(T t) { return t.v; } } class M extends T { int h() { return v; } } public static String run() { return \"\" + new N().g(new T()) + new T().new M().h(); } }", "33"],
+    ["a private member class is not accessible from another top level class", "class A { private static class N { static int k = 1; } static int g() { return N.k; } }\npublic class T { public static String run() { return \"\" + A.N.k; } }", /N has private access in A/],
+    ["a private member class is accessible within its top level class", "class A { private static class N { static int k = 1; } static int g() { return N.k; } }\npublic class T { public static String run() { return \"\" + A.g(); } }", "1"],
+    ["a class with package access is not imported on demand from another package (JLS 7.5.2)", "import java.util.*;\npublic class T { public static String run() { return \"\" + ImmutableCollections.EMPTY_LIST; } }", /Cannot find symbol: variable ImmutableCollections/],
+    ["a private field of the superclass does not hide the enclosing class's field", "class P { private int x = 1; }\npublic class T { int x = 7; class Q extends P { int g() { return x; } } public static String run() { return \"\" + new T().new Q().g(); } }", "7"],
+    ["a private field of the superclass does not hide a local variable", "class P { private int x = 1; }\npublic class T { public static String run() { int x = 9; class Q extends P { int g() { return x; } } return \"\" + new Q().g(); } }", "9"],
+    ["a private member class is not inherited (JLS 8.5)", "class P { private static class N {} }\npublic class T extends P { static class M { N n; } public static String run() { return \"x\"; } }", /Cannot find symbol: class N/],
+    ["a protected member class of another package is accessible in a subclass", "class P { protected static class N { int k() { return 2; } } }\npublic class T extends P { public static String run() { return \"\" + new N().k(); } }", "2"],
+    ["a subclass of a loaded class with private member classes runs", "import java.util.*;\npublic class T { static class L extends AbstractList<String> { public String get(int i) { return \"a\"; } public int size() { return 1; } } public static String run() { var it = new L().iterator(); return it.next(); } }", "a"],
+  ];
+  for (const [name, source, expected] of programs) {
+    if (expected instanceof RegExp) {
+      test(`rejects: ${name}`, () => { assert.throws(() => compile(source), expected); });
+    } else {
+      test(name, async () => { assert.equal(await runSnippet(source, "T"), expected); });
+    }
+  }
+
+  test("a package declaration puts the classes in the package, where package access reaches (JLS 7.4.1)", async () => {
+    assert.equal(await runSnippet("package com.example;\npublic class T { public static String run() { return \"\" + Helper.x + new Helper().y(); } }\nclass Helper { static int x = 5; int y() { return 6; } }", "com/example/T"), "56");
+  });
+});
+
 describe("Constant variables in each conversion context", () => {
   // Each program uses one constant in every context; the expected value is what it prints when javac compiles it.
   const constants: [string, string, string, string][] = [
@@ -6156,7 +6213,7 @@ describe("Class files", () => {
     };
     setKnownClassOwners([..._shimRegistryCache!.owners, "lib/Forward"]);
     setMethodRegistry({ ..._shimRegistryCache!.reg, "lib/Forward.id(Ljava/lang/Number;)": id });
-    setClassInfo({ ..._shimRegistryCache!.info, "lib/Forward": { isInterface: false, superClass: "java/lang/Object", interfaces: [], fields: {} } });
+    setClassInfo({ ..._shimRegistryCache!.info, "lib/Forward": { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: {} } });
     try {
       compileSource(`public class UseForward { public static String run() { Integer x = lib.Forward.id(3); return "" + x; } }`);
       assert.throws(() => compileSource(`public class UseForward { public static String run() { String s = lib.Forward.id(3); return s; } }`));

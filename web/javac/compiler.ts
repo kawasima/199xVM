@@ -52,6 +52,7 @@ import type { InferenceEnv } from "./infer.js";
 import { bindUnit, capturesOf, symOf, typeNameOf, writtenTypesOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
 import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences } from "./lower.js";
+import { accessOf, isInherited, packageOf } from "./access.js";
 import { childrenOf, containsNode, forEachNode, type Node } from "./tree.js";
 import { computeCodeLimits, methodDescriptorSlots } from "./code-limits.js";
 import { canCompleteNormally, checkFlow, isEffectivelyFinal } from "./flow.js";
@@ -443,6 +444,8 @@ interface CompilationUnitState {
   lambdaCounter: { value: number };
   generatedMethods: MethodDecl[];
   lambdaBootstraps: LambdaBootstrap[];
+  /** The accessors each class declares for the classes nested in it; see emitMemberInsn. */
+  accessors: Map<string, Accessor[]>;
 }
 
 interface CompileContext extends CompilationUnitState {
@@ -472,6 +475,7 @@ function classContext(decl: ClassDecl, unit: CompilationUnitState): CompileConte
   return {
     cp: unit.cp, allMethods: unit.allMethods, classSupers: unit.classSupers, classDecls: unit.classDecls,
     lambdaCounter: unit.lambdaCounter, generatedMethods: unit.generatedMethods, lambdaBootstraps: unit.lambdaBootstraps,
+    accessors: unit.accessors,
     className: decl.name,
     decl,
     superClass: decl.superClass,
@@ -1504,12 +1508,68 @@ function memberOf(ctx: CompileContext, m: MethodOverload, self: Type | undefined
 }
 
 const signatureKey = (name: string, params: Type[]) => `${name}(${params.map(typeToDescriptor).join("")})`;
-const packageOf = (cls: string) => cls.slice(0, cls.lastIndexOf("/") + 1);
 const simpleNameOf = (cls: string) => cls.slice(cls.lastIndexOf("/") + 1).replace(/^.*\$/, "");
 const typeName = (t: Type): string =>
   typeof t !== "object" ? t : "array" in t ? `${typeName(t.array)}[]` : t.typeVar?.name ?? simpleNameOf(t.className);
 const methodName = (m: MethodOverload) =>
   `${m.typeParams?.length ? `<${m.typeParams.map(p => p.name).join(",")}>` : ""}${m.name === "<init>" ? simpleNameOf(m.owner) : m.name}(${m.paramTypes.map(typeName).join(",")})`;
+
+/**
+ * Where a member is used (JLS 6.6): in the body of class `from`, as a member
+ * of class `via`, the type it is looked up in, and, for an access qualified
+ * by an expression or a constructor's class instance creation, through
+ * `qualifier`, the class of that expression or class (JLS 6.6.2); none for
+ * a simple name, `super.m` or `super(...)`.
+ */
+interface AccessSite {
+  from: string;
+  via: string;
+  qualifier?: string;
+}
+
+/** The top level class whose body `cls` is declared in. */
+function outermostClass(ctx: CompileContext, cls: string): string {
+  if (!ctx.classDecls.has(cls)) return cls.split("$")[0];
+  for (let outer = enclosingClass(ctx, cls); outer; outer = enclosingClass(ctx, outer)) cls = outer;
+  return cls;
+}
+
+/**
+ * Why a member of `owner` with access `access` cannot be used at `site`, as
+ * javac says it after the member's name, or none where it can (JLS 6.6). As javac takes
+ * them, membership is part of it: a private member is one only of the class
+ * that declares it (JLS 8.2), and a member with package access only of
+ * classes in its package (JLS 8.4.8). A protected instance member or
+ * constructor is used from another package only in the body of a subclass S
+ * of `owner`, through S or a subclass of it: `super(...)` and an anonymous
+ * class are, `new C(...)` is not (JLS 6.6.2).
+ */
+function accessError(ctx: CompileContext, owner: string, access: number, isStatic: boolean, site: AccessSite): string | undefined {
+  switch (access) {
+    case 3:
+      return undefined;
+    case 0:
+      return site.via === owner && outermostClass(ctx, site.from) === outermostClass(ctx, owner) ? undefined : `has private access in ${simpleNameOf(owner)}`;
+    case 1:
+      return packageOf(site.via) === packageOf(owner) && packageOf(site.from) === packageOf(owner)
+        ? undefined : `is not public in ${simpleNameOf(owner)}; cannot be accessed from outside package`;
+    default:
+      for (let s: string | undefined = site.from; s; s = enclosingClass(ctx, s)) {
+        if (protectedAccessibleIn(ctx, s, owner, isStatic, site.qualifier)) return undefined;
+      }
+      return `has protected access in ${simpleNameOf(owner)}`;
+  }
+}
+
+/**
+ * Whether code of class `cls` may use a protected member of `owner` through
+ * `qualifier`, if any: from its package, or as a subclass, through itself
+ * or a subclass of it for an instance member (JLS 6.6.2.1, JVMS 5.4.4).
+ */
+function protectedAccessibleIn(ctx: CompileContext, cls: string, owner: string, isStatic: boolean, qualifier: string | undefined): boolean {
+  return packageOf(cls) === packageOf(owner)
+    || isClassSupertype(ctx, owner, cls) && (isStatic || !qualifier || isClassSupertype(ctx, cls, qualifier));
+}
 
 /**
  * The methods (named `name`, if given) of the supertypes `supers` of a class
@@ -1533,7 +1593,7 @@ function inheritedMethods(ctx: CompileContext, self: ClassType, supers: string[]
     for (const m of declaredMethods(ctx, owner, name)) {
       if (m.name === "<init>" || m.name === "<clinit>") continue;
       if (isInterface && owner === "java/lang/Object" && (m.access !== 3 || m.isStatic)) continue;
-      if (owner !== own && (m.isPrivate || m.isStatic && m.isInterface || m.access === 1 && packageOf(owner) !== packageOf(ctx.className))) continue;
+      if (owner !== own && (m.isStatic && m.isInterface || !isInherited(owner, m.access, own ?? ctx.className))) continue;
       const key = `${m.name}/${m.paramTypes.length}`;
       byName.set(key, [...byName.get(key) ?? [], memberWith(m, as)]);
     }
@@ -1569,8 +1629,7 @@ function notOverridden(ctx: CompileContext, fromClass: boolean, g: Member[]): Me
  */
 function overridesFrom(ctx: CompileContext, fromClass: boolean, sub: Member, sup: Member): boolean {
   const [s, p] = [sub.m, sup.m];
-  if (s === p || s.owner === p.owner || p.isPrivate || !isSubsignature(sub, sup)) return false;
-  if (p.access === 1 && packageOf(p.owner) !== packageOf(s.owner)) return false;
+  if (s === p || s.owner === p.owner || !isInherited(p.owner, p.access, s.owner) || !isSubsignature(sub, sup)) return false;
   if (s.isInterface && !p.isInterface) return !fromClass && p.owner === "java/lang/Object";
   if (isClassSupertype(ctx, p.owner, s.owner)) return true;
   return fromClass && p.isInterface && !s.isInterface && !s.isAbstract;
@@ -2016,6 +2075,8 @@ interface ResolvedMethodCandidate {
   returnType: Type;
   isStatic: boolean;
   isInterface: boolean;
+  /** Private, package, protected or public, from 0 to 3 (JLS 6.6); public where absent. */
+  access?: number;
   /** The call is a variable-arity invocation: trailing arguments fill the last array parameter. */
   varargs?: boolean;
   /** The declaration, when the method is declared in the source being compiled. */
@@ -2162,13 +2223,77 @@ function emitInvoke(
   const isInterface = ctx.classDecls.has(owner) || getKnownClassInfo(owner)
     ? isInterfaceType(ctx, owner)
     : target.isInterface;
-  const mRef = isInterface
-    ? ctx.cp.addInterfaceMethodref(owner, method, desc)
-    : ctx.cp.addMethodref(owner, method, desc);
-  if (kind === "static") emitter.emitInvoke(0xb8, mRef);
-  else if (kind === "special") emitter.emitInvoke(0xb7, mRef);
-  else if (isInterface) emitter.emitInvoke(0xb9, mRef);
-  else emitter.emitInvoke(0xb6, mRef);
+  const op = kind === "static" ? 0xb8 : kind === "special" ? 0xb7 : isInterface ? 0xb9 : 0xb6;
+  emitMemberInsn(ctx, emitter, op, { cls: owner, name: method, desc, isInterface }, target.owner, target.access ?? 3);
+}
+
+/** A symbolic reference to a field or method (JVMS 4.4.2): its class, name and descriptor. */
+interface MemberRef {
+  cls: string;
+  name: string;
+  desc: string;
+  isInterface?: boolean;
+}
+
+/** A static method a class declares that performs field or method instruction `op` on `ref` for a class nested in it; see emitMemberInsn. */
+interface Accessor {
+  name: string;
+  op: number;
+  ref: MemberRef;
+}
+
+const isStaticInsn = (op: number) => op === 0xb2 || op === 0xb3 || op === 0xb8;
+const isFieldInsn = (op: number) => op >= 0xb2 && op <= 0xb5;
+
+/**
+ * Emit field or method instruction `op` on `ref`, a member that class
+ * `owner` declares with access `access`. A protected member of another
+ * package may be accessible in a class only as it is in the body of a class
+ * enclosing it (JLS 6.6.2.1), which the JVM does not allow (JVMS 5.4.4):
+ * then the innermost such class declares a static accessor that performs
+ * the instruction, taking what it takes and leaving what it leaves, and the
+ * class invokes that, as javac's access$NNN methods do.
+ */
+function emitMemberInsn(ctx: CompileContext, emitter: BytecodeEmitter, op: number, ref: MemberRef, owner: string, access: number): void {
+  const accessibleIn = (cls: string) => protectedAccessibleIn(ctx, cls, owner, isStaticInsn(op), ref.cls);
+  let host: string | undefined;
+  if (access === 2 && op !== 0xb7 && !accessibleIn(ctx.className)) {
+    for (let cls = enclosingClass(ctx, ctx.className); cls && !host; cls = enclosingClass(ctx, cls)) if (accessibleIn(cls)) host = cls;
+  }
+  if (host) {
+    const accessors = ctx.accessors.get(host) ?? [];
+    ctx.accessors.set(host, accessors);
+    let accessor = accessors.find(a => a.op === op && a.ref.cls === ref.cls && a.ref.name === ref.name && a.ref.desc === ref.desc);
+    if (!accessor) accessors.push(accessor = { name: `access$${String(accessors.length).padStart(3, "0")}`, op, ref });
+    emitter.emitInvoke(0xb8, ctx.cp.addMethodref(host, accessor.name, accessorDescriptor(accessor)));
+    return;
+  }
+  const index = isFieldInsn(op) ? ctx.cp.addFieldref(ref.cls, ref.name, ref.desc)
+    : ref.isInterface ? ctx.cp.addInterfaceMethodref(ref.cls, ref.name, ref.desc) : ctx.cp.addMethodref(ref.cls, ref.name, ref.desc);
+  if (isFieldInsn(op)) { emitter.emit(op); emitter.emitU16(index); } else emitter.emitInvoke(op, index);
+}
+
+/** The descriptor of `accessor`: what its instruction takes, the object first for an instance member, and what it leaves. */
+function accessorDescriptor({ op, ref }: Accessor): string {
+  const object = isStaticInsn(op) ? "" : `L${ref.cls};`;
+  if (op === 0xb2 || op === 0xb4) return `(${object})${ref.desc}`;
+  if (op === 0xb3 || op === 0xb5) return `(${object}${ref.desc})V`;
+  return `(${object}${ref.desc.slice(1)}`;
+}
+
+/** The code of `accessor`: load its parameters, perform its instruction and return what that leaves. */
+function accessorCode(ctx: CompileContext, accessor: Accessor, descriptor: string): CompiledCode {
+  const emitter = new BytecodeEmitter(ctx.cp);
+  const [params, result] = descriptor.slice(1).split(")");
+  let slot = 0;
+  for (const param of params.match(/\[*(?:L[^;]+;|[BCDFIJSZ])/g) ?? []) {
+    const type = descriptorToType(param);
+    emitLoadLocalByType(emitter, slot, type);
+    slot += slotSize(type);
+  }
+  emitMemberInsn(ctx, emitter, accessor.op, accessor.ref, accessor.ref.cls, 3);
+  emitter.emitReturn(descriptorToType(result));
+  return { code: emitter.code, exceptionTable: [] };
 }
 
 function isCheckedException(ctx: CompileContext, cls: string): boolean {
@@ -2345,9 +2470,13 @@ function thrownByMethod(ctx: CompileContext, classCtx: CompileContext, method: M
   return thrown;
 }
 
-/** The constructor that `new owner(args)` or `super(args)` calls; `created` is the type being instantiated (JLS 15.9.3). */
-function constructorTarget(ctx: CompileContext, owner: string, args: Expr[], created?: Type): ResolvedMethodCandidate {
-  const resolved = resolveMethodCandidate(ctx, owner, "<init>", args, false, created);
+/**
+ * The constructor that `new owner(args)` or `super(args)` calls; `created`
+ * is the type being instantiated (JLS 15.9.3), and `site` where it is
+ * invoked.
+ */
+function constructorTarget(ctx: CompileContext, owner: string, args: Expr[], created?: Type, site?: CallSite): ResolvedMethodCandidate {
+  const resolved = resolveMethodCandidate(ctx, owner, "<init>", args, false, created, undefined, site);
   if (!resolved) {
     const argTypes = args.map(a => typeToDescriptor(inferType(ctx, a))).join("");
     throw new Error(`Cannot find symbol: constructor ${owner.replace(/\//g, ".")}(${argTypes})`);
@@ -2361,6 +2490,8 @@ interface ResolvedField {
   isStatic: boolean;
   /** The class that declares the field. */
   owner: string;
+  /** Private, package, protected or public, from 0 to 3 (JLS 6.6). */
+  access: number;
 }
 
 /**
@@ -2376,7 +2507,7 @@ function lookupField(ctx: CompileContext, owner: string, name: string): Resolved
     const decl = ctx.classDecls.get(cls);
     if (decl) {
       const f = decl.fields.find(f => f.name === name);
-      if (f) return { type: f.type, isStatic: f.isStatic, owner: cls };
+      if (f) return { type: f.type, isStatic: f.isStatic, owner: cls, access: accessOf(f, decl.kind === "interface" || decl.kind === "annotation") };
       for (const itf of decl.interfaces ?? []) {
         const r = visit(itf);
         if (r) return r;
@@ -2386,7 +2517,7 @@ function lookupField(ctx: CompileContext, owner: string, name: string): Resolved
     const info = getKnownClassInfo(cls);
     if (!info) return undefined;
     const f = info.fields[name];
-    if (f) return { type: knownFieldGeneric(cls, f) ?? descriptorToType(f.descriptor), isStatic: f.isStatic, owner: cls };
+    if (f) return { type: knownFieldGeneric(cls, f) ?? descriptorToType(f.descriptor), isStatic: f.isStatic, owner: cls, access: accessOf(f, info.isInterface) };
     for (const itf of info.interfaces) {
       const r = visit(itf);
       if (r) return r;
@@ -2470,7 +2601,7 @@ function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: stri
   }
   const objType = inferType(ctx, object);
   const owner = toInternalClassName(ctx, objType) ?? ctx.className;
-  const resolved = requireField(ctx, owner, field);
+  const resolved = requireField(ctx, owner, field, owner);
   // The field is a member of the captured type of the expression (JLS 15.11.1).
   const valueType = resolved.isStatic ? resolved.type : memberType(ctx, resolved.type, resolved.owner, captured(ctx, objType));
   return { owner, name: field, field: resolved, valueType, receiver: object };
@@ -2504,7 +2635,7 @@ function localAccess(ctx: CompileContext, sym: LocalSym): LocalVar | FieldTarget
   if (capturesOf.get(ctx.decl)?.includes(sym)) {
     const type = localType(ctx, sym);
     const name = `val$${sym.name}`;
-    return { owner: ctx.className, name, field: { type, isStatic: false, owner: ctx.className }, valueType: type, receiver: { kind: "this" } };
+    return { owner: ctx.className, name, field: { type, isStatic: false, owner: ctx.className, access: 0 }, valueType: type, receiver: { kind: "this" } };
   }
   throw new Error(`Cannot find symbol: variable ${sym.name}`);
 }
@@ -2515,15 +2646,23 @@ function localAccess(ctx: CompileContext, sym: LocalSym): LocalVar | FieldTarget
  * else one a static import brings in.
  */
 function findField(ctx: CompileContext, name: string): { cls: string; field: ResolvedField } | undefined {
+  // A field that is not accessible is not one the name denotes: the search goes on, and reports it if it finds no other.
+  let denied: string | undefined;
+  const usable = (cls: string, field: ResolvedField | undefined) => {
+    const error = field && accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via: cls });
+    denied ??= error && `${name} ${error}`;
+    return !!field && !error;
+  };
   for (let cls: string | undefined = ctx.className; cls; cls = enclosingClass(ctx, cls)) {
     const field = lookupField(ctx, cls, name);
-    if (field) return { cls, field };
+    if (usable(cls, field)) return { cls, field: field! };
   }
   for (const imported of ctx.staticImports) {
     if (imported.name !== undefined && imported.name !== name) continue;
     const field = lookupField(ctx, imported.owner, name);
-    if (field?.isStatic) return { cls: imported.owner, field };
+    if (field?.isStatic && usable(imported.owner, field)) return { cls: imported.owner, field };
   }
+  if (denied) throw new Error(denied);
   return undefined;
 }
 
@@ -2619,12 +2758,16 @@ function requireName(ctx: CompileContext, name: string, node?: Expr): LocalVar |
   return resolved;
 }
 
+/** Emit field instruction `op` on the field `target` names. */
+function emitFieldInsn(ctx: CompileContext, emitter: BytecodeEmitter, op: number, target: FieldTarget): void {
+  emitMemberInsn(ctx, emitter, op, { cls: target.owner, name: target.name, desc: typeToDescriptor(target.field.type) }, target.field.owner, target.field.access);
+}
+
 /** Read the field `target` names. */
 function emitFieldRead(ctx: CompileContext, emitter: BytecodeEmitter, target: FieldTarget): void {
   if (target.receiver) compileExpr(ctx, emitter, target.receiver);
   if (target.field.isStatic && target.receiver) emitter.emit(0x57); // pop
-  emitter.emit(target.field.isStatic ? 0xb2 : 0xb4); // getstatic / getfield
-  emitter.emitU16(ctx.cp.addFieldref(target.owner, target.name, typeToDescriptor(target.field.type)));
+  emitFieldInsn(ctx, emitter, target.field.isStatic ? 0xb2 : 0xb4, target); // getstatic / getfield
   emitGenericCast(ctx, emitter, target.field.type, target.valueType);
 }
 
@@ -2675,8 +2818,7 @@ function variableAccess(ctx: CompileContext, emitter: BytecodeEmitter, target: E
     throw new Error(`Cannot assign ${resolved.name} before supertype constructor has been called`);
   }
   const unread = () => { throw new Error(`Cannot reference ${resolved.name} before supertype constructor has been called`); };
-  const ref = ctx.cp.addFieldref(resolved.owner, resolved.name, typeToDescriptor(field.type));
-  const access = (op: number) => { emitter.emit(op); emitter.emitU16(ref); };
+  const access = (op: number) => emitFieldInsn(ctx, emitter, op, resolved);
   const label = `field '${resolved.name}'`;
   if (field.isStatic) {
     return {
@@ -2720,9 +2862,12 @@ function cannotResolveMethod(ctx: CompileContext, owner: string, method: string,
   return new Error(`Cannot find symbol: method ${owner.replace(/\//g, ".")}.${method}(${argTypes})`);
 }
 
-function requireField(ctx: CompileContext, owner: string, name: string): ResolvedField {
+/** The field `name` of class `owner`, through an expression of class `qualifier`, if any (JLS 15.11.1); an error where it is not accessible (JLS 6.6). */
+function requireField(ctx: CompileContext, owner: string, name: string, qualifier?: string): ResolvedField {
   const field = lookupField(ctx, owner, name);
   if (!field) throw new Error(`Cannot find symbol: field ${owner.replace(/\//g, ".")}.${name}`);
+  const error = accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via: owner, qualifier });
+  if (error) throw new Error(`${name} ${error}`);
   return field;
 }
 
@@ -2739,8 +2884,20 @@ function resolveMethodCandidate(
   wantStatic: boolean | undefined,
   receiver?: Type,
   typeArgs?: TypeArg[],
+  site?: CallSite,
 ): ResolvedMethodCandidate | undefined {
-  return resolveMethodCandidateByTypes(ctx, ownerClass, method, args.map(a => argOf(ctx, a)), wantStatic, receiver, typeArgs);
+  return resolveMethodCandidateByTypes(ctx, ownerClass, method, args.map(a => argOf(ctx, a)), wantStatic, receiver, typeArgs, site);
+}
+
+/**
+ * Where an invocation is (JLS 6.6): in the body of class `from`, by default
+ * the class being compiled; `unqualified` for `super.m(...)`, `super(...)`
+ * and the superclass constructor an anonymous class invokes, which are not
+ * accessed through the receiver's class (JLS 6.6.2).
+ */
+interface CallSite {
+  from?: string;
+  unqualified?: boolean;
 }
 
 /** Arguments that are no expressions, only types: a function type's parameters, which a method reference passes on. */
@@ -2766,6 +2923,7 @@ function resolveMethodCandidateByTypes(
   wantStatic: boolean | undefined,
   uncaptured?: Type,
   typeArgs?: TypeArg[],
+  site: CallSite = {},
 ): ResolvedMethodCandidate | undefined {
   const receiver = uncaptured && captured(ctx, uncaptured);
   // The members of a type variable or intersection type are those of its notional class (JLS 4.4, 4.9); static imports
@@ -2775,13 +2933,40 @@ function resolveMethodCandidateByTypes(
   const members = owners.length > 1 && recv && (recv.bounds || recv.typeVar)
     ? methodsOfType(ctx, { className: recv.className, bounds: memberTypes(recv) }, owners, method)
     : [...new Map(owners.flatMap(o => memberMethods(ctx, o, method)).map(m => [`${m.owner}.${signatureKey(m.name, m.paramTypes)}`, m] as const)).values()];
-  const overloads = members.filter(m => wantStatic === undefined || m.isStatic === wantStatic);
+  // Only methods accessible where the invocation is are candidates (JLS 15.12.2.1); one that is not, but would be
+  // chosen, is reported as not accessible, as javac reports it.
+  const qualifier = site.unqualified ? undefined : toInternalClassName(ctx, uncaptured ?? "void");
+  const denied = (m: MethodOverload) => accessError(ctx, m.owner, m.access, m.isStatic, { from: site.from ?? ctx.className, via: m.owner, qualifier });
+  const all = members.filter(m => wantStatic === undefined || m.isStatic === wantStatic);
+  const overloads = all.filter(m => !denied(m));
+  const chosen = chooseMethod(ctx, method, overloads, args, receiver, typeArgs);
+  if (chosen || overloads.length === all.length) return chosen;
+  const inaccessible = chooseMethod(ctx, method, all.filter(m => denied(m)), args, receiver, typeArgs);
+  const declaring = inaccessible && all.find(m => m.owner === inaccessible.owner && m.paramTypes === inaccessible.paramTypes);
+  if (declaring) throw new Error(`${methodName(declaring)} ${denied(declaring)}`);
+  return undefined;
+}
+
+/**
+ * Of `overloads`, the method a call with `args` invokes (JLS 15.12.2.2–5):
+ * those that apply by strict invocation, else by loose invocation, else by
+ * variable arity, and of them the most specific; none if none applies.
+ */
+function chooseMethod(
+  ctx: CompileContext,
+  method: string,
+  overloads: MethodOverload[],
+  args: Arg[],
+  receiver: Type | undefined,
+  typeArgs: TypeArg[] | undefined,
+): ResolvedMethodCandidate | undefined {
   const toCandidate = (m: MethodOverload, varargs: boolean, typing: { inference?: Inference } | { invocation: InvocationType }): ResolvedMethodCandidate => ({
     owner: m.owner,
     paramTypes: m.paramTypes,
     returnType: m.returnType,
     isStatic: m.isStatic,
     isInterface: m.isInterface,
+    access: m.access,
     varargs: varargs || undefined,
     decl: m.decl,
     isSignaturePolymorphic: m.isSignaturePolymorphic,
@@ -2885,7 +3070,7 @@ function declaredMethods(ctx: CompileContext, owner: string, name?: string): Met
         typeParams: m.typeParams,
         isStatic: m.isStatic,
         isPrivate: !!m.isPrivate,
-        access: m.isPrivate ? 0 : isInterface || m.isPublic ? 3 : m.isProtected ? 2 : 1,
+        access: accessOf(m, isInterface),
         isFinal: m.isFinal,
         isAbstract: !!m.isAbstract,
         isInterface,
@@ -2907,7 +3092,7 @@ function declaredMethods(ctx: CompileContext, owner: string, name?: string): Met
       typeParams: generic?.typeParams,
       isStatic: !!sig.isStatic,
       isPrivate: !!sig.isPrivate,
-      access: sig.isPrivate ? 0 : sig.isPublic || sig.isInterface ? 3 : sig.isProtected ? 2 : 1,
+      access: accessOf(sig, !!sig.isInterface),
       isFinal: sig.isFinal,
       isAbstract: !!sig.isAbstract,
       isInterface: !!sig.isInterface,
@@ -3085,8 +3270,9 @@ function exactMethodRefDeclaration(ctx: CompileContext, ref: Expr & { kind: "met
   if (classRef && genericClassOf(ctx, classRef)?.typeParams.length) return undefined;
   const owner = classRef ?? toInternalClassName(ctx, inferType(ctx, ref.target));
   if (!owner) return undefined;
+  // Of the member methods accessible where the reference is (JLS 15.13.1).
   const methods = (ref.isConstructor ? declaredMethods(ctx, owner, "<init>") : memberMethods(ctx, owner, ref.method))
-    .filter(m => !m.isPrivate || m.owner === ctx.className);
+    .filter(m => !accessError(ctx, m.owner, m.access, m.isStatic, { from: ctx.className, via: m.owner, qualifier: owner }));
   const [m] = methods;
   return methods.length === 1 && !m.isVarargs && (!m.typeParams?.length || !!ref.typeArgs?.length) ? m : undefined;
 }
@@ -3867,11 +4053,18 @@ function newExprTarget(ctx: CompileContext, expr: Expr & { kind: "newExpr" }): {
   return untargeted(newExprTargets, ctx, expr, () => {
     const created = newExprType(ctx, expr);
     const anonymous = expr.body;
+    // What cannot be instantiated is reported before its constructors are looked at (JLS 15.9.1).
+    if (!anonymous && typeInfo(ctx, created.className)?.isAbstract) {
+      throw new Error(`${created.className.replace(/\//g, ".")} is abstract; cannot be instantiated`);
+    }
+    if (ctx.classDecls.get(created.className)?.kind === "enum" && !enumConstantCreations.has(expr)) throw new Error("Enum classes may not be instantiated");
     if (!anonymous) return { cls: created.className, created, target: constructorTarget(ctx, created.className, expr.args, created) };
     const ofInterface = anonymous.superClass === "java/lang/Object" && !!anonymous.interfaces?.length;
+    // The anonymous class's constructor invokes the superclass constructor (JLS 15.9.5.1, 6.6.2.2).
+    const site: CallSite = { from: anonymous.name, unqualified: true };
     const superTarget = ofInterface
-      ? constructorTarget(ctx, "java/lang/Object", expr.args)
-      : constructorTarget(ctx, anonymous.superClass, expr.args, created);
+      ? constructorTarget(ctx, "java/lang/Object", expr.args, undefined, site)
+      : constructorTarget(ctx, anonymous.superClass, expr.args, created, site);
     // An interface's type arguments are inferred as if it had a constructor without parameters (JLS 15.9.3).
     const inference = ofInterface && created.typeArgs?.length === 0
       ? inferApplicability(ctx, notionalConstructor(created.className), "strict", created, [])
@@ -3936,14 +4129,9 @@ function setAnonymousSupertype(decl: ClassDecl, type: ClassType, targeted: boole
 }
 
 function compileNew(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr & { kind: "newExpr" }, type?: Type): Type {
-  const { cls, created, target } = newExprTarget(ctx, expr);
+  const { cls, target } = newExprTarget(ctx, expr);
   const inv = newExprInvocation(ctx, expr, type);
   const anonymous = expr.body;
-  const decl = ctx.classDecls.get(created.className);
-  if (!anonymous && typeInfo(ctx, created.className)?.isAbstract) {
-    throw new Error(`${created.className.replace(/\//g, ".")} is abstract; cannot be instantiated`);
-  }
-  if (decl?.kind === "enum" && !enumConstantCreations.has(expr)) throw new Error("Enum classes may not be instantiated");
   emitter.emit(0xbb); emitter.emitU16(ctx.cp.addClass(cls)); // new
   emitter.emit(0x59); // dup
   const paramTypes = anonymous ? anonymousConstructorType(ctx, anonymous).params : target.paramTypes;
@@ -3955,7 +4143,7 @@ function compileNew(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr & 
 function explicitConstructorTarget(ctx: CompileContext, call: Expr & { kind: "ctorCall" }): ResolvedMethodCandidate {
   const owner = call.isSuper ? ctx.superClass : ctx.className;
   const created = call.isSuper ? ctx.decl.superType ?? { className: owner } : thisType(ctx);
-  return constructorTarget(ctx, owner, call.args, created);
+  return constructorTarget(ctx, owner, call.args, created, { unqualified: true });
 }
 
 /**
@@ -4351,8 +4539,8 @@ function resolveCall(ctx: CompileContext, expr: Expr & { kind: "call" }): CallTa
 }
 
 function resolveCallIn(ctx: CompileContext, expr: Expr & { kind: "call" }): CallTarget {
-  const resolve = (owner: string, receiver: Type | undefined, wantStatic?: boolean) => {
-    const method = resolveMethodCandidate(ctx, owner, expr.method, expr.args, wantStatic, receiver, expr.typeArgs);
+  const resolve = (owner: string, receiver: Type | undefined, site?: CallSite) => {
+    const method = resolveMethodCandidate(ctx, owner, expr.method, expr.args, undefined, receiver, expr.typeArgs, site);
     if (!method) throw cannotResolveMethod(ctx, owner, expr.method, expr.args);
     return method;
   };
@@ -4390,7 +4578,7 @@ function resolveCallIn(ctx: CompileContext, expr: Expr & { kind: "call" }): Call
     const receiver = qualifier
       ? ctx.decl.interfaceTypes?.find(t => t.className === qualifier) ?? { className: qualifier }
       : ctx.decl.superType ?? { className: owner };
-    const method = resolve(owner, receiver);
+    const method = resolve(owner, receiver, { unqualified: true });
     return method.isStatic ? { kind: "static", owner, method } : { kind: "special", owner, method, receiver: { kind: "this" } };
   }
   const typeName = object.kind === "typeRef" ? classRefOf(ctx, object.type) : staticClassRefOf(ctx, object);
@@ -5652,6 +5840,7 @@ interface UnitClasses {
   byName: Map<string, ClassDecl>;
   /** The method whose body declares a local or anonymous class; null for an initializer (JVMS 4.7.7). */
   enclosingMethods: Map<ClassDecl, MethodDecl | null>;
+  accessors: Map<string, Accessor[]>;
 }
 
 /** The local and anonymous classes each method and initializer declares. */
@@ -5677,8 +5866,10 @@ export function compileToClassFiles(source: string, implicitClassName?: string):
   lowerUnit(tops);
   const decls = bindUnit(tops);
   checkFlow(decls);
-  const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls) };
-  return decls.map(decl => ({ name: decl.name, bytes: generateClassFile(decl, unit) }));
+  const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls), accessors: new Map() };
+  // A class's methods may ask the classes enclosing it for accessors (see emitMemberInsn): every class's are compiled first.
+  const finish = decls.map(decl => generateClassFile(decl, unit));
+  return decls.map((decl, i) => ({ name: decl.name, bytes: finish[i]() }));
 }
 
 /** Compile a compilation unit: one class file, or for several a bundle of length-prefixed class files. */
@@ -5695,15 +5886,19 @@ export function compile(source: string, implicitClassName?: string): Uint8Array 
   return bundle;
 }
 
-/** The class file of `decl` (JVMS 4), at the version of Java SE 25. */
-function generateClassFile(decl: ClassDecl, unit: UnitClasses): Uint8Array {
+/**
+ * The class file of `decl` (JVMS 4), at the version of Java SE 25: this
+ * compiles its methods, and what it returns makes the class file, with the
+ * accessors that the other classes' methods ask it for.
+ */
+function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array {
   const cp = new ConstantPoolBuilder();
   const generatedMethods: MethodDecl[] = [];
   const lambdaBootstraps: LambdaBootstrap[] = [];
   const classSupers = new Map(unit.decls.map(d => [d.name, d.superClass]));
   const ctx = classContext(decl, {
     cp, allMethods: unit.decls.flatMap(d => d.methods), classSupers, classDecls: unit.byName,
-    lambdaCounter: { value: 0 }, generatedMethods, lambdaBootstraps,
+    lambdaCounter: { value: 0 }, generatedMethods, lambdaBootstraps, accessors: unit.accessors,
   });
   const thisClass = cp.addClass(decl.name);
   const superClass = cp.addClass(decl.superClass);
@@ -5755,62 +5950,68 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): Uint8Array {
     const b = emitBridge(ctx, cp, bridge);
     method(b.accessFlags, bridge.name, b.descriptor, [codeAttribute(b.descriptor, false, { code: b.code, exceptionTable: [] })]);
   }
+  return () => {
+    for (const accessor of unit.accessors.get(decl.name) ?? []) {
+      const descriptor = accessorDescriptor(accessor);
+      method(0x1008, accessor.name, descriptor, [codeAttribute(descriptor, true, accessorCode(ctx, accessor, descriptor))]); // ACC_STATIC | ACC_SYNTHETIC
+    }
 
-  const attributes: number[][] = [];
-  if (lambdaBootstraps.length > 0) {
-    const altMetafactory = () => cp.addMethodHandle(6, cp.addMethodref("java/lang/invoke/LambdaMetafactory", "altMetafactory",
-      "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"));
-    const metafactory = cp.addMethodHandle(6, cp.addMethodref("java/lang/invoke/LambdaMetafactory", "metafactory",
-      "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"));
-    attributes.push(attribute(cp, "BootstrapMethods", counted(lambdaBootstraps.map(lb => {
-      const impl = lb.implIsInterface
-        ? cp.addInterfaceMethodref(lb.implOwner, lb.implMethodName, lb.implDescriptor)
-        : cp.addMethodref(lb.implOwner, lb.implMethodName, lb.implDescriptor);
-      const args = [cp.addMethodType(lb.samDescriptor), cp.addMethodHandle(lb.implRefKind, impl), cp.addMethodType(lb.instantiatedDescriptor ?? lb.samDescriptor)];
-      if (!lb.markers && !lb.bridges) return [...u2(metafactory), ...counted(args.map(u2))];
-      // FLAG_MARKERS and FLAG_BRIDGES, then the marker interfaces and the bridges.
-      const markers = lb.markers ? [cp.addInteger(lb.markers.length), ...lb.markers.map(m => cp.addClass(m))] : [];
-      const bridges = lb.bridges ? [cp.addInteger(lb.bridges.length), ...lb.bridges.map(d => cp.addMethodType(d))] : [];
-      const flags = cp.addInteger((lb.markers ? 2 : 0) | (lb.bridges ? 4 : 0));
-      return [...u2(altMetafactory()), ...counted([...args, flags, ...markers, ...bridges].map(u2))];
-    }))));
-  }
-  if (decl.kind === "record") {
-    attributes.push(attribute(cp, "Record", counted((decl.recordComponents ?? []).map(c =>
-      [...u2(cp.addUtf8(c.name)), ...u2(cp.addUtf8(typeToDescriptor(c.type))), ...u2(0)]))));
-  }
-  if (decl.isSealed) attributes.push(attribute(cp, "PermittedSubclasses", counted(decl.permittedSubclasses!.map(s => u2(cp.addClass(s))))));
-  // The nest of a top-level class is it and every class it contains (JVMS 4.7.28–29).
-  const hostOf = (d: ClassDecl): ClassDecl => d.outer ? hostOf(unit.byName.get(d.outer)!) : d;
-  const host = hostOf(decl);
-  if (host !== decl) {
-    attributes.push(attribute(cp, "NestHost", u2(cp.addClass(host.name))));
-  } else {
-    const members = unit.decls.filter(d => d !== decl && hostOf(d) === decl);
-    if (members.length > 0) attributes.push(attribute(cp, "NestMembers", counted(members.map(m => u2(cp.addClass(m.name))))));
-  }
-  if (unit.enclosingMethods.has(decl)) {
-    const m = unit.enclosingMethods.get(decl);
-    const nameAndType = m ? cp.addNameAndType(m.name, m.name === "<init>" ? constructorDescriptor(ctx, decl.outer!, m.params.map(p => p.type)) : methodDescriptor(m.params, m.returnType)) : 0;
-    attributes.push(attribute(cp, "EnclosingMethod", [...u2(cp.addClass(decl.outer!)), ...u2(nameAndType)]));
-  }
-  // Every nested class the constant pool names, and every member class of this one (JVMS 4.7.6).
-  for (const d of decl.nestedClasses) if (!d.isLocal && d.simpleName !== "") cp.addClass(d.name);
-  const inner: number[][] = [];
-  for (let i = 0; i < cp.classNames.length; i++) {
-    const d = unit.byName.get(cp.classNames[i]);
-    if (!d?.outer) continue;
-    const member = !d.isLocal && d.simpleName !== "";
-    inner.push([...u2(cp.addClass(d.name)), ...u2(member ? cp.addClass(d.outer) : 0), ...u2(d.simpleName ? cp.addUtf8(d.simpleName) : 0), ...u2(classFlags(d, true))]);
-  }
-  if (inner.length > 0) attributes.push(attribute(cp, "InnerClasses", counted(inner)));
+    const attributes: number[][] = [];
+    if (lambdaBootstraps.length > 0) {
+      const altMetafactory = () => cp.addMethodHandle(6, cp.addMethodref("java/lang/invoke/LambdaMetafactory", "altMetafactory",
+        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"));
+      const metafactory = cp.addMethodHandle(6, cp.addMethodref("java/lang/invoke/LambdaMetafactory", "metafactory",
+        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;"));
+      attributes.push(attribute(cp, "BootstrapMethods", counted(lambdaBootstraps.map(lb => {
+        const impl = lb.implIsInterface
+          ? cp.addInterfaceMethodref(lb.implOwner, lb.implMethodName, lb.implDescriptor)
+          : cp.addMethodref(lb.implOwner, lb.implMethodName, lb.implDescriptor);
+        const args = [cp.addMethodType(lb.samDescriptor), cp.addMethodHandle(lb.implRefKind, impl), cp.addMethodType(lb.instantiatedDescriptor ?? lb.samDescriptor)];
+        if (!lb.markers && !lb.bridges) return [...u2(metafactory), ...counted(args.map(u2))];
+        // FLAG_MARKERS and FLAG_BRIDGES, then the marker interfaces and the bridges.
+        const markers = lb.markers ? [cp.addInteger(lb.markers.length), ...lb.markers.map(m => cp.addClass(m))] : [];
+        const bridges = lb.bridges ? [cp.addInteger(lb.bridges.length), ...lb.bridges.map(d => cp.addMethodType(d))] : [];
+        const flags = cp.addInteger((lb.markers ? 2 : 0) | (lb.bridges ? 4 : 0));
+        return [...u2(altMetafactory()), ...counted([...args, flags, ...markers, ...bridges].map(u2))];
+      }))));
+    }
+    if (decl.kind === "record") {
+      attributes.push(attribute(cp, "Record", counted((decl.recordComponents ?? []).map(c =>
+        [...u2(cp.addUtf8(c.name)), ...u2(cp.addUtf8(typeToDescriptor(c.type))), ...u2(0)]))));
+    }
+    if (decl.isSealed) attributes.push(attribute(cp, "PermittedSubclasses", counted(decl.permittedSubclasses!.map(s => u2(cp.addClass(s))))));
+    // The nest of a top-level class is it and every class it contains (JVMS 4.7.28–29).
+    const hostOf = (d: ClassDecl): ClassDecl => d.outer ? hostOf(unit.byName.get(d.outer)!) : d;
+    const host = hostOf(decl);
+    if (host !== decl) {
+      attributes.push(attribute(cp, "NestHost", u2(cp.addClass(host.name))));
+    } else {
+      const members = unit.decls.filter(d => d !== decl && hostOf(d) === decl);
+      if (members.length > 0) attributes.push(attribute(cp, "NestMembers", counted(members.map(m => u2(cp.addClass(m.name))))));
+    }
+    if (unit.enclosingMethods.has(decl)) {
+      const m = unit.enclosingMethods.get(decl);
+      const nameAndType = m ? cp.addNameAndType(m.name, m.name === "<init>" ? constructorDescriptor(ctx, decl.outer!, m.params.map(p => p.type)) : methodDescriptor(m.params, m.returnType)) : 0;
+      attributes.push(attribute(cp, "EnclosingMethod", [...u2(cp.addClass(decl.outer!)), ...u2(nameAndType)]));
+    }
+    // Every nested class the constant pool names, and every member class of this one (JVMS 4.7.6).
+    for (const d of decl.nestedClasses) if (!d.isLocal && d.simpleName !== "") cp.addClass(d.name);
+    const inner: number[][] = [];
+    for (let i = 0; i < cp.classNames.length; i++) {
+      const d = unit.byName.get(cp.classNames[i]);
+      if (!d?.outer) continue;
+      const member = !d.isLocal && d.simpleName !== "";
+      inner.push([...u2(cp.addClass(d.name)), ...u2(member ? cp.addClass(d.outer) : 0), ...u2(d.simpleName ? cp.addUtf8(d.simpleName) : 0), ...u2(classFlags(d, true))]);
+    }
+    if (inner.length > 0) attributes.push(attribute(cp, "InnerClasses", counted(inner)));
 
-  return new Uint8Array([
-    0xca, 0xfe, 0xba, 0xbe, ...u2(0), ...u2(69),
-    ...cp.serialize(),
-    ...u2(classFlags(decl, false)), ...u2(thisClass), ...u2(superClass),
-    ...counted(interfaces), ...counted(fields), ...counted(methods), ...counted(attributes),
-  ]);
+    return new Uint8Array([
+      0xca, 0xfe, 0xba, 0xbe, ...u2(0), ...u2(69),
+      ...cp.serialize(),
+      ...u2(classFlags(decl, false)), ...u2(thisClass), ...u2(superClass),
+      ...counted(interfaces), ...counted(fields), ...counted(methods), ...counted(attributes),
+    ]);
+  };
 }
 
 /**

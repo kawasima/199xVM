@@ -79,6 +79,8 @@ export interface ClassDecl {
   /** Field initializers and initializer blocks, static and instance, in source order (JLS 12.4.2, 12.5). */
   initializers: (FieldDecl | InitializerBlock)[];
   nestedClasses: ClassDecl[];
+  /** The package the compilation unit declares, as "java/lang"; empty for the unnamed package (JLS 7.4). */
+  packageName: string;
   importMap: Map<string, string>; // simpleName -> internal JVM name
   packageImports: string[]; // package names for import-on-demand (e.g. "java/util")
   staticImports: StaticImport[];
