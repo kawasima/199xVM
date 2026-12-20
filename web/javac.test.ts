@@ -6846,6 +6846,9 @@ describe("Modifiers each declaration may have (JLS 8.1.1, 8.3.1, 8.4.3, 8.8.3, 8
     ["final before the expressions of a for statement", "class T { void f() { int x; for (final x = 0; x < 1; x++) {} } }", /modifier final not allowed here/],
     ["final on a record pattern of a case label", "class T { record R(int x) {} int f(Object o) { return switch (o) { case final R(int x) -> x; default -> 0; }; } }", /final/],
     ["final on a record pattern of instanceof", "class T { record R(int x) {} boolean f(Object o) { return o instanceof final R(int x); } }", /final/],
+    // Lambda parameters are all inferred, all var, or all typed.
+    ["a typed lambda parameter with an inferred one", "class T { java.util.function.BinaryOperator<Integer> f = (final Integer a, b) -> a; }", /invalid lambda parameter declaration/],
+    ["a var lambda parameter with a typed one", "class T { java.util.function.BinaryOperator<Integer> f = (var a, Integer b) -> a; }", /invalid lambda parameter declaration/],
   ];
   for (const [name, source, expected] of rejected) {
     test(`rejects ${name}`, () => { assert.throws(() => parse(lex(source)), expected); });

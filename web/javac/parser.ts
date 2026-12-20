@@ -1258,22 +1258,29 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       params.push({ name: advance().value });
     } else {
       expect(TokenKind.LParen);
+      // The parameters are all inferred, all declared var, or all with types (JLS 15.27.1).
+      const forms = new Set<"inferred" | "var" | "typed">();
       if (!at(TokenKind.RParen)) {
         do {
+          const start = peek();
           if (at(TokenKind.Ident) && (peek(1).kind === TokenKind.Comma || peek(1).kind === TokenKind.RParen)) {
             params.push({ name: advance().value });
-            continue;
+            forms.add("inferred");
+          } else {
+            const isFinal = parseVariableModifiers().isFinal ? { isFinal: true } : {};
+            if (atWord("var") && peek(1).kind === TokenKind.Ident) {
+              advance();
+              params.push({ name: ident(), ...isFinal });
+              forms.add("var");
+            } else {
+              let type = parseType();
+              if (match(TokenKind.Ellipsis)) type = arrayOf(type, peek());
+              const name = ident();
+              params.push({ name, type: parseDims(type), ...isFinal });
+              forms.add("typed");
+            }
           }
-          const isFinal = parseVariableModifiers().isFinal ? { isFinal: true } : {};
-          if (atWord("var") && peek(1).kind === TokenKind.Ident) {
-            advance();
-            params.push({ name: ident(), ...isFinal });
-            continue;
-          }
-          let type = parseType();
-          if (match(TokenKind.Ellipsis)) type = arrayOf(type, peek());
-          const name = ident();
-          params.push({ name, type: parseDims(type), ...isFinal });
+          if (forms.size > 1) fail("invalid lambda parameter declaration", start);
         } while (match(TokenKind.Comma));
       }
       expect(TokenKind.RParen);
