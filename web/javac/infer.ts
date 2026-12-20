@@ -476,16 +476,18 @@ export class BoundSet {
    */
   private dependencies(alpha: TypeParam): Set<TypeParam> {
     const out = new Set<TypeParam>();
-    const captured = this.captured.has(alpha);
     for (const b of this.on(alpha)) {
       for (const [v, , other] of this.sidesOf(b)) {
         if (v !== alpha) continue;
-        for (const w of this.varsIn(other)) {
-          if (w !== alpha && !(captured ? !b.own : b.own && this.captured.has(w))) out.add(w);
-        }
+        for (const w of this.varsIn(other)) if (w !== alpha && this.holds(alpha, b, w)) out.add(w);
       }
     }
     return out;
+  }
+
+  /** Whether bound `b`, which mentions `w`, is one of `alpha`'s: a capture variable has only its own; see captureOf. */
+  private holds(alpha: TypeParam, b: Bound, w: TypeParam): boolean {
+    return this.captured.has(alpha) ? !!b.own : !(b.own && this.captured.has(w));
   }
 
   /** `want` and every variable its resolution depends on (JLS 18.4). */
@@ -548,31 +550,44 @@ export class BoundSet {
     return first ? this.adopt(first) : this.fresh(vs);
   }
 
-  /** Instantiate `vs` as fresh type variables Y with their bounds, well-formed (JLS 18.4). */
+  /**
+   * The second attempt of resolution, where the candidates give the set
+   * false (JLS 18.4), as javac makes it (Infer.instantiateAsUninferredVars):
+   * a variable with an upper bound that mentions one of `vs` becomes a fresh
+   * type variable Y, bounded by the glb of its upper bounds, and any other
+   * the glb of its upper bounds. Its lower bounds are left to incorporation,
+   * which checks them against the instantiation. JLS 18.4 makes every
+   * variable a Y, with the lub of its proper lower bounds as Y's lower bound:
+   * javac accepts `pick(1, onlyA())` of `<X> X pick(X a, X b)` and
+   * `<Y extends A> Y onlyA()`, where X is Object and Y a Y bounded by A,
+   * which JLS 18.4 rejects, A & Y_X being no well-formed bound (JLS 4.9).
+   */
   private fresh(vs: TypeParam[]): boolean {
-    const ys = vs.map(v => ({ name: v.name.replace(/#\d+$/, ""), bounds: [] as Type[], synthetic: true } as TypeParam));
-    const theta: Bindings = new Map(vs.map((v, i) => [v, typeVariable(ys[i])]));
+    const uppers = vs.map(v => this.on(v)
+      .filter(b => b.kind === "<:" && this.varOf(b.s) === v && this.varsIn(b.t).every(w => this.holds(v, b, w)))
+      .map(b => b.t));
+    const ys = vs.map((v, i) => uppers[i].some(u => mentions(u, p => vs.includes(p)))
+      ? { name: v.name.replace(/#\d+$/, ""), bounds: [] as Type[], synthetic: true } as TypeParam
+      : undefined);
+    const theta: Bindings = new Map();
     for (const v of this.vars) {
       const inst = this.instantiation(v);
-      if (inst !== undefined && !theta.has(v)) theta.set(v, inst);
+      if (inst !== undefined) theta.set(v, inst);
     }
+    const insts: Type[] = [];
     for (let i = 0; i < vs.length; i++) {
-      const v = vs[i];
-      const { lower } = this.properBounds(v);
-      if (lower.length) ys[i].lower = lub(this.env, lower);
-      // An upper bound that mentions a variable whose resolution waits on this one's is checked when it is incorporated.
-      const uppers = this.on(v).filter(b => b.kind === "<:" && this.varOf(b.s) === v).map(b => substitute(b.t, theta)).filter(u => this.isProper(u));
-      ys[i].bounds = uppers.length ? uppers.map(refreshTypeVars) : [OBJECT];
+      const y = ys[i];
+      const inst = y ? typeVariable(y) : glb(this.env, uppers[i].map(u => substitute(u, theta)));
+      if (!inst || !this.isProper(inst)) return this.fail();
+      theta.set(vs[i], insts[i] = inst);
     }
-    // The bounds are their glb, and well-formed, once every Y has its bounds, which may mention the others.
-    const glbs = ys.map(y => glbList(this.env, y.bounds));
-    if (glbs.some(g => !g)) return this.fail();
-    ys.forEach((y, i) => { y.bounds = glbs[i]!; });
-    for (const y of ys) {
-      if (y.lower !== undefined && !isSubtype(this.env, glb(this.env, y.bounds)!, y.lower)) return this.fail();
-    }
+    // A Y's bounds, which may mention the other Ys, are their glb once every Y has them.
+    ys.forEach((y, i) => { if (y) y.bounds = uppers[i].map(u => refreshTypeVars(substitute(u, theta))); });
+    const glbs = ys.map(y => y && glbList(this.env, y.bounds));
+    if (glbs.some((g, i) => ys[i] && !g)) return this.fail();
+    ys.forEach((y, i) => { if (y) y.bounds = glbs[i]!; });
     const second = this.copy();
-    for (let i = 0; i < vs.length; i++) if (!second.instantiateAs(vs[i], typeVariable(ys[i]))) return this.fail();
+    for (let i = 0; i < vs.length; i++) if (!second.instantiateAs(vs[i], insts[i])) return this.fail();
     return second.failed ? this.fail() : this.adopt(second);
   }
 

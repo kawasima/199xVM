@@ -204,7 +204,11 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     resolvingTypeVars = false;
     try {
       attempt(() => {
-        for (const p of section(name => ({ name, bounds: [] }))) scope.set(p.name, { name: p.name, bounds: [] });
+        // Each name is in scope once it is read, so that a bound that does not parse fails where it is in the second pass.
+        section(name => {
+          scope.set(name, { name, bounds: [] });
+          return { name, bounds: [] };
+        });
         throw new Error();
       });
     } finally {
@@ -369,13 +373,6 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     for (let t: Type = component; typeof t === "object" && "array" in t; t = t.array) dims++;
     if (dims > 255) fail("An array type has more than 255 dimensions", tok);
     return { array: component };
-  }
-  /** A type that is fully available at run time (JLS 4.7), as an array creation needs for its component (JLS 15.10.1). */
-  function isReifiable(t: Type): boolean {
-    if (typeof t !== "object") return true;
-    if ("array" in t) return isReifiable(t.array);
-    if (t.typeVar) return false;
-    return !t.typeArgs || (t.typeArgs.length > 0 && t.typeArgs.every(a => typeof a === "object" && "wildcard" in a && a.wildcard === "any"));
   }
   /** A type followed by a name, as a declaration starts with; none when the tokens are not one. */
   function typeBeforeName(): Type | undefined {
@@ -839,7 +836,6 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   function parseArrayInitializer(arrayType: Type): Expr {
     const open = expect(TokenKind.LBrace);
     if (typeof arrayType !== "object" || !("array" in arrayType)) fail("Array initializer for non-array type", open);
-    if (!isReifiable(arrayType.array)) fail("Generic array creation", open);
     const elements: Expr[] = [];
     while (!at(TokenKind.RBrace) && !(elements.length === 0 && match(TokenKind.Comma))) {
       elements.push(at(TokenKind.LBrace) ? parseArrayInitializer(arrayType.array) : parseExpr());
@@ -863,7 +859,6 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     if (typeof type !== "object" || !("array" in type)) fail("Expected [", newTok);
     if (dims.length === 0) return parseArrayInitializer(type);
     if (at(TokenKind.LBrace)) fail("An array creation with dimension expressions has no initializer");
-    if (!isReifiable(type.array)) fail("Generic array creation", newTok);
     return { kind: "newArray", type, dims: dims as NonEmptyArray<Expr> };
   }
 

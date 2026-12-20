@@ -48,6 +48,19 @@ export function isWildcard(a: TypeArg): a is Wildcard {
   return typeof a === "object" && "wildcard" in a;
 }
 
+const UNBOUNDED: Wildcard = { wildcard: "any" };
+
+/**
+ * The wildcard `? kind bound`, as every wildcard is made: `? extends Object`
+ * is `?` (JLS 4.5.1), so that the two are one type to every relation.
+ */
+export function wildcardOf(kind: Wildcard["wildcard"], bound: Type | undefined): Wildcard {
+  if (kind === "any" || bound === undefined) return UNBOUNDED;
+  const c = kind === "extends" ? classTypeOf(bound) : undefined;
+  if (c?.className === "java/lang/Object" && !c.typeVar && !c.bounds) return UNBOUNDED;
+  return { wildcard: kind, bound };
+}
+
 /** The class type `t` denotes, treating the `"String"` shorthand as java/lang/String. */
 export function classTypeOf(t: Type): ClassType | undefined {
   if (t === "String") return { className: "java/lang/String" };
@@ -84,7 +97,7 @@ export function eraseVars(t: Type, keep: (p: TypeParam) => boolean = () => false
   return {
     className: t.className,
     typeArgs: t.typeArgs.map(a => isWildcard(a)
-      ? { wildcard: a.wildcard, ...(a.bound ? { bound: eraseVars(a.bound, keep) } : {}) }
+      ? wildcardOf(a.wildcard, a.bound && eraseVars(a.bound, keep))
       : eraseVars(a, keep)),
   };
 }
@@ -102,7 +115,7 @@ export function substitute(t: Type, bindings: Bindings): Type {
 }
 
 function substituteArg(a: TypeArg, bindings: Bindings): TypeArg {
-  if (isWildcard(a)) return a.bound ? { wildcard: a.wildcard, bound: substitute(a.bound, bindings) } : a;
+  if (isWildcard(a)) return a.bound ? wildcardOf(a.wildcard, substitute(a.bound, bindings)) : a;
   if (typeof a === "object" && "className" in a && a.typeVar) {
     const b = bindings.get(a.typeVar);
     if (b !== undefined) return b;
@@ -134,22 +147,42 @@ export function typeVariable(p: TypeParam): ClassType {
  */
 export function refreshTypeVars<T extends TypeArg>(t: T): T {
   if (typeof t !== "object") return t;
-  if ("wildcard" in t) return (t.bound ? { ...t, bound: refreshTypeVars(t.bound) } : t) as T;
+  if ("wildcard" in t) return (t.bound ? wildcardOf(t.wildcard, refreshTypeVars(t.bound)) : t) as T;
   if ("array" in t) return { array: refreshTypeVars(t.array) } as T;
   if (t.typeVar) return typeVariable(t.typeVar) as T;
   return { ...t, ...t.typeArgs ? { typeArgs: t.typeArgs.map(refreshTypeVars) } : {}, ...t.bounds ? { bounds: t.bounds.map(refreshTypeVars) } : {} } as T;
 }
 
-/** The bound of a type variable: its one bound, the intersection of its bounds, or Object (JLS 4.4). */
-export function boundOf(p: TypeParam): ClassType {
-  const bounds = p.bounds.map(classTypeOf).filter((b): b is ClassType => b !== undefined);
-  return bounds.length > 1 ? { className: bounds[0].className, bounds } : bounds[0] ?? OBJECT;
+/**
+ * The upper bound of a type variable: its one bound, the intersection of its
+ * bounds, or Object (JLS 4.4). A capture variable's may be an array type
+ * (JLS 5.1.10); a declared type variable's is not (JLS 4.4).
+ */
+export function boundOf(p: TypeParam): Type {
+  if (p.bounds.length === 0) return OBJECT;
+  if (p.bounds.length === 1) return p.bounds[0] === "String" ? { className: "java/lang/String" } : p.bounds[0];
+  const bounds = p.bounds.map(b => classTypeOf(b)!);
+  return { className: bounds[0].className, bounds };
 }
 
-/** The class and interface types whose members `t` has: itself, an intersection's types, or a type variable's bound's (JLS 4.4, 4.9). */
+/**
+ * The class and interface types whose members `t` has: itself, an
+ * intersection's types, or a type variable's bound's (JLS 4.4, 4.9). An
+ * array type's are Object's (JLS 10.7).
+ */
 export function memberTypes(t: ClassType): ClassType[] {
-  if (t.typeVar) return memberTypes(boundOf(t.typeVar));
+  if (t.typeVar) {
+    const bound = classTypeOf(boundOf(t.typeVar));
+    return bound ? memberTypes(bound) : [OBJECT];
+  }
   return t.bounds ? t.bounds.flatMap(memberTypes) : [t];
+}
+
+/** The array type a value of type `t` is (JLS 10.7, 15.10.3): `t` itself, or a type variable's bound's. */
+export function arrayView(t: Type): { array: Type } | undefined {
+  if (typeof t !== "object") return undefined;
+  if ("array" in t) return t;
+  return t.typeVar ? arrayView(boundOf(t.typeVar)) : undefined;
 }
 
 /** Whether `a` and `b` are the same type or type argument, type arguments included (JLS 4.3.4, 4.9). */
@@ -173,9 +206,21 @@ export function identicalTypes(a: TypeArg, b: TypeArg): boolean {
   return a.className === b.className && aArgs.length === bArgs.length && aArgs.every((x, i) => identicalTypes(x, bArgs[i]));
 }
 
-/** The erasure of a type (JLS 4.6). */
+/** A type that is fully available at run time (JLS 4.7), as an array creation needs for its component (JLS 15.10.1). */
+export function isReifiable(t: Type): boolean {
+  if (typeof t !== "object") return true;
+  if ("array" in t) return isReifiable(t.array);
+  if (t.typeVar || t.bounds) return false;
+  return !t.typeArgs || (t.typeArgs.length > 0 && t.typeArgs.every(a => isWildcard(a) && a.wildcard === "any"));
+}
+
+/** The erasure of a type (JLS 4.6): a type variable's is its bound's, which `className` holds unless it is an array type. */
 export function erasure(t: Type): Type {
   if (typeof t !== "object") return t;
+  if ("typeVar" in t && t.typeVar) {
+    const array = arrayView(t);
+    if (array) return erasure(array);
+  }
   return "array" in t ? { array: erasure(t.array) } : { className: t.className };
 }
 
@@ -360,10 +405,10 @@ class SignatureReader {
       const c = this.peek();
       if (c === "*") {
         this.pos++;
-        out.push({ wildcard: "any" });
+        out.push(wildcardOf("any", undefined));
       } else if (c === "+" || c === "-") {
         this.pos++;
-        out.push({ wildcard: c === "+" ? "extends" : "super", bound: this.referenceType() });
+        out.push(wildcardOf(c === "+" ? "extends" : "super", this.referenceType()));
       } else {
         out.push(this.referenceType());
       }

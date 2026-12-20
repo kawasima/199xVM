@@ -15,13 +15,13 @@ import {
   asSuper,
   boundOf,
   classTypeOf,
-  erasure,
   identicalTypes,
   isWildcard,
   memberTypes,
   refreshTypeVars,
   substitute,
   typeVariable,
+  wildcardOf,
 } from "./generics.js";
 import type { Bindings, GenericEnv } from "./generics.js";
 
@@ -249,8 +249,12 @@ export function capture(env: TypeEnv, t: Type): Type {
  * The types of `glb(types)`, an intersection's types: each type once, none a
  * supertype of another, the class or type variable before the interfaces
  * (JLS 4.9). Object goes with any other type. None when the intersection is
- * not well-formed: of the classes they are subtypes of, none is a subclass
- * of all the others (JLS 4.9, 5.1.10).
+ * not well-formed (JLS 4.9, 5.1.10): of the classes they are subtypes of,
+ * none is a subclass of all the others; an array type is not alone; or two
+ * of them have provably distinct parameterizations of one generic class, so
+ * that no type is a subtype of both (JLS 4.5, 5.1.6.1), as for
+ * `I<? extends Number>` and `I<? extends String>`. Every intersection
+ * this compiler forms is made here.
  */
 export function glbList(env: TypeEnv, types: Type[]): Type[] | undefined {
   const flat = types.map(norm).flatMap(t => classTypeOf(t)?.bounds ?? [t]);
@@ -261,21 +265,24 @@ export function glbList(env: TypeEnv, types: Type[]): Type[] | undefined {
     out.push(t);
   }
   if (out.length === 0) return [OBJECT];
+  if (out.length === 1) return out;
+  if (out.some(isArray)) return undefined;
   const classes = out.map(t => classBound(env, t));
   if (!classes.some(c => classes.every(d => isSubtype(env, d, c)))) return undefined;
+  const parameterized = out.map(classTypeOf).filter((c): c is ClassType => !!c && !c.typeVar);
+  if (parameterized.some((s, i) => parameterized.some((t, j) => j > i && hasDistinctParameterizations(env, s, t)))) return undefined;
   const isIface = (t: Type) => { const c = classTypeOf(t); return !!c && !c.typeVar && env.isInterface(c.className); };
   return [...out.filter(t => !isIface(t)), ...out.filter(isIface)];
 }
 
 /**
  * The class `t` stands as in an intersection (JLS 4.9): the erasure of a
- * class or array type; Object for an interface, and for a class this
+ * class; Object for an interface, and for a class this
  * compiler does not know, which may be one. A type variable stands as
  * itself, as javac's glb counts it a class, where JLS 4.9 would take the
  * class of its bound.
  */
 function classBound(env: TypeEnv, t: Type): Type {
-  if (isArray(t)) return erasure(t);
   const c = classTypeOf(t);
   if (!c || c.typeVar) return t;
   return env.isInterface(c.className) || !env.isKnown(c.className) ? OBJECT : { className: c.className };
@@ -368,11 +375,11 @@ function lcta(env: TypeEnv, a: TypeArg, b: TypeArg, again: boolean, pairs: Set<s
     // lcta(U, ? super V) and lcta(? super U, ? super V) are ? super glb(U, V); with an upper-bounded wildcard, ?.
     // Where no type is below both lower bounds, only `?` contains them both.
     const l = (isWildcard(a) && !superA) || (isWildcard(b) && !superB) || !la || !lb ? undefined : glb(env, [la, lb]);
-    return l === undefined ? ANY : { wildcard: "super", bound: l };
+    return l === undefined ? ANY : wildcardOf("super", l);
   }
   if (again) return ANY;
   const u = lubOf(env, [upperOf(a), upperOf(b)], pairs);
-  return isObject(u) ? ANY : { wildcard: "extends", bound: u };
+  return isObject(u) ? ANY : wildcardOf("extends", u);
 }
 
 // ----------------------------------------------------------------------------
@@ -400,19 +407,19 @@ export function upward(env: TypeEnv, t: Type, restricted: (p: TypeParam) => bool
     typeArgs: c.typeArgs!.map((a, i): TypeArg => {
       if (!mentions(a, restricted)) return a;
       if (isWildcard(a)) {
-        if (a.wildcard === "extends") return { wildcard: "extends", bound: upward(env, a.bound!, restricted, seen) };
+        if (a.wildcard === "extends") return wildcardOf("extends", upward(env, a.bound!, restricted, seen));
         const l = downward(env, a.bound!, restricted);
-        return l === undefined ? ANY : { wildcard: "super", bound: l };
+        return l === undefined ? ANY : wildcardOf("super", l);
       }
       const u = upward(env, a, restricted, seen);
       const p = params[i];
       const bound = p ? boundOf(p) : OBJECT;
       const boundMentionsParams = p !== undefined && mentions(bound, q => params.includes(q));
       if (!isObject(u)) {
-        if (boundMentionsParams || !isSubtype(env, u, bound)) return { wildcard: "extends", bound: u };
+        if (boundMentionsParams || !isSubtype(env, u, bound)) return wildcardOf("extends", u);
       }
       const l = downward(env, a, restricted);
-      return l === undefined ? ANY : { wildcard: "super", bound: l };
+      return l === undefined ? ANY : wildcardOf("super", l);
     }),
   };
 }
@@ -437,9 +444,9 @@ export function downward(env: TypeEnv, t: Type, restricted: (p: TypeParam) => bo
     else if (a.wildcard === "extends") {
       const u = downward(env, a.bound!, restricted);
       if (u === undefined) return undefined;
-      args.push({ wildcard: "extends", bound: u });
+      args.push(wildcardOf("extends", u));
     } else {
-      args.push({ wildcard: "super", bound: upward(env, a.bound!, restricted) });
+      args.push(wildcardOf("super", upward(env, a.bound!, restricted)));
     }
   }
   return { className: c.className, typeArgs: args };

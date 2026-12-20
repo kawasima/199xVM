@@ -258,7 +258,9 @@ function lowerStatements(top: ClassDecl): void {
       } else if (s.kind === "assert") {
         asserts = true;
         const error: Expr = { kind: "newExpr", className: "java.lang.AssertionError", args: s.message ? [s.message] : [] };
-        replaceNode(s, { kind: "if", cond: and(not(ident("$assertionsDisabled")), not(s.cond)), then: [{ kind: "throw", expr: error }] });
+        // The assertion stays a condition of its own, which a boolean is the target of, as javac types it.
+        const check: Stmt = { kind: "if", cond: s.cond, then: [], else_: [{ kind: "throw", expr: error }] };
+        replaceNode(s, { kind: "if", cond: not(ident("$assertionsDisabled")), then: [check] });
       }
     });
     for (const m of decl.methods) m.body.forEach(rewrite);

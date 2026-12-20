@@ -6,11 +6,11 @@
 // binary name (JLS 13.1). Later passes look these up instead of names.
 
 import type {
-  CatchClause, ClassDecl, ClassType, Expr, FieldDecl, LambdaParam, MethodDecl, ParamDecl, Pattern, Stmt, SwitchCase, Type, TypeArg, TypeParam,
+  ArrayType, CatchClause, ClassDecl, ClassType, Expr, FieldDecl, LambdaParam, MethodDecl, ParamDecl, Pattern, Stmt, SwitchCase, Type, TypeArg, TypeParam,
 } from "./ast.js";
 import { completion } from "./flow.js";
 import { lowerRecord, resourceReferences } from "./lower.js";
-import { refreshTypeVars, typeVariable } from "./generics.js";
+import { isReifiable, refreshTypeVars, typeVariable, wildcardOf } from "./generics.js";
 import { getKnownClassInfo, hasKnownMethodOwnerPrefix } from "./method-registry.js";
 
 /** A local variable, parameter, exception parameter or pattern variable (JLS 4.12.3). */
@@ -248,7 +248,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     return { ...t, className, typeArgs: t.typeArgs.map(a => resolveTypeArg(scope, a)) };
   }
   const resolveTypeArg = (scope: Scope | undefined, a: TypeArg): TypeArg =>
-    typeof a === "object" && "wildcard" in a ? (a.bound ? { ...a, bound: resolveType(scope, a.bound) } : a) : resolveType(scope, a);
+    typeof a === "object" && "wildcard" in a ? wildcardOf(a.wildcard, a.bound && resolveType(scope, a.bound)) : resolveType(scope, a);
   const resolveClassType = (scope: Scope | undefined, t: ClassType): ClassType => {
     const r: Type = resolveType(scope, t as Type);
     return r === "String" ? { className: "java/lang/String" } : r as ClassType;
@@ -520,8 +520,14 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       }
       case "cast": e.type = resolveType(scope, e.type); expr(e.expr, scope, frame); return NONE;
       case "arrayAccess": exprs([e.array, e.index], scope, frame); return NONE;
-      case "newArray": e.type = resolveType(scope, e.type); exprs(e.dims, scope, frame); return NONE;
-      case "arrayInit": e.type = resolveType(scope, e.type); exprs(e.elements, scope, frame); return NONE;
+      case "newArray":
+      case "arrayInit": {
+        e.type = resolveType(scope, e.type);
+        // The component type is reifiable once its names are resolved (JLS 15.10.1): `? extends Object` is `?`.
+        if (!isReifiable((e.type as ArrayType).array)) throw new Error("Generic array creation");
+        exprs(e.kind === "newArray" ? e.dims : e.elements, scope, frame);
+        return NONE;
+      }
       case "switchExpr": expr(e.selector, scope, frame); cases(e.cases, scope, frame); return NONE;
       case "lambda": {
         const inner: Frame = { cls: frame.cls, lambda: e, parent: frame };

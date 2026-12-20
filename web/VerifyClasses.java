@@ -13,27 +13,28 @@ import java.util.*;
  * only up to version 50, so each class is read as version 50 and written back
  * at its own version. The rebuilt class is then loaded, so that HotSpot verifies
  * it. Prints one line per class: "OK", "SKIP" when a class it needs is not on
- * the JDK, or "FAIL" and the reason.
+ * the JDK, or "FAIL" and the reason. A directory may also hold a file
+ * `run.expected`: a class name on its first line, then what its
+ * `static String run()` returned on 199xVM, which for an exception is
+ * "ERROR: " and its simple class name. The method is run on HotSpot too, the
+ * classes defined again so that it initializes them in its own order, and a
+ * different result fails the class: loading verifies a class but resolves
+ * none of the methods it invokes.
  */
 public class VerifyClasses {
     public static void main(String[] args) throws Exception {
         for (String arg : args) {
             Path dir = Path.of(arg);
             Map<String, byte[]> classes = new TreeMap<>();
+            Path expectedRun = dir.resolve("run.expected");
             try (var files = Files.list(dir)) {
                 for (Path file : (Iterable<Path>) files::iterator) {
+                    if (file.equals(expectedRun)) continue;
                     classes.put(file.getFileName().toString().replace(".class", ""), Files.readAllBytes(file));
                 }
             }
             Map<String, byte[]> rebuilt = new HashMap<>();
-            ClassLoader loader = new ClassLoader(VerifyClasses.class.getClassLoader()) {
-                @Override
-                protected Class<?> findClass(String name) throws ClassNotFoundException {
-                    byte[] bytes = rebuilt.getOrDefault(name, classes.get(name));
-                    if (bytes == null) throw new ClassNotFoundException(name);
-                    return defineClass(name, bytes, 0, bytes.length);
-                }
-            };
+            ClassLoader loader = loaderOf(name -> rebuilt.getOrDefault(name, classes.get(name)));
             ClassHierarchyResolver ownClasses = ClassHierarchyResolver.ofResourceParsing(desc -> {
                 byte[] bytes = classes.get(desc.descriptorString().replaceAll("^L|;$", "").replace('/', '.'));
                 return bytes == null ? null : new ByteArrayInputStream(bytes);
@@ -77,8 +78,42 @@ public class VerifyClasses {
                 }
                 results.put(name, result);
             }
+            if (Files.exists(expectedRun)) {
+                String text = Files.readString(expectedRun);
+                int nl = text.indexOf('\n');
+                String name = text.substring(0, nl), expected = text.substring(nl + 1);
+                if ("OK".equals(results.get(name))) results.put(name, run(loaderOf(n -> rebuilt.getOrDefault(n, classes.get(n))), name, expected));
+            }
             results.forEach((name, result) -> System.out.println(dir.getFileName() + " " + name + " " + result.replace('\n', ' ')));
         }
+    }
+
+    /** A class loader that defines each class from the bytes `bytes` gives for its name. */
+    static ClassLoader loaderOf(java.util.function.Function<String, byte[]> bytes) {
+        return new ClassLoader(VerifyClasses.class.getClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                byte[] b = bytes.apply(name);
+                if (b == null) throw new ClassNotFoundException(name);
+                return defineClass(name, b, 0, b.length);
+            }
+        };
+    }
+
+    /** "OK" when `static String run()` of class `name` returns `expected` on HotSpot, or throws what it names, else "FAIL" and what it did. */
+    static String run(ClassLoader loader, String name, String expected) {
+        String actual;
+        try {
+            actual = String.valueOf(Class.forName(name, true, loader).getMethod("run").invoke(null));
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            actual = "ERROR: " + e.getCause().getClass().getSimpleName() + ": " + e.getCause().getMessage();
+        } catch (Throwable e) {
+            return "FAIL run() " + e;
+        }
+        boolean same = expected.startsWith("ERROR: ")
+            ? actual.startsWith(expected.substring(0, expected.indexOf(':', 7) + 1))
+            : expected.equals(actual);
+        return same ? "OK" : "FAIL run() returned " + actual + " where 199xVM returned " + expected;
     }
 
     /** A method of `original` whose max_stack or max_locals is below what `rebuilt` computed. */
