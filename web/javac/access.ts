@@ -6,6 +6,37 @@
 /** The package of binary class name `cls`, with a trailing slash: "java/util/" for "java/util/List", "" in the unnamed package. */
 export const packageOf = (cls: string) => cls.slice(0, cls.lastIndexOf("/") + 1);
 
+/**
+ * Whether a member with access `access` that class `owner` declares is
+ * accessible in an import declaration of the compilation unit of class
+ * `unitClass` (JLS 6.6.1, 7.5): outside every class body, so a private
+ * member is not, nor a protected or package one outside its package. An
+ * import imports only such members (JLS 7.5.2, 7.5.3, 7.5.4).
+ */
+export function importable(owner: string, access: number, unitClass: string): boolean {
+  return access === 3 || access !== 0 && packageOf(owner) === packageOf(unitClass);
+}
+
+/**
+ * The static members named `name` the static imports `imports` import
+ * (JLS 7.5.3, 7.5.4): with `single`, those of the single-static-imports of
+ * the name, else those of the static-imports-on-demand. `members` gives the
+ * importable static members so named of a class, and `key` tells members
+ * apart, so that two imports of one member import it once. One kind of
+ * import shadows the other (JLS 6.4.1); within one, every member any of
+ * them imports is a candidate, so that more than one is an ambiguity, not
+ * the first in the order the imports are written.
+ */
+export function staticallyImported<M>(imports: readonly { owner: string; name?: string }[], name: string, single: boolean,
+  members: (owner: string) => M[], key: (m: M) => string): M[] {
+  const found = new Map<string, M>();
+  for (const i of imports) {
+    if (single ? i.name !== name : i.name !== undefined) continue;
+    for (const m of members(i.owner)) if (!found.has(key(m))) found.set(key(m), m);
+  }
+  return [...found.values()];
+}
+
 /** The access a member is declared with (JLS 6.6.1): private, package, protected or public, from 0 to 3; a member of an interface is public unless private. */
 export function accessOf(m: { isPrivate?: boolean; isProtected?: boolean; isPublic?: boolean }, ofInterface: boolean): number {
   return m.isPrivate ? 0 : ofInterface || m.isPublic ? 3 : m.isProtected ? 2 : 1;

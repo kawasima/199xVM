@@ -1,23 +1,26 @@
 // lower.ts — Members the language gives a class without their being written (JLS 8.8.9, 8.9.2–3, 8.10.3–4, 14.10).
 //
 // Each is added as the declaration a programmer would write, so that the
-// passes after this one see no difference between them and written ones.
+// passes after this one see no difference between them and written ones,
+// except that it names each class by its binary name, as a resolved type
+// (see ClassType): written as source, a name would mean what a declaration
+// of the source in scope makes it mean.
 
-import type { ClassDecl, Expr, FieldDecl, MethodDecl, Stmt, Type, VarDecl } from "./ast.js";
+import type { ClassDecl, ClassType, Expr, FieldDecl, MethodDecl, Stmt, Type, VarDecl } from "./ast.js";
 import { containsNode, forEachNode, replaceNode, type Node } from "./tree.js";
 import { erasure, identicalTypes } from "./generics.js";
 
 const ident = (name: string): Expr => ({ kind: "ident", name });
 const field = (name: string): Expr => ({ kind: "fieldAccess", object: { kind: "this" }, field: name });
-const qualified = (name: string): Expr =>
-  name.split(".").reduce<Expr | undefined>((object, part) => object ? { kind: "fieldAccess", object, field: part } : ident(part), undefined)!;
+/** Class `className`, named by its binary name, as the qualifier of a static member. */
+const typeRef = (className: string): Expr => ({ kind: "typeRef", type: { className } });
 const call = (object: Expr | undefined, method: string, args: Expr[]): Expr => ({ kind: "call", ...(object ? { object } : {}), method, args });
 const not = (operand: Expr): Expr => ({ kind: "unary", op: "!", operand });
 /**
  * Static field `name` of class `decl`, named by the class's binary name, which
  * no variable of the source can hide as it could a simple name (JLS 6.4.1).
  */
-const staticField = (decl: ClassDecl, name: string): Expr => ({ kind: "fieldAccess", object: { kind: "typeRef", type: { className: decl.name } }, field: name });
+const staticField = (decl: ClassDecl, name: string): Expr => ({ kind: "fieldAccess", object: typeRef(decl.name), field: name });
 
 /**
  * The name of a member the compiler adds to a class: the first of `nth(start)`,
@@ -120,7 +123,7 @@ export function lowerRecord(decl: ClassDecl): void {
     // 31 * h + the hash code of each component, in order, as ObjectMethods computes it.
     let value: Expr = { kind: "intLit", value: 0 };
     for (const c of components) {
-      const hash = call(qualified(wrapperOf(c.type) ?? "java.util.Objects"), "hashCode", [field(c.name)]);
+      const hash = call(typeRef(wrapperOf(c.type) ?? "java/util/Objects"), "hashCode", [field(c.name)]);
       value = { kind: "binary", op: "+", left: { kind: "binary", op: "*", left: { kind: "intLit", value: 31 }, right: value }, right: hash };
     }
     decl.methods.push({ name: "hashCode", returnType: "int", params: [], body: [{ kind: "return", value }], isStatic: false, isPublic: true });
@@ -132,10 +135,10 @@ export function lowerRecord(decl: ClassDecl): void {
     for (const c of components) {
       const wrapper = wrapperOf(c.type);
       const same: Expr = c.type === "float" || c.type === "double"
-        ? { kind: "binary", op: "==", left: call(qualified(wrapper!), "compare", [field(c.name), other(c.name)]), right: { kind: "intLit", value: 0 } }
+        ? { kind: "binary", op: "==", left: call(typeRef(wrapper!), "compare", [field(c.name), other(c.name)]), right: { kind: "intLit", value: 0 } }
         : wrapper
           ? { kind: "binary", op: "==", left: field(c.name), right: other(c.name) }
-          : call(qualified("java.util.Objects"), "equals", [field(c.name), other(c.name)]);
+          : call(typeRef("java/util/Objects"), "equals", [field(c.name), other(c.name)]);
       value = and(value, same);
     }
     decl.methods.push({
@@ -206,14 +209,22 @@ function wrapperOf(t: Type): string | undefined {
   const wrappers: Record<string, string> = {
     int: "Integer", long: "Long", short: "Short", byte: "Byte", char: "Character", float: "Float", double: "Double", boolean: "Boolean",
   };
-  return typeof t === "string" && wrappers[t] ? `java.lang.${wrappers[t]}` : undefined;
+  return typeof t === "string" && wrappers[t] ? `java/lang/${wrappers[t]}` : undefined;
 }
 
-/** An enum's `$VALUES`, `values()` and `valueOf(String)` (JLS 8.9.3). */
+/**
+ * An enum's constants, each a field of the enum's type that an object of
+ * the enum, or of the anonymous class its body declares, is created for
+ * (JLS 8.9.1); and its `$VALUES`, `values()` and `valueOf(String)` (JLS 8.9.3).
+ */
 function lowerEnum(decl: ClassDecl): void {
   const self: Type = { className: decl.name };
   const array: Type = { array: self };
   const constants = decl.fields.filter(f => f.isEnumConstant);
+  for (const c of constants) {
+    c.type = self;
+    (c.initializer as Expr & { kind: "newExpr" }).className = decl.name;
+  }
   const values: FieldDecl = {
     name: syntheticFieldName(decl, "$VALUES"), type: array, isStatic: true, isPrivate: true, isFinal: true, isSynthetic: true,
     initializer: { kind: "arrayInit", type: { array: self }, elements: constants.map(c => ident(c.name)) },
@@ -226,10 +237,10 @@ function lowerEnum(decl: ClassDecl): void {
       body: [{ kind: "return", value: { kind: "cast", type: array, expr: call(staticField(decl, values.name), "clone", []) } }],
     },
     {
-      name: "valueOf", returnType: self, params: [{ name: "name", type: { className: "java.lang.String" }, origin: "mandated" }], isStatic: true, isPublic: true,
+      name: "valueOf", returnType: self, params: [{ name: "name", type: "String", origin: "mandated" }], isStatic: true, isPublic: true,
       body: [{
         kind: "return",
-        value: { kind: "cast", type: self, expr: call(qualified("java.lang.Enum"), "valueOf", [{ kind: "classLit", type: self }, ident("name")]) },
+        value: { kind: "cast", type: self, expr: call(typeRef("java/lang/Enum"), "valueOf", [{ kind: "classLit", type: self }, ident("name")]) },
       }],
     },
   );
@@ -246,7 +257,7 @@ function lowerEnumConstructors(decl: ClassDecl): void {
   for (const m of decl.methods) {
     if (m.name !== "<init>") continue;
     m.isPrivate = true;
-    m.params.unshift({ name, type: { className: "java.lang.String" }, origin: "synthetic" }, { name: ordinal, type: "int", origin: "synthetic" });
+    m.params.unshift({ name, type: "String", origin: "synthetic" }, { name: ordinal, type: "int", origin: "synthetic" });
     const first = m.body.find(s => s.kind === "exprStmt" && s.expr.kind === "ctorCall");
     const ctorCall = first?.kind === "exprStmt" && first.expr.kind === "ctorCall" ? first.expr : undefined;
     if (ctorCall?.isSuper) throw new Error("An enum constructor cannot invoke a superclass constructor");
@@ -280,7 +291,7 @@ function lowerStatements(top: ClassDecl): void {
         replaceNode(s, tryWithResources(s));
       } else if (s.kind === "assert") {
         asserts = true;
-        const error: Expr = { kind: "newExpr", className: "java.lang.AssertionError", args: s.message ? [s.message] : [] };
+        const error: Expr = { kind: "newExpr", className: "java/lang/AssertionError", args: s.message ? [s.message] : [] };
         // The assertion stays a condition of its own, which a boolean is the target of, as javac types it.
         const check: Stmt = { kind: "if", cond: s.cond, then: [], else_: [{ kind: "throw", expr: error }] };
         replaceNode(s, { kind: "if", cond: not(staticField(decl, disabledName)), then: [check] });
@@ -302,7 +313,7 @@ function lowerStatements(top: ClassDecl): void {
   }
 }
 
-const THROWABLE: Type = { className: "java.lang.Throwable" };
+const THROWABLE: ClassType = { className: "java/lang/Throwable" };
 const notNull = (e: Expr): Expr => ({ kind: "binary", op: "!=", left: e, right: { kind: "nullLit" } });
 const exprStmt = (expr: Expr): Stmt => ({ kind: "exprStmt", expr });
 let resourceCount = 0;
@@ -338,13 +349,13 @@ function closing(resource: VarDecl | Expr, body: Stmt[]): Stmt {
     { kind: "varDecl", name: primary, type: THROWABLE, init: { kind: "nullLit" } },
     {
       kind: "tryCatch", resources: [], tryBody: body,
-      catches: [{ types: ["java.lang.Throwable"], varName: thrown, body: [
+      catches: [{ types: [THROWABLE], varName: thrown, body: [
         exprStmt({ kind: "assign", target: ident(primary), value: ident(thrown) }),
         { kind: "throw", expr: ident(thrown) },
       ] }],
       finallyBody: [{ kind: "if", cond: notNull(ident(decl.name)), then: [{
         kind: "if", cond: notNull(ident(primary)),
-        then: [{ kind: "tryCatch", resources: [], tryBody: [close], catches: [{ types: ["java.lang.Throwable"], varName: suppressed, body: [
+        then: [{ kind: "tryCatch", resources: [], tryBody: [close], catches: [{ types: [THROWABLE], varName: suppressed, body: [
           exprStmt(call(ident(primary), "addSuppressed", [ident(suppressed)])),
         ] }] }],
         else_: [close],

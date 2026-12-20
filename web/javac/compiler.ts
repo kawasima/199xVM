@@ -2,6 +2,7 @@ import { lex } from "./lexer.js";
 import { parseAll } from "./parser.js";
 import type {
   ArrayType,
+  CatchClause,
   ClassDecl,
   ClassType,
   Expr,
@@ -60,10 +61,10 @@ import type { Bindings, GenericClass, GenericMethod } from "./generics.js";
 import { capture, classesCastable, hasDistinctParameterizations, illFormedArgument, isSubtype, isUncheckedConvertible, lub, mentions, sameType, typeKey, typeText, upward, upwardSynthetic } from "./types.js";
 import { BoundSet } from "./infer.js";
 import type { InferenceEnv } from "./infer.js";
-import { bindCreatedBody, bindUnit, capturesOf, createdMemberClass, createdOuterOf, genericClassOfDecl, qualifiedBodies, symOf, typeNameOf, unboundBodies, writtenTypesOf } from "./bind.js";
+import { type BoundUnit, bindCreatedBody, bindUnit, capturesOf, createdMemberClass, createdOuterOf, genericClassOfDecl, closeBinding, fieldOf, importedMethodsOf, pendingCreations, qualifiedBodies, symOf, typeNameOf, typeVarNameOf, writtenTypesOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
 import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences, syntheticName } from "./lower.js";
-import { accessOf, isInherited, mayOverride, membersNamed, packageOf } from "./access.js";
+import { accessOf, importable, isInherited, mayOverride, membersNamed, packageOf } from "./access.js";
 import { childrenOf, containsNode, forEachNode, type Node } from "./tree.js";
 import { computeCodeLimits, methodDescriptorSlots } from "./code-limits.js";
 import { canCompleteNormally, checkFlow, isEffectivelyFinal } from "./flow.js";
@@ -449,9 +450,8 @@ interface LambdaBootstrap {
 /** What is shared by every class of one compilation, and by every method of one class. */
 interface CompilationUnitState {
   cp: ConstantPoolBuilder;
-  allMethods: MethodDecl[];
-  classSupers: Map<string, string>;
-  classDecls: Map<string, ClassDecl>;
+  /** The classes of the unit, the binder's own (BoundUnit), which have their superclasses. */
+  classDecls: ReadonlyMap<string, ClassDecl>;
   lambdaCounter: { value: number };
   generatedMethods: MethodDecl[];
   lambdaBootstraps: LambdaBootstrap[];
@@ -463,7 +463,6 @@ interface CompileContext extends CompilationUnitState {
   className: string;
   decl: ClassDecl;
   superClass: string;
-  staticImports: ClassDecl["staticImports"];
   method: MethodDecl;
   /** The local variables of the method being compiled, by declaration. */
   vars: Map<LocalSym, LocalVar>;
@@ -484,13 +483,12 @@ const CLASS_INIT: MethodDecl = { name: "<clinit>", returnType: "void", params: [
 /** The scope of `decl`'s body, with no method in it yet. */
 function classContext(decl: ClassDecl, unit: CompilationUnitState): CompileContext {
   return {
-    cp: unit.cp, allMethods: unit.allMethods, classSupers: unit.classSupers, classDecls: unit.classDecls,
+    cp: unit.cp, classDecls: unit.classDecls,
     lambdaCounter: unit.lambdaCounter, generatedMethods: unit.generatedMethods, lambdaBootstraps: unit.lambdaBootstraps,
     accessors: unit.accessors,
     className: decl.name,
     decl,
     superClass: decl.superClass,
-    staticImports: decl.staticImports,
     method: CLASS_INIT,
     vars: new Map(),
     nextSlot: 0,
@@ -544,7 +542,7 @@ function isCheckedCast(ctx: CompileContext, target: Type, type: Type): boolean {
 }
 
 function isKnownClass(ctx: CompileContext, cls: string): boolean {
-  return cls === "java/lang/Object" || ctx.classSupers.has(cls) || !!getKnownClassInfo(cls);
+  return cls === "java/lang/Object" || ctx.classDecls.has(cls) || !!getKnownClassInfo(cls);
 }
 
 /** Map from primitive type to its wrapper class and unbox method. */
@@ -1564,7 +1562,11 @@ interface AccessSite {
 
 /** The top level class whose body `cls` is declared in. */
 function outermostClass(ctx: CompileContext, cls: string): string {
-  if (!ctx.classDecls.has(cls)) return cls.split("$")[0];
+  if (!ctx.classDecls.has(cls)) {
+    // A class file's class is nested as its InnerClasses attribute says, not as its name might.
+    for (let outer = getKnownClassInfo(cls)?.declaredIn; outer; outer = getKnownClassInfo(cls)?.declaredIn) cls = outer;
+    return cls;
+  }
   for (let outer = enclosingClass(ctx, cls); outer; outer = enclosingClass(ctx, outer)) cls = outer;
   return cls;
 }
@@ -1587,7 +1589,7 @@ function accessError(ctx: CompileContext, owner: string, access: number, isStati
     case 0:
       return site.via === owner && outermostClass(ctx, site.from) === outermostClass(ctx, owner) ? undefined : inaccessible(owner, access);
     case 1:
-      return packageOf(site.from) === packageOf(owner) && isInherited(owner, access, site.via, c => superClassOf(ctx.classSupers, c))
+      return packageOf(site.from) === packageOf(owner) && isInherited(owner, access, site.via, c => superClassOf(ctx, c))
         ? undefined : inaccessible(owner, access);
     default:
       for (let s: string | undefined = site.from; s; s = enclosingClass(ctx, s)) {
@@ -1665,7 +1667,7 @@ function inheritedMethods(ctx: CompileContext, self: ClassType, supers: string[]
  * it. Every lookup of a member in a type asks this, for methods and fields.
  */
 function isMemberOf(ctx: CompileContext, owner: string, access: number, self: ClassType): boolean {
-  const superclassOf = (c: string) => superClassOf(ctx.classSupers, c);
+  const superclassOf = (c: string) => superClassOf(ctx, c);
   if (!self.bounds && !self.typeVar) return isInherited(owner, access, self.className, superclassOf);
   if (access !== 1) return access !== 0;
   const cls = memberTypes(self).find(b => !isInterfaceType(ctx, b.className))?.className ?? "java/lang/Object";
@@ -2135,7 +2137,7 @@ type MethodRefSearch = { form: "new" | "type" | "super" | "expr"; type: Type };
 function methodRefSearch(ctx: CompileContext, ref: Expr & { kind: "methodRef" }): MethodRefSearch {
   const target = ref.target;
   const named = staticClassRefOf(ctx, target);
-  const typeName: Type | undefined = target.kind === "typeRef" ? target.type : named !== undefined ? { className: named } : undefined;
+  const typeName: Type | undefined = target.kind === "typeRef" ? target.type : typeVarNameOf.get(target) ?? (named !== undefined ? { className: named } : undefined);
   if (ref.isConstructor) {
     if (!typeName) throw new Error("Constructor method reference target must be a class name");
     return { form: "new", type: typeName };
@@ -2275,7 +2277,7 @@ function ownerSearchOrder(ctx: CompileContext, startOwner: string): string[] {
     classChain.push(cur);
     const decl = ctx.classDecls.get(cur);
     if (decl) cur = decl.superClass ? decl.superClass : undefined;
-    else cur = superClassOf(ctx.classSupers, cur);
+    else cur = superClassOf(ctx, cur);
   }
 
   const interfaces: string[] = [];
@@ -2591,6 +2593,8 @@ function contextTarget(ctx: CompileContext, n: Node, child: Node, target: Type |
     case "ternary": return child === n.cond ? "boolean" : resultTarget(ctx, n, target, child as Expr);
     case "switchExpr": return n.cases.some(c => c.expr === child) ? resultTarget(ctx, n, target, child as Expr) : undefined;
     case "arrayInit": return n.type.array;
+    // A lambda or method reference takes the cast's type as its target; any other operand is standalone (JLS 15.16).
+    case "cast": return isFunctionalArg(n.expr) ? n.type : undefined;
     case "arrayAccess": return child === n.index ? "int" : undefined;
     case "newArray": return "int";
     case "if":
@@ -2621,12 +2625,13 @@ function resultTarget(ctx: CompileContext, e: Expr & { kind: "ternary" | "switch
 /** What a try statement can throw; it notes what each rethrown catch parameter can (JLS 11.2.2). */
 function thrownByTry(ctx: CompileContext, s: Stmt & { kind: "tryCatch" }, place: BodyPlace = {}): Set<string> {
   const inTry = thrownBy(ctx, s.tryBody, place);
-  const caught = s.catches.flatMap(c => c.types);
+  const caughtTypes = (c: CatchClause) => c.types.map(t => t.className);
+  const caught = s.catches.flatMap(caughtTypes);
   const out = new Set([...inTry].filter(ex => !caught.some(t => isClassSupertype(ctx, t, ex))));
   s.catches.forEach((c, i) => {
     const sym = symOf.get(c)!;
     if (isEffectivelyFinal(sym)) {
-      preciseRethrows.set(sym, caughtBy(ctx, inTry, c.types, s.catches.slice(0, i).flatMap(e => e.types)));
+      preciseRethrows.set(sym, caughtBy(ctx, inTry, caughtTypes(c), s.catches.slice(0, i).flatMap(caughtTypes)));
     }
     for (const ex of thrownBy(ctx, c.body, place)) out.add(ex);
   });
@@ -2694,7 +2699,7 @@ function declaredField(ctx: CompileContext, cls: string, name: string): Resolved
     return f && { type: f.type, isStatic: f.isStatic, owner: cls, access: accessOf(f, decl.kind === "interface" || decl.kind === "annotation") };
   }
   const info = getKnownClassInfo(cls);
-  const f = info?.fields[name];
+  const f = info?.fields.get(name);
   return f && { type: knownFieldGeneric(cls, f) ?? descriptorToType(f.descriptor), isStatic: f.isStatic, owner: cls, access: accessOf(f, info!.isInterface) };
 }
 
@@ -2713,7 +2718,7 @@ function directSupertypes(ctx: CompileContext, cls: string): string[] {
  * (isMemberOf, JLS 4.4, 4.9), each once. More than one is ambiguous.
  */
 function memberFields(ctx: CompileContext, self: ClassType, name: string): ResolvedField[] {
-  const of = (cls: string) => membersNamed(cls, c => declaredField(ctx, c, name), c => directSupertypes(ctx, c), c => superClassOf(ctx.classSupers, c));
+  const of = (cls: string) => membersNamed(cls, c => declaredField(ctx, c, name), c => directSupertypes(ctx, c), c => superClassOf(ctx, c));
   if (!self.bounds && !self.typeVar) return of(self.className);
   const byOwner = new Map<string, ResolvedField>();
   for (const t of memberTypes(self)) for (const f of of(t.className)) if (isMemberOf(ctx, f.owner, f.access, self)) byOwner.set(f.owner, f);
@@ -2757,7 +2762,7 @@ function declaredFieldIn(ctx: CompileContext, owner: string, name: string): Reso
     }
     const info = getKnownClassInfo(cls);
     if (!info) return undefined;
-    const f = info.fields[name];
+    const f = info.fields.get(name);
     if (f) return { type: knownFieldGeneric(cls, f) ?? descriptorToType(f.descriptor), isStatic: f.isStatic, owner: cls, access: accessOf(f, info.isInterface) };
     for (const itf of info.interfaces) {
       const r = visit(itf);
@@ -2808,7 +2813,6 @@ function newExprType(ctx: CompileContext, expr: Expr & { kind: "newExpr" }): Cla
       throw new Error(`enclosing class type: ${typeText(created.outer)} is non-denotable, try casting to a denotable type`);
     }
     bindCreatedBody(expr, created);
-    ctx.classSupers.set(expr.body.name, expr.body.superClass);
   }
   return created;
 }
@@ -2835,7 +2839,8 @@ interface FieldTarget {
 }
 
 /** The field `object.field` names. */
-function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: string): FieldTarget {
+function resolveFieldAccessTarget(ctx: CompileContext, access: Expr & { kind: "fieldAccess" }): FieldTarget {
+  const { object, field } = access;
   // `super.f` and `T.super.f` name a field of the superclass of this class or of T, in this object or T's (JLS 15.11.2).
   if (object.kind === "super") {
     const { self, superType: sup, receiver } = superOf(ctx, object.qualifier);
@@ -2845,15 +2850,27 @@ function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: stri
   }
   const classRef = staticClassRefOf(ctx, object);
   if (classRef) {
-    const resolved = requireField(ctx, classRef, field);
+    // A type variable's static fields are its notional class's (JLS 4.4), referred to through the bound that has it (JLS 13.1).
+    // The field is the one the binder found (fieldOf); where it found none, what is wrong is reported.
+    const tv = typeVarNameOf.get(object);
+    const ref = fieldOf.get(access);
+    const resolved = ref ? declaredField(ctx, ref.owner, field) : undefined;
+    if (!resolved) {
+      requireField(ctx, tv ?? classRef, field, classRef, tv);
+      throw new Error(`Cannot find symbol: field ${classRef.replace(/\//g, ".")}.${field}`);
+    }
+    checkFieldAccess(ctx, resolved, field, tv?.className ?? classRef, classRef, tv);
     if (!resolved.isStatic) throw new Error(`Non-static variable '${field}' cannot be referenced from a static context`);
-    return { owner: classRef, name: field, field: resolved, valueType: resolved.type };
+    const owner = tv ? memberTypes(tv).map(t => t.className).find(c => memberFields(ctx, { className: c }, field).some(f => f.owner === resolved.owner)) ?? classRef : classRef;
+    return { owner, name: field, field: resolved, valueType: resolved.type };
   }
   const objType = inferType(ctx, object);
   const ct = classTypeOf(objType);
   // A type variable's or intersection's fields are its notional class's (JLS 4.4, 4.9).
   const self = ct && (ct.bounds || ct.typeVar) ? ct : undefined;
-  const erased = toInternalClassName(ctx, objType) ?? ctx.className;
+  const erased = toInternalClassName(ctx, objType);
+  // A primitive value has no fields, nor null; an array has only `length` (JLS 10.7, 15.11.1).
+  if (erased === undefined) throw notDereferenced(objType, `field ${field}`);
   const resolved = requireField(ctx, self ?? erased, field, erased, self);
   // The field is a member of the captured type of the expression (JLS 15.11.1), and referred to through the type of
   // the notional class's that has it (JLS 13.1), as an invocation is (qualifyingType).
@@ -2921,36 +2938,26 @@ function localAccess(ctx: CompileContext, sym: LocalSym): LocalVar | FieldTarget
 }
 
 /**
- * The field a simple name `name` that no local variable has denotes (JLS
- * 6.5.6.1): one of the innermost enclosing class that has a field so named,
- * else one a static import brings in.
+ * The field a simple name that no local variable has denotes (JLS 6.5.6.1),
+ * as the binder decided it (fieldOf): one of the innermost enclosing class
+ * that has a field so named, else one a static import brings in. It is
+ * referred to through that class.
  */
-function findField(ctx: CompileContext, name: string): { cls: string; field: ResolvedField } | undefined {
-  // A field that is not accessible is not one the name denotes: the search goes on, and reports it if it finds no other.
-  let denied: string | undefined;
-  const usable = (cls: string, field: ResolvedField | undefined) => {
-    const error = field && accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via: cls });
-    denied ??= error && `${name} ${error}`;
-    return !!field && !error;
-  };
-  for (let cls: string | undefined = ctx.className; cls; cls = enclosingClass(ctx, cls)) {
-    const field = lookupField(ctx, cls, name);
-    if (usable(cls, field)) return { cls, field: field! };
-  }
-  for (const imported of ctx.staticImports) {
-    if (imported.name !== undefined && imported.name !== name) continue;
-    const field = lookupField(ctx, imported.owner, name);
-    if (field?.isStatic && usable(imported.owner, field)) return { cls: imported.owner, field };
-  }
-  if (denied) throw new Error(denied);
-  return undefined;
+function boundField(ctx: CompileContext, node: Expr | undefined): { cls: string; field: ResolvedField } | undefined {
+  const ref = node && fieldOf.get(node);
+  if (!ref?.via) return undefined;
+  const field = declaredField(ctx, ref.owner, ref.name);
+  if (!field) throw new Error(`internal error: no field ${ref.name} in ${ref.owner}`);
+  const error = accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via: ref.via });
+  if (error) throw new Error(`${ref.name} ${error}`);
+  return { cls: ref.via, field };
 }
 
 /** The variable the simple name `node` denotes where it is used. */
 function resolveName(ctx: CompileContext, name: string, node?: Expr): LocalVar | FieldTarget | undefined {
   const sym = node && symOf.get(node);
   if (sym) return localAccess(ctx, sym);
-  const found = findField(ctx, name);
+  const found = boundField(ctx, node);
   if (!found) return undefined;
   const { cls, field } = found;
   if (cls === ctx.className && field.owner === cls && ctx.forwardFields?.has(name)) {
@@ -2958,7 +2965,7 @@ function resolveName(ctx: CompileContext, name: string, node?: Expr): LocalVar |
   }
   if (field.isStatic) return { owner: cls, name, field, valueType: field.type };
   if (cls === ctx.className && ctx.ownerIsStatic) throw noCurrentInstance(ctx, `variable '${name}'`, name);
-  enclosingInstancePath(ctx, cls === ctx.className ? undefined : cls);
+  enclosingInstancePath(ctx, cls === ctx.className ? undefined : cls, `variable '${name}'`);
   const receiver: Expr = cls === ctx.className ? { kind: "this" } : { kind: "this", qualifier: cls };
   const valueType = field.owner === cls ? field.type : memberType(ctx, field.type, field.owner, thisTypeOf(ctx, cls));
   return { owner: cls, name, field, valueType, receiver };
@@ -3000,14 +3007,19 @@ function noCurrentInstance(ctx: CompileContext, what: string, name: string): Err
 /**
  * The classes whose enclosing instances lead from `this` to the innermost
  * enclosing instance of `qualifier`, none for `this` itself; an error where
- * there is no such instance (JLS 15.8.3, 15.8.4, 8.1.3).
+ * there is no such instance (JLS 15.8.3, 15.8.4, 8.1.3): where a class
+ * between is static or declared in a static context, the code is in a
+ * static context for `what` of `qualifier`.
  */
-function enclosingInstancePath(ctx: CompileContext, qualifier?: string): ClassDecl[] {
-  if (ctx.ownerIsStatic) throw noCurrentInstance(ctx, "variable this", "this");
+function enclosingInstancePath(ctx: CompileContext, qualifier?: string, what = "variable this"): ClassDecl[] {
+  if (ctx.ownerIsStatic) throw noCurrentInstance(ctx, what, "this");
   const path: ClassDecl[] = [];
   for (let cls = ctx.className; qualifier && !isClassSupertype(ctx, qualifier, cls);) {
     const decl = ctx.classDecls.get(cls);
-    if (!decl?.outer || decl.isStatic) throw new Error(`No enclosing instance of type ${qualifier.replace(/\//g, ".")} is in scope`);
+    if (!decl?.outer || !decl.hasEnclosingInstance && decl.inEarlyConstruction) {
+      throw new Error(`No enclosing instance of type ${qualifier.replace(/\//g, ".")} is in scope`);
+    }
+    if (!decl.hasEnclosingInstance) throw new Error(`Non-static ${what} cannot be referenced from a static context`);
     path.push(decl);
     cls = decl.outer;
   }
@@ -3024,7 +3036,7 @@ function constantValue(ctx: CompileContext, expr: Expr): Constant | undefined {
   if (!c) return undefined;
   forEachNode(expr, n => {
     const field = n.kind === "ident" && !symOf.has(n) ? requireName(ctx, n.name, n)
-      : n.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, n.object, n.field) : undefined;
+      : n.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, n) : undefined;
     // An instance field is read from its object, which must be there to read from.
     if (field && "receiver" in field && field.receiver?.kind === "this" && !field.field.isStatic) requireInstance(ctx, field.receiver.qualifier);
     return n.kind !== "fieldAccess";
@@ -3034,8 +3046,15 @@ function constantValue(ctx: CompileContext, expr: Expr): Constant | undefined {
 
 function requireName(ctx: CompileContext, name: string, node?: Expr): LocalVar | FieldTarget {
   const resolved = resolveName(ctx, name, node);
-  if (!resolved) throw new Error(`Cannot find symbol: variable ${name}`);
-  return resolved;
+  if (resolved) return resolved;
+  // A name that denotes nothing, where a supertype of a class around it declares a field of it that is not
+  // inherited, is reported as that field not accessible, as javac reports it.
+  for (let cls: string | undefined = ctx.className; cls; cls = enclosingClass(ctx, cls)) {
+    const field = lookupField(ctx, cls, name);
+    const error = field && accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via: cls });
+    if (error) throw new Error(`${name} ${error}`);
+  }
+  throw new Error(`Cannot find symbol: variable ${name}`);
 }
 
 /** Emit field instruction `op` on the field `target` names. */
@@ -3078,7 +3097,7 @@ function variableAccess(ctx: CompileContext, emitter: BytecodeEmitter, target: E
     };
   }
   const resolved = target.kind === "ident" ? requireName(ctx, target.name, target)
-    : target.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, target.object, target.field)
+    : target.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, target)
     : undefined;
   if (!resolved) throw new Error("Invalid assignment target: not a variable");
   const name = target.kind === "ident" ? target.name : (target as Expr & { kind: "fieldAccess" }).field;
@@ -3129,7 +3148,7 @@ function assignableInPrologue(ctx: CompileContext, owner: string, name: string):
  */
 function checkFinalFieldAssignment(ctx: CompileContext, target: FieldTarget, simpleName: boolean): void {
   const decl = ctx.classDecls.get(target.field.owner)?.fields.find(f => f.name === target.name);
-  if (decl ? !decl.isFinal : !getKnownClassInfo(target.field.owner)?.fields[target.name]?.isFinal) return;
+  if (decl ? !decl.isFinal : !getKnownClassInfo(target.field.owner)?.fields.get(target.name)?.isFinal) return;
   const initializer = target.field.isStatic ? "<clinit>" : "<init>";
   const byName = simpleName || (!target.field.isStatic && target.receiver?.kind === "this" && !target.receiver.qualifier);
   if (!decl || decl.initializer || target.field.owner !== ctx.className || ctx.method.name !== initializer || !byName) {
@@ -3142,7 +3161,11 @@ function cannotResolveMethod(ctx: CompileContext, owner: string, method: string,
   return new Error(`Cannot find symbol: method ${owner.replace(/\//g, ".")}.${method}(${argTypes})`);
 }
 
-/** The field `name` of class `owner`, through an expression of class `qualifier`, if any (JLS 15.11.1); an error where it is not accessible (JLS 6.6). */
+/** A member `what` used on a value of type `type`, which is not of a class type (JLS 15.11.1, 15.12.1). */
+function notDereferenced(type: Type, what: string): Error {
+  return new Error(isRefType(type) && type !== "null" ? `Cannot find symbol: ${what}` : `${typeText(type)} cannot be dereferenced`);
+}
+
 /**
  * The field `name` of class `owner`, accessible where the code is (JLS
  * 6.6), through `qualifier`, the class of the expression it is accessed
@@ -3154,11 +3177,16 @@ function requireField(ctx: CompileContext, owner: string | ClassType, name: stri
   const field = lookupField(ctx, owner, name);
   const via = typeof owner === "string" ? owner : owner.className;
   if (!field) throw new Error(`Cannot find symbol: field ${via.replace(/\//g, ".")}.${name}`);
+  checkFieldAccess(ctx, field, name, via, qualifier, self);
+  return field;
+}
+
+/** An error where `field`, found in `via`, is not accessible where the code is (requireField). */
+function checkFieldAccess(ctx: CompileContext, field: ResolvedField, name: string, via: string, qualifier?: string, self?: ClassType): void {
   const error = self && !isMemberOf(ctx, field.owner, field.access, self)
     ? inaccessible(field.owner, field.access)
     : accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via, qualifier });
   if (error) throw new Error(`${name} ${error}`);
-  return field;
 }
 
 /**
@@ -3188,6 +3216,8 @@ function resolveMethodCandidate(
 interface CallSite {
   from?: string;
   unqualified?: boolean;
+  /** Of a method static imports import, a class of the compilation unit: only the methods importable into it are (importable). */
+  importedInto?: string;
 }
 
 /** Arguments that are no expressions, only types: a function type's parameters, which a method reference passes on. */
@@ -3227,7 +3257,7 @@ function resolveMethodCandidateByTypes(
   // chosen, is reported as not accessible, as javac reports it.
   const qualifier = site.unqualified ? undefined : toInternalClassName(ctx, uncaptured ?? "void");
   const denied = (m: MethodOverload) => accessError(ctx, m.owner, m.access, m.isStatic, { from: site.from ?? ctx.className, via: m.owner, qualifier });
-  const all = members.filter(m => wantStatic === undefined || m.isStatic === wantStatic);
+  const all = members.filter(m => (wantStatic === undefined || m.isStatic === wantStatic) && (site.importedInto === undefined || importable(m.owner, m.access, site.importedInto)));
   const overloads = all.filter(m => !denied(m));
   const chosen = chooseMethod(ctx, method, overloads, args, receiver, typeArgs);
   if (chosen || overloads.length === all.length) return chosen;
@@ -3362,7 +3392,7 @@ function declaredMethods(ctx: CompileContext, owner: string, name?: string): Met
         isPrivate: !!m.isPrivate,
         access: accessOf(m, isInterface),
         isFinal: m.isFinal,
-        isAbstract: !!m.isAbstract,
+        isAbstract: m.implementation === "abstract",
         isInterface,
         isVarargs: !!m.isVarargs,
         decl: m,
@@ -3947,7 +3977,7 @@ function inferType(ctx: CompileContext, expr: Expr, target?: Type): Type {
     case "call": return invocationOf(ctx, resolveCall(ctx, expr).method, target, expr).resultType;
     case "fieldAccess": {
       if (expr.field === "length" && !staticClassRefOf(ctx, expr.object) && arrayView(inferType(ctx, expr.object))) return "int";
-      return resolveFieldAccessTarget(ctx, expr.object, expr.field).valueType;
+      return resolveFieldAccessTarget(ctx, expr).valueType;
     }
     case "cast": return expr.type;
     case "instanceof": return "boolean";
@@ -4167,9 +4197,9 @@ function emitValue(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, ex
       compileFieldAccess(ctx, emitter, expr);
       break;
     case "cast": {
-      // A lambda or method reference takes the cast's type as its target; any other operand is standalone (JLS 15.16).
-      if (isFunctionalArg(expr.expr)) {
-        compileExpr(ctx, emitter, expr.expr, expr.type);
+      const functional = contextTarget(ctx, expr, expr.expr, expectedType, {});
+      if (functional !== undefined) {
+        compileExpr(ctx, emitter, expr.expr, functional);
         break;
       }
       const srcType = inferType(ctx, expr.expr);
@@ -4224,6 +4254,10 @@ function emitValue(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, ex
       return compileSwitch(ctx, emitter, expr.selector, expr.cases, undefined, expectedType ?? inferType(ctx, expr), expectedType === undefined);
     case "lambda": {
       if (!expectedType) throw new Error("Lambda expression requires target type context");
+      const typed = typedLambdaTargets.get(expr);
+      if (typed && !identicalTypes(typed, expectedType)) {
+        throw new Error(`internal error: a lambda typed for ${typeText(typed)} is compiled for ${typeText(expectedType)}`);
+      }
       const { sig, fn } = functionalSigForType(ctx, expectedType);
       // A lambda cannot implement a generic method (JLS 15.27.3).
       if (fn.sam.typeParams?.length) throw new Error(`invalid functional descriptor for lambda expression: method ${fn.sam.name} is generic`);
@@ -4286,7 +4320,7 @@ function constructorExtras(ctx: CompileContext, cls: string): { outer?: string; 
     return outer ? { outer, captures: [] } : { captures: [] };
   }
   const qualifier = qualifiedBodies.has(decl) ? constructorExtras(ctx, decl.superClass).outer : undefined;
-  return { ...(decl.outer && !decl.isStatic ? { outer: decl.outer } : {}), ...qualifier ? { qualifier } : {}, captures: capturesOf.get(decl) ?? [] };
+  return { ...(decl.hasEnclosingInstance ? { outer: decl.outer! } : {}), ...qualifier ? { qualifier } : {}, captures: capturesOf.get(decl) ?? [] };
 }
 
 function constructorDescriptor(ctx: CompileContext, cls: string, params: Type[]): string {
@@ -4584,6 +4618,8 @@ function compileMethodRef(ctx: CompileContext, emitter: BytecodeEmitter, expr: E
   let call: Expr;
   const captures: LocalSym[] = [];
   if (form === "new") {
+    // The variables the class captures, which the lambda passes on to it.
+    captures.push(...capturesOf.get(expr) ?? []);
     call = isArrayType(type)
       ? { kind: "newArray", type, dims: [args[0]] }
       : { kind: "newExpr", className: classTypeOf(type)!.className, args, ...(classTypeOf(type)!.typeArgs ? { typeArgs: [] } : {}) };
@@ -4890,18 +4926,19 @@ function resolveCallIn(ctx: CompileContext, expr: Expr & { kind: "call" }): Call
       const method = resolve(cls, thisTypeOf(ctx, cls));
       if (method.isStatic) return { kind: "static", owner: cls, method };
       if (cls === ctx.className && ctx.ownerIsStatic) throw staticContext();
+      if (cls !== ctx.className) enclosingInstancePath(ctx, cls, `method '${expr.method}'`);
       return { kind: "virtual", owner: cls, method, receiver: cls === ctx.className ? { kind: "this" } : { kind: "this", qualifier: cls } };
     }
-    // The methods all the imports of one kind name are the candidates together (JLS 6.4.1, 15.12.2.1).
-    const single = ctx.staticImports.filter(i => i.name === expr.method);
-    for (const imports of [single, ctx.staticImports.filter(i => i.name === undefined)]) {
-      const owners = [...new Set(imports.map(i => i.owner))].filter(o => memberMethods(ctx, o, expr.method).some(m => m.isStatic));
-      if (owners.length === 0) continue;
-      const method = resolveMethodCandidate(ctx, owners, expr.method, expr.args, true, undefined, expr.typeArgs);
-      if (!method) throw cannotResolveMethod(ctx, owners[0], expr.method, expr.args);
-      return { kind: "static", owner: qualifyingType(ctx, owners, expr.method, method), method };
-    }
-    throw cannotResolveMethod(ctx, ctx.className, expr.method, expr.args);
+    // The methods all the imports of one kind import are the candidates together (JLS 6.4.1, 15.12.2.1), as the binder
+    // found them (importedMethodsOf): those of the single-static-imports shadow the others, as javac takes them.
+    // A call the compiler makes names a method of a class around it, never one only an import brings in.
+    const imported = importedMethodsOf.get(expr) ?? { single: [], onDemand: [] };
+    const owners = imported.single.length > 0 ? imported.single : imported.onDemand;
+    if (owners.length === 0) throw cannotResolveMethod(ctx, ctx.className, expr.method, expr.args);
+    // Every class of the unit is in its package, which is all importability asks of the unit.
+    const method = resolveMethodCandidate(ctx, owners, expr.method, expr.args, true, undefined, expr.typeArgs, { importedInto: ctx.className });
+    if (!method) throw cannotResolveMethod(ctx, owners[0], expr.method, expr.args);
+    return { kind: "static", owner: qualifyingType(ctx, owners, expr.method, method), method };
   }
   if (object.kind === "super") {
     if (ctx.ownerIsStatic) throw noCurrentInstance(ctx, "variable super", "super");
@@ -4917,7 +4954,7 @@ function resolveCallIn(ctx: CompileContext, expr: Expr & { kind: "call" }): Call
     return { kind: "static", owner: typeName, method };
   }
   const type = inferType(ctx, object);
-  if (!isRefType(type) || type === "null") throw new Error(`${typeToDescriptor(type)} cannot be dereferenced`);
+  if (!isRefType(type) || type === "null") throw notDereferenced(type, `method ${expr.method}`);
   const array = arrayView(type);
   if (array && expr.method === "clone" && expr.args.length === 0) {
     // An array's clone is public and returns the array's type (JLS 10.7); a type variable's, whose bound is an
@@ -4975,7 +5012,7 @@ function compileFieldAccess(ctx: CompileContext, emitter: BytecodeEmitter, expr:
     emitter.emit(0xbe); // arraylength
     return;
   }
-  emitFieldRead(ctx, emitter, resolveFieldAccessTarget(ctx, expr.object, expr.field));
+  emitFieldRead(ctx, emitter, resolveFieldAccessTarget(ctx, expr));
 }
 
 /** Run `fn`, freeing the locals it allocates when it returns: they are out of scope after it (JLS 6.3). */
@@ -5094,8 +5131,9 @@ function functionalSigForType(ctx: CompileContext, t: Type): { ifaceName: string
 }
 
 /** Direct superclass of `cls`: from the source being compiled, else from loaded class files. */
-function superClassOf(classSupers: Map<string, string>, cls: string): string | undefined {
-  return classSupers.get(cls) ?? getKnownClassInfo(cls)?.superClass;
+function superClassOf(ctx: CompileContext, cls: string): string | undefined {
+  const decl = ctx.classDecls.get(cls);
+  return decl ? decl.superClass : getKnownClassInfo(cls)?.superClass;
 }
 
 
@@ -5150,7 +5188,7 @@ function enumConstantsOf(ctx: CompileContext, type: Type): string[] | undefined 
   if (decl) return decl.kind === "enum" ? decl.fields.filter(f => f.isEnumConstant).map(f => f.name) : undefined;
   const info = getKnownClassInfo(cls);
   if (info?.superClass !== "java/lang/Enum") return undefined;
-  return Object.keys(info.fields).filter(name => info.fields[name].isEnumConstant);
+  return [...info.fields].filter(([, f]) => f.isEnumConstant).map(([name]) => name);
 }
 
 /** The type a case constant must be assignable to for a switch on `selectorType` (JLS 14.11.1). */
@@ -5905,20 +5943,21 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
       const catchGuards: Guard[] = [];
       for (const c of stmt.catches) {
         const handlerPc = emitter.startTarget(tryGuard.ranges.length > 0);
-        for (const t of c.types) {
+        const types = c.types.map(t => t.className);
+        for (const t of types) {
           const catchType = ctx.cp.addClass(t);
           for (const r of tryGuard.ranges) exceptionTable.push({ ...r, handlerPc, catchType });
         }
         const catchGuard = new Guard(emitter.pc);
         catchGuards.push(catchGuard);
         exit.guards = [catchGuard];
-        for (const t of c.types) {
+        for (const t of types) {
           if (isCheckedException(ctx, t) && !isClassSupertype(ctx, t, "java/lang/Exception") && ![...tryThrown].some(ex => isClassSupertype(ctx, t, ex) || isClassSupertype(ctx, ex, t))) {
             throw new Error(`exception ${t.replace(/\//g, ".")} is never thrown in body of corresponding try statement`);
           }
         }
         withScopedLocals(ctx, () => {
-          const type = catchParameterType(ctx, c.types);
+          const type = catchParameterType(ctx, types);
           emitter.emitAstore(declareLocal(ctx, symOf.get(c)!, type).slot);
           for (const s of c.body) compileStmt(ctx, emitter, s);
         });
@@ -6074,10 +6113,10 @@ function checkResource(ctx: CompileContext, decl: VarDecl, type: Type): void {
   }
   const ref = resourceReferences.has(decl) ? decl.init! : undefined;
   if (!ref || symOf.has(ref)) return;
-  const field = ref.kind === "ident" ? resolveName(ctx, ref.name, ref) : ref.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, ref.object, ref.field) : undefined;
+  const field = ref.kind === "ident" ? resolveName(ctx, ref.name, ref) : ref.kind === "fieldAccess" ? resolveFieldAccessTarget(ctx, ref) : undefined;
   if (!field || "slot" in field) return;
   const declared = ctx.classDecls.get(field.field.owner)?.fields.find(f => f.name === field.name);
-  if (!(declared ? declared.isFinal : getKnownClassInfo(field.field.owner)?.fields[field.name]?.isFinal)) {
+  if (!(declared ? declared.isFinal : getKnownClassInfo(field.field.owner)?.fields.get(field.name)?.isFinal)) {
     throw new Error(`Field ${field.name} used as a try-with-resources resource must be final`);
   }
 }
@@ -6164,7 +6203,7 @@ function counted(items: number[][]): number[] {
 function classFlags(decl: ClassDecl, nested: boolean): number {
   const access = decl.access === "public" ? 0x0001 : decl.access === "protected" ? 0x0004 : decl.access === "private" ? 0x0002 : 0;
   let flags = nested ? access : (access & 0x0005 ? 0x0001 : 0);
-  if (nested && decl.isStatic && decl.outer && !decl.isLocal && decl.simpleName !== "") flags |= 0x0008;
+  if (nested && decl.isStatic) flags |= 0x0008;
   if (decl.kind === "interface" || decl.kind === "annotation") {
     flags |= 0x0600 | (decl.kind === "annotation" ? 0x2000 : 0); // ACC_INTERFACE | ACC_ABSTRACT, ACC_ANNOTATION
   } else {
@@ -6172,7 +6211,7 @@ function classFlags(decl: ClassDecl, nested: boolean): number {
     if (decl.kind === "enum") flags |= 0x4000;
     if (isFinalDecl(decl)) flags |= 0x0010;
     // An enum with abstract methods is abstract; its constants have class bodies (JLS 8.9).
-    if (decl.isAbstract || decl.kind === "enum" && decl.methods.some(m => m.isAbstract)) flags |= 0x0400;
+    if (decl.isAbstract || decl.kind === "enum" && decl.methods.some(m => m.implementation === "abstract")) flags |= 0x0400;
   }
   return flags;
 }
@@ -6180,7 +6219,7 @@ function classFlags(decl: ClassDecl, nested: boolean): number {
 /** What every class of a compilation shares. */
 interface UnitClasses {
   decls: ClassDecl[];
-  byName: Map<string, ClassDecl>;
+  byName: ReadonlyMap<string, ClassDecl>;
   /** The method whose body declares a local or anonymous class; null for an initializer (JVMS 4.7.7). */
   enclosingMethods: Map<ClassDecl, MethodDecl | null>;
   accessors: Map<string, Accessor[]>;
@@ -6204,34 +6243,114 @@ function enclosingMethods(decls: ClassDecl[]): Map<ClassDecl, MethodDecl | null>
 }
 
 /**
- * Bind the bodies of the anonymous classes of qualified class instance
- * creations `o.new C() {...}`, which extend the member class C of the type of
- * `o` (JLS 15.9.1, bindCreatedBody): the code of each class that creates
- * one is typed as it is compiled, and what it compiles to is not kept, as
- * javac attributes a class before its flow is analyzed and its code is
- * generated. A body bound declares classes that may have such bodies of
- * their own. A class with none is not typed here.
+ * The target type typeCreations gave each lambda expression it typed: code
+ * generation gives it the same (contextTarget), which it checks, so that
+ * the two do not come to differ unseen.
  */
-function bindCreatedBodies(decls: ClassDecl[]): void {
-  while (unboundBodies.size > 0) {
-    const creators = new Set(unboundBodies.values());
-    const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls), accessors: new Map() };
-    for (const decl of decls) if (creators.has(decl)) generateClassFile(decl, unit);
-    for (const [body, creator] of unboundBodies) {
-      // Every expression of a class is typed as it is compiled, so its code reaches every body it creates.
-      if (creators.has(creator)) throw new Error(`the anonymous class ${body.name} was not reached`);
+const typedLambdaTargets = new WeakMap<Expr, Type>();
+
+/**
+ * Type the code of class `decl` on the way to `targets` (JLS 15.9.1): its
+ * qualified class instance creations `o.new C()` not bound yet
+ * (pendingCreations), as typing `o` finds the member class C of its type
+ * and binds the body of an anonymous class that extends it
+ * (bindCreatedBody); and the declarations of the classes in its code whose
+ * code is typed next, so that the lambda parameters their code uses have
+ * the types their lambdas give them (JLS 15.27.3). Each expression on the
+ * way is typed with the target type code generation gives it
+ * (contextTarget), as javac attributes a class before it generates its
+ * code; nothing else is typed, and nothing is generated.
+ */
+function typeCreations(decl: ClassDecl, unit: CompilationUnitState, declared: ReadonlySet<ClassDecl>): void {
+  const isTarget = (n: Node) => n.kind === "newExpr" && pendingCreations.get(n) === decl
+    || n.kind === "localClass" && declared.has(n.decl) || n.kind === "newExpr" && !!n.body && declared.has(n.body);
+  const onPath = new Set<Node>();
+  const stack: Node[] = [];
+  const mark = (n: Node): void => {
+    stack.push(n);
+    if (isTarget(n)) for (const a of stack) onPath.add(a);
+    for (const c of childrenOf(n)) mark(c);
+    stack.pop();
+  };
+  const visit = (ctx: CompileContext, n: Node, target: Type | undefined, where: BodyPlace): void => {
+    switch (n.kind) {
+      case "lambda": {
+        // A lambda has the type of its target, as code generation compiles it, and none without one.
+        if (target === undefined) throw new Error("Lambda expression requires target type context");
+        typedLambdaTargets.set(n, target);
+        const { fn } = functionalSigForType(ctx, target);
+        const lctx = lambdaBodyContext(ctx, n, fn.params);
+        const inner: BodyPlace = { result: fn.returnType };
+        if (n.bodyExpr) visit(lctx, n.bodyExpr, fn.returnType === "void" ? undefined : fn.returnType, inner);
+        else for (const st of n.bodyStmts ?? []) if (onPath.has(st)) visit(lctx, st, undefined, inner);
+        return;
+      }
+      case "newExpr": if (n.outer && pendingCreations.get(n) === decl) newExprType(ctx, n); break;
+      case "switchExpr": where = { ...where, yields: { result: target ?? inferType(ctx, n), standalone: target === undefined } }; break;
     }
+    for (const child of childrenOf(n)) if (onPath.has(child)) visit(ctx, child, contextTarget(ctx, n, child, target, where), where);
+  };
+  const classCtx = classContext(decl, unit);
+  const body = (ctx: CompileContext, nodes: Node[], where: BodyPlace) => {
+    for (const n of nodes) mark(n);
+    for (const n of nodes) if (onPath.has(n)) visit(ctx, n, undefined, where);
+  };
+  for (const m of decl.methods) body(methodContext(classCtx, m, new Map(), m.isStatic ? 0 : 1), m.body, { result: m.returnType });
+  for (const isStatic of [true, false]) {
+    const init: MethodDecl = isStatic ? CLASS_INIT : { name: "<init>", returnType: "void", params: [], body: [], isStatic: false };
+    // A variable initializer is assigned to its field (JLS 8.3.2).
+    const nodes = decl.initializers.flatMap((d): Node[] => d.isStatic !== isStatic ? [] : "body" in d ? d.body
+      : d.initializer ? [{ kind: "varDecl", name: d.name, type: d.type, init: d.initializer }] : []);
+    body(methodContext(classCtx, init, new Map(), isStatic ? 0 : 1), nodes, {});
   }
+}
+
+/**
+ * Bind every qualified class instance creation of the unit before any code
+ * is generated (typeCreations), then end binding (closeBinding): the class
+ * a creation creates decides the variables the code that has it captures,
+ * and a body it binds declares classes and uses variables, which may have
+ * qualified creations of their own. The code of a class that has one is
+ * typed after the code of each class around it on the way to its
+ * declaration, outer classes first. The classes are the binder's, which
+ * binding a body adds to.
+ */
+function bindQualifiedCreations(bound: BoundUnit): void {
+  const unit: CompilationUnitState = {
+    cp: new ConstantPoolBuilder(), classDecls: bound.classes, lambdaCounter: { value: 0 }, generatedMethods: [], lambdaBootstraps: [], accessors: new Map(),
+  };
+  while (pendingCreations.size > 0) {
+    const before = new Set(pendingCreations.keys());
+    // Of each class to type, the classes declared in its code, whose code is typed after it.
+    const declared = new Map<ClassDecl, Set<ClassDecl>>();
+    for (const creator of new Set(pendingCreations.values())) {
+      declared.set(creator, declared.get(creator) ?? new Set());
+      for (let c = creator; c.outer; ) {
+        const outer = bound.classes.get(c.outer)!;
+        const inner = declared.get(outer) ?? new Set();
+        declared.set(outer, inner);
+        if (c.isLocal || c.simpleName === "") inner.add(c);
+        c = outer;
+      }
+    }
+    for (const decl of bound.decls) {
+      const inner = declared.get(decl);
+      if (inner) typeCreations(decl, unit, inner);
+    }
+    if ([...before].every(e => pendingCreations.has(e))) break;
+  }
+  closeBinding();
 }
 
 /** Compile a compilation unit to the class files of its classes, outer classes first. */
 export function compileToClassFiles(source: string, implicitClassName?: string): { name: string; bytes: Uint8Array }[] {
   const tops = parseAll(lex(source), implicitClassName);
   lowerUnit(tops);
-  const decls = bindUnit(tops);
-  bindCreatedBodies(decls);
+  const bound = bindUnit(tops);
+  bindQualifiedCreations(bound);
+  const decls = [...bound.decls];
   checkFlow(decls);
-  const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls), accessors: new Map() };
+  const unit: UnitClasses = { decls, byName: bound.classes, enclosingMethods: enclosingMethods(decls), accessors: new Map() };
   // A class's methods may ask the classes enclosing it for accessors (see emitMemberInsn): every class's are compiled first.
   const finish = decls.map(decl => generateClassFile(decl, unit));
   return decls.map((decl, i) => ({ name: decl.name, bytes: finish[i]() }));
@@ -6260,9 +6379,8 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
   const cp = new ConstantPoolBuilder();
   const generatedMethods: MethodDecl[] = [];
   const lambdaBootstraps: LambdaBootstrap[] = [];
-  const classSupers = new Map(unit.decls.map(d => [d.name, d.superClass]));
   const ctx = classContext(decl, {
-    cp, allMethods: unit.decls.flatMap(d => d.methods), classSupers, classDecls: unit.byName,
+    cp, classDecls: unit.byName,
     lambdaCounter: { value: 0 }, generatedMethods, lambdaBootstraps, accessors: unit.accessors,
   });
   const thisClass = cp.addClass(decl.name);
@@ -6329,12 +6447,13 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
     const parameters = jvmParameters(ctx, decl.name, m.name, m.params);
     const returnType = m.name === "<init>" ? "void" : m.returnType;
     const descriptor = methodTypeDescriptor(parameters.map(p => p.type), returnType);
-    const isAbstract = !!m.isAbstract && m.name !== "<init>";
+    const isAbstract = m.implementation === "abstract";
     const flags = (m.name === "<clinit>" ? 0 : memberAccess(m)) | (m.isStatic ? 0x0008 : 0)
-      | (m.isFinal && !isAbstract ? 0x0010 : 0) | (m.isSynchronized && !isAbstract ? 0x0020 : 0)
+      | (m.isFinal ? 0x0010 : 0) | (m.isSynchronized ? 0x0020 : 0) | (m.implementation === "native" ? 0x0100 : 0)
       | (m.isVarargs ? 0x0080 : 0) | (isAbstract ? 0x0400 : 0) | (m.isSynthetic ? 0x1000 : 0);
     const attributes: number[][] = [];
-    if (!isAbstract) attributes.push(codeAttribute(descriptor, m.isStatic, compileMethod(ctx, m)));
+    // Only a method with a body has code (JVMS 4.7.3).
+    if (!m.implementation) attributes.push(codeAttribute(descriptor, m.isStatic, compileMethod(ctx, m)));
     if (m.throwsTypes?.length) attributes.push(attribute(cp, "Exceptions", counted(m.throwsTypes.map(t => u2(cp.addClass(t.className))))));
     if (!m.isSynthetic && m !== anonymous) {
       // The signature has the parameters of the method's type. What it is compared with is javac's erasure of the
@@ -6346,7 +6465,7 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
     }
     attributes.push(...methodParameters(m, parameters));
     method(flags, m.name, descriptor, attributes);
-    queue.push(...generatedMethods.splice(0).map(g => (ctx.allMethods.push(g), g)));
+    queue.push(...generatedMethods.splice(0));
   }
   for (const bridge of bridgeMethods(ctx, decl)) {
     const b = emitBridge(ctx, cp, bridge);

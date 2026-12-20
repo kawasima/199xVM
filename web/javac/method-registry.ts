@@ -12,24 +12,37 @@ export interface KnownClassInfo {
   isAbstract?: boolean;
   superClass?: string;
   interfaces: string[];
-  /** Field name → declared descriptor, static flag, access, generic signature, ConstantValue and ACC_ENUM. */
-  fields: Record<string, {
-    descriptor: string;
-    isStatic: boolean;
-    isPublic?: boolean;
-    isPrivate?: boolean;
-    isProtected?: boolean;
-    isFinal?: boolean;
-    signature?: string;
-    constant?: number | bigint | string;
-    isEnumConstant?: boolean;
-  }>;
+  /**
+   * Field name → declared descriptor, static flag, access, generic signature,
+   * ConstantValue and ACC_ENUM. A table keyed by names a Java source may
+   * write is a Map, which has no keys but those put in it: an object has
+   * those of Object.prototype too (`constructor`, `toString`, `__proto__`).
+   */
+  fields: Map<string, KnownField>;
   /** Class Signature attribute: type parameters and generic supertypes (JVMS 4.7.9.1). */
   signature?: string;
   /** A sealed class's PermittedSubclasses attribute (JVMS 4.7.31). */
   permittedSubclasses?: string[];
   /** For an inner member class, the class whose object encloses its objects (JLS 8.1.3), which its constructors take first. */
   outer?: string;
+  /** For a member class, the class that declares it (JLS 8.5). */
+  declaredIn?: string;
+  /** A local or anonymous class (JLS 14.3, 15.9.5), which no name of the source names. */
+  isLocal?: boolean;
+  /** The member classes the class declares, by simple name (JLS 8.5). */
+  memberTypes?: Map<string, string>;
+}
+
+export interface KnownField {
+  descriptor: string;
+  isStatic: boolean;
+  isPublic?: boolean;
+  isPrivate?: boolean;
+  isProtected?: boolean;
+  isFinal?: boolean;
+  signature?: string;
+  constant?: number | bigint | string;
+  isEnumConstant?: boolean;
 }
 
 export interface MethodSig {
@@ -119,12 +132,12 @@ export function setKnownClassOwners(owners: Iterable<string>): void {
   for (const owner of owners) ownerSet.add(owner);
 }
 
-/** Interface flag, supertypes and fields of classes from loaded bundles and JARs. */
-const knownClassInfo: Record<string, KnownClassInfo> = {};
+/** Interface flag, supertypes and fields of classes from loaded bundles and JARs, by binary name. */
+const knownClassInfo = new Map<string, KnownClassInfo>();
 
 /** Merge class information built by `buildClassInfo`. */
-export function setClassInfo(info: Record<string, KnownClassInfo>): void {
-  Object.assign(knownClassInfo, info);
+export function setClassInfo(info: ReadonlyMap<string, KnownClassInfo>): void {
+  for (const [cls, i] of info) knownClassInfo.set(cls, i);
   classesChanged++;
 }
 
@@ -161,7 +174,7 @@ export class KnownClassesCache<K extends object, V> {
 
 /** Return class information for a loaded class, or undefined if unknown. */
 export function getKnownClassInfo(cls: string): KnownClassInfo | undefined {
-  return knownClassInfo[cls];
+  return knownClassInfo.get(cls);
 }
 
 /**
@@ -170,7 +183,7 @@ export function getKnownClassInfo(cls: string): KnownClassInfo | undefined {
  * costs what the classes added take, not what was known before, so that a
  * compilation may see classes of its own for a while (test isolation).
  */
-export function addKnownClasses(reg: Record<string, MethodSig>, info: Record<string, KnownClassInfo>, ownerNames: Iterable<string>): () => void {
+export function addKnownClasses(reg: Record<string, MethodSig>, info: ReadonlyMap<string, KnownClassInfo>, ownerNames: Iterable<string>): () => void {
   const owners = [...ownerNames];
   const groups = new Map<string, { key: string; sig: MethodSig }[] | undefined>();
   const declared = new Map<string, Map<string, { name: string; sig: MethodSig }> | undefined>();
@@ -182,14 +195,14 @@ export function addKnownClasses(reg: Record<string, MethodSig>, info: Record<str
     const owner = key.slice(0, key.indexOf("."));
     if (!declared.has(owner)) declared.set(owner, ownerMethods.has(owner) ? new Map(ownerMethods.get(owner)) : undefined);
   }
-  for (const cls of Object.keys(info)) if (!classes.has(cls)) classes.set(cls, knownClassInfo[cls]);
+  for (const cls of info.keys()) if (!classes.has(cls)) classes.set(cls, knownClassInfo.get(cls));
   setKnownClassOwners(owners);
   setMethodRegistry(reg);
   setClassInfo(info);
   return () => {
     for (const [groupKey, group] of groups) group ? methodIndex.set(groupKey, group) : methodIndex.delete(groupKey);
     for (const [owner, methods] of declared) methods ? ownerMethods.set(owner, methods) : ownerMethods.delete(owner);
-    for (const [cls, before] of classes) before ? knownClassInfo[cls] = before : delete knownClassInfo[cls];
+    for (const [cls, before] of classes) before ? knownClassInfo.set(cls, before) : knownClassInfo.delete(cls);
     classesChanged++;
     for (const owner of named) ownerSet.delete(owner);
   };

@@ -113,7 +113,7 @@ function fieldConstant(ref: FieldRef): Typed | undefined {
     }
     return fieldConstants.get(decl) ?? undefined;
   }
-  const field = getKnownClassInfo(ref.owner)?.fields[ref.name];
+  const field = getKnownClassInfo(ref.owner)?.fields.get(ref.name);
   if (field?.constant === undefined) return undefined;
   const type = constantType(DESCRIPTOR_TYPES[field.descriptor]);
   if (!type) return undefined;
