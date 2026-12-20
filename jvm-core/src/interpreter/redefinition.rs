@@ -11,9 +11,14 @@
 //! Every other attribute may change: the Signature attributes, the
 //! annotations, MethodParameters, and InnerClasses, to which a new
 //! reference in a method body adds entries. The VM reads those from the
-//! current class file each time. A cache Java code keeps of them is valid
-//! only for the `classRedefinedCount` it was made at, which a
-//! redefinition increments, as HotSpot does.
+//! current class file each time. The generic types Java code resolved from
+//! the Signature attributes depend on the declarations of other classes
+//! too, so a redefinition of any class has them resolved again (see
+//! `Vm::begin_generic_generation`). A Field, Method, Constructor or
+//! RecordComponent got before a redefinition keeps the signature of the
+//! class file it was got from, as the JDK's does, and resolves it through
+//! the current declarations: one naming a type variable the redefinition
+//! renamed throws `TypeNotPresentException`.
 
 use crate::class_file::{Attribute, ClassFile, ConstantPool, RecordComponentInfo};
 

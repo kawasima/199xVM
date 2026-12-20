@@ -85,7 +85,7 @@ public final class Method extends Executable {
     @Override
     MethodRepository getGenericInfo() {
         var genericInfo = this.genericInfo;
-        if (genericInfo == null) {
+        if (genericInfo == null || !genericInfo.isCurrent()) {
             genericInfo = MethodRepository.make(getGenericSignature(), getFactory());
             this.genericInfo = genericInfo;
         }

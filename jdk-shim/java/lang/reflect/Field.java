@@ -83,7 +83,7 @@ class Field extends AccessibleObject implements Member {
     // Accessor for generic info repository
     private FieldRepository getGenericInfo() {
         var genericInfo = this.genericInfo;
-        if (genericInfo == null) {
+        if (genericInfo == null || !genericInfo.isCurrent()) {
             genericInfo = FieldRepository.make(getGenericSignature(), getFactory());
             this.genericInfo = genericInfo;
         }

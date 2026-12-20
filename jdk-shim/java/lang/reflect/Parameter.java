@@ -196,16 +196,11 @@ public final class Parameter implements AnnotatedElement {
      * type of the parameter represented by this object
      */
     public Type getParameterizedType() {
-        Type tmp = parameterTypeCache;
-        if (null == tmp) {
-            tmp = executable.getAllGenericParameterTypes()[index];
-            parameterTypeCache = tmp;
-        }
-
-        return tmp;
+        // Not cached, unlike the JDK's: it is resolved from the executable's
+        // generic information, which is made again in another generation
+        // (see AbstractRepository).
+        return executable.getAllGenericParameterTypes()[index];
     }
-
-    private transient volatile Type parameterTypeCache;
 
     /**
      * Returns a {@code Class} object that identifies the

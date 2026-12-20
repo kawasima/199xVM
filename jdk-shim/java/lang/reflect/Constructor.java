@@ -75,7 +75,7 @@ public final class Constructor<T> extends Executable {
     @Override
     ConstructorRepository getGenericInfo() {
         var genericInfo = this.genericInfo;
-        if (genericInfo == null) {
+        if (genericInfo == null || !genericInfo.isCurrent()) {
             genericInfo = ConstructorRepository.make(getSignature(), getFactory());
             this.genericInfo = genericInfo;
         }

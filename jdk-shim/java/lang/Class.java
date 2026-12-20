@@ -1133,24 +1133,9 @@ public final class Class<T> implements GenericDeclaration, Type {
     // Generic signature handling
     private native String getGenericSignature0();
 
-    // Incremented by the VM on each call to JVM TI RedefineClasses()
-    // that redefines this class or a superclass.
-    private transient volatile int classRedefinedCount;
-
-    // Generic info repository; lazily initialized. Unlike the JDK's, made
-    // again after a redefinition, which may change the Signature attribute
-    // it is made from, as ReflectionData is.
-    private transient volatile GenericInfo genericInfo;
-
-    private static final class GenericInfo {
-        final ClassRepository repository;
-        final int redefinedCount;
-
-        GenericInfo(ClassRepository repository, int redefinedCount) {
-            this.repository = repository;
-            this.redefinedCount = redefinedCount;
-        }
-    }
+    // Generic info repository; lazily initialized, and made again in
+    // another generation of generic information (see AbstractRepository).
+    private transient volatile ClassRepository genericInfo;
 
     // accessor for factory
     private GenericsFactory getFactory() {
@@ -1161,21 +1146,17 @@ public final class Class<T> implements GenericDeclaration, Type {
     // accessor for generic info repository;
     // generic info is lazily initialized
     private ClassRepository getGenericInfo() {
-        GenericInfo cached = this.genericInfo;
-        int classRedefinedCount = this.classRedefinedCount;
-        ClassRepository genericInfo;
-        if (cached != null && cached.redefinedCount == classRedefinedCount) {
-            genericInfo = cached.repository;
-        } else {
+        ClassRepository genericInfo = this.genericInfo;
+        if (genericInfo == null || !genericInfo.isCurrent()) {
             String signature = getGenericSignature0();
             if (signature == null) {
-                genericInfo = ClassRepository.NONE;
+                genericInfo = ClassRepository.none();
             } else {
                 genericInfo = ClassRepository.make(signature, getFactory());
             }
-            this.genericInfo = new GenericInfo(genericInfo, classRedefinedCount);
+            this.genericInfo = genericInfo;
         }
-        return (genericInfo != ClassRepository.NONE) ? genericInfo : null;
+        return (genericInfo != ClassRepository.none()) ? genericInfo : null;
     }
 
     public String getTypeName() {

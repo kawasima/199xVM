@@ -123,7 +123,7 @@ public final class RecordComponent implements AnnotatedElement {
     private FieldRepository getGenericInfo() {
         var genericInfo = this.genericInfo;
         // lazily initialize repository if necessary
-        if (genericInfo == null) {
+        if (genericInfo == null || !genericInfo.isCurrent()) {
             // create and cache generic info repository
             genericInfo = FieldRepository.make(getGenericSignature(), getFactory());
             this.genericInfo = genericInfo;

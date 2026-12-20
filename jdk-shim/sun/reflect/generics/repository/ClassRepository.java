@@ -40,7 +40,22 @@ import sun.reflect.generics.parser.SignatureParser;
  */
 public class ClassRepository extends GenericDeclRepository<ClassSignature> {
 
-    public static final ClassRepository NONE = ClassRepository.make("Ljava/lang/Object;", null);
+    // What a class without a Signature attribute has. Unlike the JDK's
+    // NONE, made in each generation, as a redefinition may give the class one.
+    private static volatile ClassRepository none = ClassRepository.make("Ljava/lang/Object;", null);
+
+    /**
+     * The repository of a class without a Signature attribute, of the
+     * current generation.
+     * @return the repository of a class without a Signature attribute
+     */
+    public static ClassRepository none() {
+        ClassRepository none = ClassRepository.none;
+        if (!none.isCurrent()) {
+            ClassRepository.none = none = ClassRepository.make("Ljava/lang/Object;", null);
+        }
+        return none;
+    }
 
     /** The generic superclass info.  Lazily initialized. */
     private volatile Type superclass;

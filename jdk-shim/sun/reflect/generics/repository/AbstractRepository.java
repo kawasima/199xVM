@@ -44,6 +44,24 @@ public abstract class AbstractRepository<T extends Tree> {
 
     private final T tree; // the AST for the generic type info
 
+    // The generation of generic information, which the VM increments on
+    // each redefinition of a class. Not in the JDK, whose repositories are
+    // never made again: a redefinition may change a Signature attribute,
+    // and the types a repository resolves depend on the declarations of
+    // other classes too, such as an enclosing class's type parameters.
+    private static volatile int generation;
+
+    // The generation this repository was made in.
+    private final int madeIn = generation;
+
+    /**
+     * Whether this repository was made in the current generation: what it
+     * resolves still agrees with the declarations it was resolved through.
+     * A cache of one keeps it only while it is current.
+     * @return whether this repository was made in the current generation
+     */
+    public boolean isCurrent() { return madeIn == generation; }
+
     //accessors
     private GenericsFactory getFactory() { return factory;}
 

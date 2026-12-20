@@ -1192,28 +1192,29 @@ impl Vm {
         }
         self.classes_by_id.insert(class_id, LazyClass::Ready(Rc::new(class_file)));
         if redefined {
-            self.count_redefinition(class_id);
+            self.begin_generic_generation();
         }
         Ok(())
     }
 
-    /// Increment `Class.classRedefinedCount` of `class_id` and of its
-    /// subclasses (HotSpot `VM_RedefineClasses::increment_class_counter`):
-    /// what Java code caches of a class it made at another count, such as
-    /// its generic information, it makes again. A class without a mirror
-    /// yet has cached nothing.
-    fn count_redefinition(&mut self, class_id: ClassId) {
-        let mirrors: Vec<(ClassId, JRef)> = self.class_pool.iter().map(|(&id, mirror)| (id, Rc::clone(mirror))).collect();
-        for (id, mirror) in mirrors {
-            let is_class = self.class_record(id).is_some_and(|r| r.kind == ClassKind::Class);
-            if is_class && self.is_subtype_of(id, class_id) {
-                let mut mirror = mirror.borrow_mut();
-                let count = match mirror.fields.get("classRedefinedCount") {
-                    Some(JValue::Int(count)) => *count,
-                    _ => 0,
-                };
-                mirror.fields.insert("classRedefinedCount".to_owned(), JValue::Int(count.wrapping_add(1)));
-            }
+    /// Begin another generation of generic information
+    /// (`AbstractRepository.generation`): the generic types Java code
+    /// resolved through the declarations of the classes before a
+    /// redefinition, which may change their Signature attributes, it
+    /// resolves again. Any class's may depend on the redefined one, through
+    /// a type variable of an enclosing class or method, or a type argument
+    /// checked against a class's type parameters, so it is all of them. No
+    /// generic information was made before the class is initialized.
+    fn begin_generic_generation(&mut self) {
+        let Some(repository) = self.class_id_for_initiating(LoaderId::BOOTSTRAP, "sun/reflect/generics/repository/AbstractRepository") else {
+            return;
+        };
+        if self.is_initialized(repository) {
+            let generation = match self.static_field(repository, "generation") {
+                Some(JValue::Int(generation)) => *generation,
+                _ => 0,
+            };
+            self.set_static_field(repository, "generation", JValue::Int(generation.wrapping_add(1)));
         }
     }
 
