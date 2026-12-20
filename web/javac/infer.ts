@@ -10,7 +10,7 @@
 // formulas about types below.
 // ============================================================================
 
-import type { ClassType, Type, TypeArg, TypeParam } from "./ast.js";
+import type { ClassType, Type, TypeArg, TypeParam, Wildcard } from "./ast.js";
 import { asSuper, boxed, classTypeOf, identicalTypes, isWildcard, refreshTypeVars, substitute, typeVariable } from "./generics.js";
 import type { Bindings } from "./generics.js";
 import {
@@ -34,8 +34,6 @@ export interface InferenceEnv extends TypeEnv {
    * it so (JLS 5.1.9).
    */
   compatible(t: Type, s: Type): boolean | "unchecked";
-  /** Whether the compiler knows class `cls`; a type of a class it does not know is let through, as conversions do. */
-  isKnown(cls: string): boolean;
 }
 
 /** A bound `s = t` or `s <: t`, one side an inference variable (JLS 18.1.3). */
@@ -43,6 +41,8 @@ interface Bound {
   kind: "=" | "<:";
   s: Type;
   t: Type;
+  /** A bound of a capture variable's own; see BoundSet.captureOf. */
+  own?: boolean;
 }
 
 const RUNTIME_EXCEPTION: ClassType = { className: "java/lang/RuntimeException" };
@@ -65,11 +65,20 @@ export class BoundSet {
   private byVar = new Map<TypeParam, Bound[]>();
   private keys = new Set<string>();
   private readonly throwsVars = new Set<TypeParam>();
+  /** Variables that stand for the capture of a wildcard; see captureOf. */
+  private captured = new Set<TypeParam>();
+  /** Whether bounds being added are a capture variable's own: those capture conversion gives it, or its instantiation. */
+  private own = false;
   private steps = 0;
   /** The set holds the bound false: no instantiation satisfies it. */
   failed = false;
-  /** An unchecked conversion made an argument compatible (JLS 18.2.2, 18.5.2). */
-  unchecked = false;
+  /**
+   * How many reductions in this set held only by an unchecked conversion
+   * (JLS 5.1.9): of a raw type to a parameterization of it, which javac also
+   * lets subtyping between proper types take in incorporation. A set lifted
+   * into another brings none: they are its own invocation's.
+   */
+  uncheckedConversions = 0;
 
   constructor(readonly env: InferenceEnv) {}
 
@@ -81,8 +90,9 @@ export class BoundSet {
     c.bounds = [...this.bounds];
     for (const [v, bs] of this.byVar) c.byVar.set(v, [...bs]);
     c.keys = new Set(this.keys);
+    c.captured = new Set(this.captured);
     c.failed = this.failed;
-    c.unchecked = this.unchecked;
+    c.uncheckedConversions = this.uncheckedConversions;
     c.steps = this.steps;
     return c;
   }
@@ -91,7 +101,7 @@ export class BoundSet {
   merge(other: BoundSet): void {
     for (const v of other.vars) this.vars.add(v);
     for (const v of other.throwsVars) this.throwsVars.add(v);
-    this.unchecked ||= other.unchecked;
+    for (const v of other.captured) this.captured.add(v);
     if (other.failed) this.fail();
     for (const b of other.bounds) this.addBound(b);
   }
@@ -120,30 +130,35 @@ export class BoundSet {
   }
 
   /**
-   * `t`, a parameterized type that mentions inference variables, with fresh
-   * inference variables for its wildcard type arguments, bounded as capture
-   * conversion bounds the type variables it makes (JLS 5.1.10): by the type
-   * parameter's bound, and the wildcard's. This stands for the bound
-   * `G<β1, ..., βn> = capture(G<A1, ..., An>)` (JLS 18.3.2) as javac
-   * implements it, letting a β be equal to another variable.
+   * `G<β1, ..., βn>` for parameterized type `t`, `G<A1, ..., An>`: the
+   * capture of `t` with a fresh variable for each wildcard, bounded as
+   * capture conversion bounds its type variable (JLS 5.1.10), by its type
+   * parameter's declared bound and the wildcard's. This is how javac takes
+   * the capture of a nested invocation's return type, in place of JLS
+   * 18.1.3's capture bound: such a variable keeps only these bounds, and a
+   * bound incorporation would add to it is dropped, but one with another
+   * variable, which that variable keeps (javac's UndetVar.addBound). It is
+   * instantiated once the variables its bounds mention are, as the glb of
+   * its upper bounds, where javac makes a fresh captured type of its bounds;
+   * the two have given the same verdicts on every program tried.
    */
-  captureVars(t: ClassType): ClassType {
+  captureOf(t: ClassType): ClassType {
     const args = t.typeArgs ?? [];
     const params = this.env.genericClass(this.env.resolve(t.className))?.typeParams;
     if (!params || params.length !== args.length) return t;
     const fresh = args.map(a => isWildcard(a) ? { name: `capture#${++freshVars}`, bounds: [] as Type[] } as TypeParam : undefined);
-    for (const v of fresh) if (v) this.vars.add(v);
     const theta: Bindings = new Map(params.map((p, i) => [p, fresh[i] ? typeVariable(fresh[i]!) : args[i]]));
+    for (const v of fresh) if (v) { this.vars.add(v); this.captured.add(v); }
+    this.own = true;
     fresh.forEach((v, i) => {
       if (!v) return;
-      const a = args[i];
-      const beta = typeVariable(v);
-      const uppers = params[i].bounds.map(b => substitute(b, theta));
-      if (isWildcard(a) && a.wildcard === "extends" && a.bound) uppers.push(a.bound);
-      for (const u of uppers) this.subtype(beta, u);
-      if (!uppers.some(u => this.isProper(u))) this.subtype(beta, OBJECT);
-      if (isWildcard(a) && a.wildcard === "super" && a.bound) this.subtype(a.bound, beta);
+      const w = args[i] as Wildcard;
+      for (const b of params[i].bounds) this.subtype(typeVariable(v), substitute(b, theta));
+      if (w.wildcard === "extends") this.subtype(typeVariable(v), w.bound!);
+      else if (w.wildcard === "super") this.subtype(w.bound!, typeVariable(v));
+      else if (!params[i].bounds.length) this.subtype(typeVariable(v), OBJECT);
     });
+    this.own = false;
     return { className: t.className, typeArgs: args.map((a, i) => fresh[i] ? typeVariable(fresh[i]!) : a) };
   }
 
@@ -190,25 +205,29 @@ export class BoundSet {
     if (this.failed) return false;
     if (this.isProper(s) && this.isProper(t)) {
       const r = this.env.compatible(t, s);
-      if (r === "unchecked") this.unchecked = true;
-      return r ? true : this.fail();
+      if (r === "unchecked") this.uncheckedConversions++;
+      return !!r || this.fail();
     }
     if (isPrimitive(s)) return this.compatible(boxed(s), t);
     if (isPrimitive(t)) return this.equal(s, boxed(t));
-    // An unchecked conversion from a raw type (JLS 5.1.9).
     if (!this.varOf(s) && isUncheckedConvertible(this.env, t, s)) {
-      this.unchecked = true;
+      this.uncheckedConversions++;
       return true;
     }
     return this.subtype(s, t);
   }
 
-  /** ‹S <: T› (JLS 18.2.3). */
+  /** ‹S <: T› (JLS 18.2.3); a raw type also to a parameterization of it, by an unchecked conversion, as javac takes it. */
   subtype(s: Type, t: Type): boolean {
     if (this.failed || !this.step()) return false;
     s = norm(s);
     t = norm(t);
-    if (this.isProper(s) && this.isProper(t)) return isSubtype(this.env, t, s) || this.lenient(s, t) || this.fail();
+    if (this.isProper(s) && this.isProper(t)) {
+      if (isSubtype(this.env, t, s) || this.lenient(s, t)) return true;
+      if (!isUncheckedConvertible(this.env, t, s)) return this.fail();
+      this.uncheckedConversions++;
+      return true;
+    }
     if (s === "null") return true;
     if (t === "null") return this.fail();
     if (this.varOf(s) || this.varOf(t)) return this.addBound({ kind: "<:", s, t });
@@ -231,7 +250,11 @@ export class BoundSet {
     const view = asSuper(this.env, this.isProper(sc) ? capture(this.env, sc) as ClassType : sc, t.className);
     if (!view) return this.lenient(s, t) || this.fail();
     if (!t.typeArgs?.length) return true;
-    if (!view.typeArgs || view.typeArgs.length !== t.typeArgs.length) return this.fail();
+    if (!view.typeArgs?.length) {
+      this.uncheckedConversions++;
+      return true;
+    }
+    if (view.typeArgs.length !== t.typeArgs.length) return this.fail();
     return t.typeArgs.every((a, i) => this.contained(view.typeArgs![i], a));
   }
 
@@ -300,6 +323,7 @@ export class BoundSet {
     if (this.failed) return false;
     if (b.kind === "=" && identicalTypes(b.s, b.t)) return true;
     if (b.kind === "<:" && identicalTypes(b.s, b.t)) return true;
+    if (this.captured.size && !this.own && this.dropped(b)) return true;
     const key = `${b.kind}${typeKey(b.s)}|${typeKey(b.t)}`;
     if (this.keys.has(key)) return true;
     this.keys.add(key);
@@ -307,13 +331,14 @@ export class BoundSet {
     const others = new Set<Bound>();
     const params = typeParamsIn(b);
     for (const v of params) for (const c of this.on(v)) others.add(c);
+    if (this.own) b.own = true;
     this.bounds.push(b);
     for (const v of params) {
       const list = this.byVar.get(v);
       if (list) list.push(b); else this.byVar.set(v, [b]);
     }
     for (const c of others) {
-      if (!this.implied(b, c) || !this.implied(c, b)) return false;
+      if ((!this.captured.size || this.meet(b, c)) && (!this.implied(b, c) || !this.implied(c, b))) return false;
     }
     return !this.failed;
   }
@@ -370,6 +395,26 @@ export class BoundSet {
     return true;
   }
 
+  /**
+   * Whether bounds `b` and `c` imply something together: they share a
+   * variable that is not a capture variable, or a capture variable that one
+   * of them instantiates. Its other bounds imply nothing through it, as javac
+   * takes it; see captureOf.
+   */
+  private meet(b: Bound, c: Bound): boolean {
+    const instantiates = (d: Bound, v: TypeParam) => d.kind === "=" && this.sides(d).some(([w, other]) => w === v && this.isProper(other));
+    return [...typeParamsIn(b)].some(v => mentionsVar(c, v) && (!this.captured.has(v) || instantiates(b, v) || instantiates(c, v)));
+  }
+
+  /** Whether `b` is a bound a capture variable does not take: one with no other variable on the other side; see captureOf. */
+  private dropped(b: Bound): boolean {
+    return this.sidesOf(b).some(([v, , other]) => {
+      if (!this.captured.has(v)) return false;
+      const w = this.varOf(other);
+      return !w || this.captured.has(w);
+    });
+  }
+
   /** The variable sides of an equality bound, each with the other side. */
   private sides(b: Bound): [TypeParam, Type][] {
     const out: [TypeParam, Type][] = [];
@@ -423,13 +468,21 @@ export class BoundSet {
     return out;
   }
 
-  /** The variables `alpha` depends on the resolution of, directly (JLS 18.4). */
+  /**
+   * The variables `alpha` depends on the resolution of, directly (JLS 18.4):
+   * those a bound on it mentions on the other side. A bound of a capture
+   * variable's own is its alone, and any other bound with one is the other
+   * variable's alone, as javac keeps them; see captureOf.
+   */
   private dependencies(alpha: TypeParam): Set<TypeParam> {
     const out = new Set<TypeParam>();
+    const captured = this.captured.has(alpha);
     for (const b of this.on(alpha)) {
       for (const [v, , other] of this.sidesOf(b)) {
         if (v !== alpha) continue;
-        for (const w of this.varsIn(other)) if (w !== alpha) out.add(w);
+        for (const w of this.varsIn(other)) {
+          if (w !== alpha && !(captured ? !b.own : b.own && this.captured.has(w))) out.add(w);
+        }
       }
     }
     return out;
@@ -491,35 +544,77 @@ export class BoundSet {
   }
 
   private instantiate(vs: TypeParam[]): boolean {
-    const first = this.copy();
-    const candidates = vs.map(v => this.candidate(v));
-    vs.forEach((v, i) => first.equal(typeVariable(v), candidates[i]));
-    if (!first.failed) return this.adopt(first);
-    // Fresh type variables Y with the variables' bounds (JLS 18.4).
-    const second = this.copy();
+    const first = this.byCandidates(vs);
+    return first ? this.adopt(first) : this.fresh(vs);
+  }
+
+  /** Instantiate `vs` as fresh type variables Y with their bounds, well-formed (JLS 18.4). */
+  private fresh(vs: TypeParam[]): boolean {
     const ys = vs.map(v => ({ name: v.name.replace(/#\d+$/, ""), bounds: [] as Type[], synthetic: true } as TypeParam));
     const theta: Bindings = new Map(vs.map((v, i) => [v, typeVariable(ys[i])]));
     for (const v of this.vars) {
       const inst = this.instantiation(v);
       if (inst !== undefined && !theta.has(v)) theta.set(v, inst);
     }
-    vs.forEach((v, i) => {
+    for (let i = 0; i < vs.length; i++) {
+      const v = vs[i];
       const { lower } = this.properBounds(v);
       if (lower.length) ys[i].lower = lub(this.env, lower);
-      const uppers = this.on(v).filter(b => b.kind === "<:" && this.varOf(b.s) === v).map(b => substitute(b.t, theta));
-      ys[i].bounds = glbList(this.env, uppers.length ? uppers : [OBJECT]);
-    });
-    for (const y of ys) y.bounds = y.bounds.map(refreshTypeVars);
-    for (const y of ys) {
-      const upper = glb(this.env, y.bounds);
-      if (y.lower !== undefined && !isSubtype(this.env, upper, y.lower)) return this.fail();
+      // An upper bound that mentions a variable whose resolution waits on this one's is checked when it is incorporated.
+      const uppers = this.on(v).filter(b => b.kind === "<:" && this.varOf(b.s) === v).map(b => substitute(b.t, theta)).filter(u => this.isProper(u));
+      ys[i].bounds = uppers.length ? uppers.map(refreshTypeVars) : [OBJECT];
     }
-    for (let i = 0; i < vs.length; i++) if (!second.equal(typeVariable(vs[i]), typeVariable(ys[i]))) return this.fail();
+    // The bounds are their glb, and well-formed, once every Y has its bounds, which may mention the others.
+    const glbs = ys.map(y => glbList(this.env, y.bounds));
+    if (glbs.some(g => !g)) return this.fail();
+    ys.forEach((y, i) => { y.bounds = glbs[i]!; });
+    for (const y of ys) {
+      if (y.lower !== undefined && !isSubtype(this.env, glb(this.env, y.bounds)!, y.lower)) return this.fail();
+    }
+    const second = this.copy();
+    for (let i = 0; i < vs.length; i++) if (!second.instantiateAs(vs[i], typeVariable(ys[i]))) return this.fail();
     return second.failed ? this.fail() : this.adopt(second);
   }
 
-  /** The candidate instantiation of `alpha` from its proper bounds (JLS 18.4). */
-  private candidate(alpha: TypeParam): Type {
+  /**
+   * The first attempt of resolution (JLS 18.4): each variable instantiated as
+   * the candidate its proper bounds give. Variables that depend on each other
+   * go a step at a time, as javac takes them: those with proper lower bounds
+   * first, then the rest; the bounds each step implies are there for the next.
+   * At once, a variable could get only the candidate of its own upper bounds
+   * where another's instantiation would give it a lower bound. A variable of
+   * a capture goes with the rest, by its upper bounds; see captureOf.
+   */
+  private byCandidates(vs: TypeParam[]): BoundSet | undefined {
+    const first = this.copy();
+    for (let rest = vs; rest.length;) {
+      const lowered = rest.filter(v => !first.captured.has(v) && first.properBounds(v).lower.length);
+      // The candidates of a step all come from the bounds before it.
+      const step = lowered.length ? lowered : rest;
+      const candidates = step.map(v => first.candidate(v));
+      if (!step.every((v, i) => candidates[i] !== undefined && first.instantiateAs(v, candidates[i]!))) return undefined;
+      const next = rest.filter(v => first.instantiation(v) === undefined);
+      if (next.length === rest.length) return undefined;
+      rest = next;
+    }
+    return first;
+  }
+
+  /** Add the bound α = `t`, which a capture variable takes too. */
+  private instantiateAs(alpha: TypeParam, t: Type): boolean {
+    this.own = this.captured.has(alpha);
+    const ok = this.equal(typeVariable(alpha), t);
+    this.own = false;
+    return ok;
+  }
+
+  /** The candidate instantiation of `alpha` from its proper bounds (JLS 18.4); none where they meet in no type. */
+  private candidate(alpha: TypeParam): Type | undefined {
+    if (this.captured.has(alpha)) {
+      // Its own bounds, with the instantiations of the variables they mention.
+      const upper = this.on(alpha).filter(b => b.kind === "<:" && this.varOf(b.s) === alpha).map(b => this.apply(b.t)).filter(u => this.isProper(u));
+      return glb(this.env, upper.length ? upper : [OBJECT]);
+    }
     const { lower, upper } = this.properBounds(alpha);
     if (lower.length) return lub(this.env, lower);
     if (this.throwsVars.has(alpha) && upper.every(u => isSubtype(this.env, u, RUNTIME_EXCEPTION))) return RUNTIME_EXCEPTION;
@@ -530,8 +625,9 @@ export class BoundSet {
     this.bounds = other.bounds;
     this.byVar = other.byVar;
     this.keys = other.keys;
+    this.captured = other.captured;
     this.steps = other.steps;
-    this.unchecked = other.unchecked;
+    this.uncheckedConversions = other.uncheckedConversions;
     this.failed = other.failed;
     return !this.failed;
   }

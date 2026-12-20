@@ -30,6 +30,9 @@ export interface TypeEnv extends GenericEnv {
   /** The classes and interfaces `cls` is a subclass of (JLS 8.1.4, 8.1.5): itself first, Object last. */
   supertypesOf(cls: string): string[];
   isInterface(cls: string): boolean;
+  isFinal(cls: string): boolean;
+  /** Whether the compiler knows class `cls`; one it does not know may be an interface, and is a subtype only of what it is written as. */
+  isKnown(cls: string): boolean;
 }
 
 export const OBJECT: ClassType = { className: "java/lang/Object" };
@@ -223,13 +226,17 @@ export function capture(env: TypeEnv, t: Type): Type {
     ? { name: `capture#${++captures} of ${wildcardText(a)}`, bounds: [] as Type[], synthetic: true } as TypeParam
     : undefined);
   const theta: Bindings = new Map(params.map((p, i) => [p, fresh[i] ? typeVariable(fresh[i]!) : c.typeArgs![i]]));
-  fresh.forEach((v, i) => {
-    if (!v) return;
-    const a = c.typeArgs![i] as Wildcard;
+  for (let i = 0; i < fresh.length; i++) {
+    const v = fresh[i];
+    if (!v) continue;
+    const a = c.typeArgs[i] as Wildcard;
     const declared = params[i].bounds.map(b => substitute(b, theta));
-    v.bounds = a.wildcard === "extends" && a.bound ? glbList(env, [a.bound, ...declared]) : declared;
+    const bounds = a.wildcard === "extends" && a.bound ? glbList(env, [a.bound, ...declared]) : declared;
+    // A type whose capture has no upper bound is not well-formed (JLS 4.5), an error where it is written; it stays uncaptured.
+    if (!bounds) return t;
+    v.bounds = bounds;
     if (a.wildcard === "super" && a.bound) v.lower = a.bound;
-  });
+  }
   for (const v of fresh) if (v) v.bounds = v.bounds.map(refreshTypeVars);
   return { className: c.className, typeArgs: c.typeArgs.map((a, i) => fresh[i] ? typeVariable(fresh[i]!) : a) };
 }
@@ -241,9 +248,11 @@ export function capture(env: TypeEnv, t: Type): Type {
 /**
  * The types of `glb(types)`, an intersection's types: each type once, none a
  * supertype of another, the class or type variable before the interfaces
- * (JLS 4.9). Object goes with any other type.
+ * (JLS 4.9). Object goes with any other type. None when the intersection is
+ * not well-formed: of the classes they are subtypes of, none is a subclass
+ * of all the others (JLS 4.9, 5.1.10).
  */
-export function glbList(env: TypeEnv, types: Type[]): Type[] {
+export function glbList(env: TypeEnv, types: Type[]): Type[] | undefined {
   const flat = types.map(norm).flatMap(t => classTypeOf(t)?.bounds ?? [t]);
   const out: Type[] = [];
   for (const t of flat) {
@@ -251,13 +260,31 @@ export function glbList(env: TypeEnv, types: Type[]): Type[] {
     for (let i = out.length - 1; i >= 0; i--) if (isSubtype(env, out[i], t)) out.splice(i, 1);
     out.push(t);
   }
+  if (out.length === 0) return [OBJECT];
+  const classes = out.map(t => classBound(env, t));
+  if (!classes.some(c => classes.every(d => isSubtype(env, d, c)))) return undefined;
   const isIface = (t: Type) => { const c = classTypeOf(t); return !!c && !c.typeVar && env.isInterface(c.className); };
-  return out.length ? [...out.filter(t => !isIface(t)), ...out.filter(isIface)] : [OBJECT];
+  return [...out.filter(t => !isIface(t)), ...out.filter(isIface)];
 }
 
-/** `glb(types)`, the intersection of `types`, or the one type left when the others are its supertypes (JLS 5.1.10). */
-export function glb(env: TypeEnv, types: Type[]): Type {
-  return intersection(glbList(env, types));
+/**
+ * The class `t` stands as in an intersection (JLS 4.9): the erasure of a
+ * class or array type; Object for an interface, and for a class this
+ * compiler does not know, which may be one. A type variable stands as
+ * itself, as javac's glb counts it a class, where JLS 4.9 would take the
+ * class of its bound.
+ */
+function classBound(env: TypeEnv, t: Type): Type {
+  if (isArray(t)) return erasure(t);
+  const c = classTypeOf(t);
+  if (!c || c.typeVar) return t;
+  return env.isInterface(c.className) || !env.isKnown(c.className) ? OBJECT : { className: c.className };
+}
+
+/** `glb(types)`, the intersection of `types`, or the one type left when the others are its supertypes (JLS 5.1.10); none when no type is a subtype of all of them. */
+export function glb(env: TypeEnv, types: Type[]): Type | undefined {
+  const list = glbList(env, types);
+  return list && intersection(list);
 }
 
 function intersection(types: Type[]): Type {
@@ -339,8 +366,9 @@ function lcta(env: TypeEnv, a: TypeArg, b: TypeArg, again: boolean, pairs: Set<s
   const superB = isWildcard(b) && b.wildcard === "super";
   if (superA || superB) {
     // lcta(U, ? super V) and lcta(? super U, ? super V) are ? super glb(U, V); with an upper-bounded wildcard, ?.
-    if ((isWildcard(a) && !superA) || (isWildcard(b) && !superB) || !la || !lb) return ANY;
-    return { wildcard: "super", bound: glb(env, [la, lb]) };
+    // Where no type is below both lower bounds, only `?` contains them both.
+    const l = (isWildcard(a) && !superA) || (isWildcard(b) && !superB) || !la || !lb ? undefined : glb(env, [la, lb]);
+    return l === undefined ? ANY : { wildcard: "super", bound: l };
   }
   if (again) return ANY;
   const u = lubOf(env, [upperOf(a), upperOf(b)], pairs);
@@ -364,7 +392,8 @@ export function upward(env: TypeEnv, t: Type, restricted: (p: TypeParam) => bool
     if (seen.has(c.typeVar)) return OBJECT;
     return upward(env, boundOf(c.typeVar), restricted, new Set(seen).add(c.typeVar));
   }
-  if (c.bounds) return glb(env, c.bounds.map(b => upward(env, b, restricted, seen)));
+  // Each type's projection is a supertype of it, so where they meet in no type their intersection's supertype Object stands.
+  if (c.bounds) return glb(env, c.bounds.map(b => upward(env, b, restricted, seen))) ?? OBJECT;
   const params = env.genericClass(env.resolve(c.className))?.typeParams ?? [];
   return {
     className: c.className,
@@ -422,36 +451,98 @@ export function upwardSynthetic(env: TypeEnv, t: Type): Type {
 }
 
 // ----------------------------------------------------------------------------
-// Provably distinct parameterizations (JLS 4.5, 5.1.6.1)
+// Casts between classes (JLS 5.5.1) and provably distinct parameterizations (JLS 4.5, 5.1.6.1)
 // ----------------------------------------------------------------------------
 
-/** The upper bound of a type variable or wildcard type argument, as capture would give it. */
-function upperOfArg(a: TypeArg): Type {
-  if (isWildcard(a)) return a.wildcard === "extends" && a.bound ? a.bound : OBJECT;
-  const c = classTypeOf(a);
-  return c?.typeVar ? boundOf(c.typeVar) : a;
+/**
+ * Whether a cast between classes or interfaces `s` and `t` may succeed (JLS
+ * 5.5.1): one is a subclass of the other, both are interfaces, or one is an
+ * interface and the other a class that is not final, which a subclass of it
+ * may implement. A class this compiler does not know may be either.
+ */
+export function classesCastable(env: TypeEnv, s: string, t: string): boolean {
+  if (!env.isKnown(s) || !env.isKnown(t)) return true;
+  if (env.supertypesOf(s).includes(t) || env.supertypesOf(t).includes(s)) return true;
+  const [si, ti] = [env.isInterface(s), env.isInterface(t)];
+  return si && ti || (ti ? !env.isFinal(s) : si && !env.isFinal(t));
 }
 
-/** Type arguments `a` and `b` are provably distinct (JLS 4.5). */
-export function provablyDistinct(env: TypeEnv, a: TypeArg, b: TypeArg): boolean {
-  const isVar = (x: TypeArg) => isWildcard(x) || !!classTypeOf(x)?.typeVar;
-  if (!isVar(a) && !isVar(b)) return !identicalTypes(a, b);
-  const [s, t] = [erasure(upperOfArg(a)), erasure(upperOfArg(b))];
-  return !isSubtype(env, s, t) && !isSubtype(env, t, s);
+/** Whether some type may be a subtype of both reference types `s` and `t`, as far as their erasures tell: a cast between them may succeed. */
+function mayMeet(env: TypeEnv, s: Type, t: Type): boolean {
+  const [sc, tc] = [classTypeOf(s), classTypeOf(t)];
+  if (sc && (sc.typeVar || sc.bounds)) return memberTypes(sc).every(b => mayMeet(env, b, t));
+  if (tc && (tc.typeVar || tc.bounds)) return memberTypes(tc).every(b => mayMeet(env, s, b));
+  if (isArray(s) && isArray(t)) return isPrimitive(s.array) || isPrimitive(t.array) ? s.array === t.array : mayMeet(env, s.array, t.array);
+  if (isArray(s) || isArray(t)) return ARRAY_SUPERTYPES.includes((isArray(s) ? tc : sc)?.className ?? "");
+  return !!sc && !!tc && classesCastable(env, sc.className, tc.className);
+}
+
+/**
+ * The types a type argument stands for (JLS 4.5.1): a type only itself; a
+ * wildcard or a type variable those between its lower bound, if it has one,
+ * and its upper bound.
+ */
+function rangeOf(a: TypeArg): { exact: boolean; lower?: Type; upper: Type } {
+  if (isWildcard(a)) {
+    if (a.wildcard === "super") return { exact: false, lower: a.bound, upper: OBJECT };
+    return { exact: false, upper: a.wildcard === "extends" && a.bound ? a.bound : OBJECT };
+  }
+  const c = classTypeOf(a);
+  if (c?.typeVar) return { exact: false, lower: c.typeVar.lower, upper: boundOf(c.typeVar) };
+  return { exact: true, lower: a as Type, upper: a as Type };
+}
+
+/**
+ * Type arguments `a` and `b` are provably distinct (JLS 4.5): no type can be
+ * both. Two types are distinct unless they are the same; otherwise one's
+ * lower bound must be able to lie below the other's upper bound, and two
+ * upper bounds must have a type below both. JLS 4.5 asks instead that
+ * neither erased upper bound be a subtype of the other, which would part two
+ * interfaces a class can implement both of; this follows javac, which asks
+ * whether a cast between them may succeed. Without `lowerBounds` a type
+ * variable's lower bound, as capture gives one, is not looked at.
+ */
+export function provablyDistinct(env: TypeEnv, a: TypeArg, b: TypeArg, lowerBounds = true): boolean {
+  const [x, y] = [rangeOf(a), rangeOf(b)];
+  if (x.exact && y.exact) return !identicalTypes(a, b);
+  if (!lowerBounds) [x.lower, y.lower] = [isTypeVar(a) ? undefined : x.lower, isTypeVar(b) ? undefined : y.lower];
+  if (x.lower !== undefined && !mayBeBelow(env, x.lower, y.upper)) return true;
+  if (y.lower !== undefined && !mayBeBelow(env, y.lower, x.upper)) return true;
+  return !x.exact && !y.exact && !mayMeet(env, x.upper, y.upper);
+}
+
+function isTypeVar(a: TypeArg): boolean {
+  return !isWildcard(a) && !!classTypeOf(a)?.typeVar;
+}
+
+/**
+ * Whether `lower` may be a subtype of `upper` (JLS 4.5): a type variable
+ * stands for a type that is not known, so it may be any type below its bound,
+ * and the other any type a cast from it may give.
+ */
+function mayBeBelow(env: TypeEnv, lower: Type, upper: Type): boolean {
+  if (classTypeOf(lower)?.typeVar) return mayMeet(env, lower, upper);
+  let u = upper;
+  for (let c = classTypeOf(u); c?.typeVar; c = classTypeOf(u)) u = boundOf(c.typeVar);
+  return isSubtype(env, u, lower);
 }
 
 /**
  * Whether a parameterization of a generic class that is a supertype of `s` and
  * one that is a supertype of `t` are provably distinct, so that no cast from
- * one to the other is allowed (JLS 5.1.6.1).
+ * one to the other is allowed (JLS 5.1.6.1). Where neither class is a
+ * subclass of the other, javac compares their common supertypes as the
+ * captured types give them, taking a captured type variable by its upper
+ * bound alone; between subclasses it compares them with wildcards again.
  */
 export function hasDistinctParameterizations(env: TypeEnv, s: ClassType, t: ClassType): boolean {
-  const ts = new Set(env.supertypesOf(t.className));
-  for (const g of env.supertypesOf(s.className)) {
-    if (!ts.has(g) || !env.genericClass(g)?.typeParams.length) continue;
+  const [ss, ts] = [env.supertypesOf(s.className), env.supertypesOf(t.className)];
+  const related = ss.includes(t.className) || ts.includes(s.className);
+  for (const g of ss) {
+    if (!ts.includes(g) || !env.genericClass(g)?.typeParams.length) continue;
     const [x, y] = [asSuper(env, s, g), asSuper(env, t, g)];
     if (!x?.typeArgs?.length || !y?.typeArgs?.length || x.typeArgs.length !== y.typeArgs.length) continue;
-    if (x.typeArgs.some((a, i) => provablyDistinct(env, a, y.typeArgs![i]))) return true;
+    if (x.typeArgs.some((a, i) => provablyDistinct(env, a, y.typeArgs![i], related))) return true;
   }
   return false;
 }
