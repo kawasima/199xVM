@@ -7,45 +7,33 @@
 // 3. Code generator produces valid .class bytes (magic number, version, structure)
 // 4. End-to-end: compile → parse back using class_file structure inspection
 
-import { test, describe } from "node:test";
+import { test, describe, before } from "node:test";
 import * as assert from "node:assert/strict";
-import { readFile, mkdtemp, mkdir, writeFile } from "node:fs/promises";
-import { execFileSync, spawnSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
+import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import initJvm, { run_static } from "../jvm-core/pkg/jvm_core.js";
-import { lex, parseAll, bindUnit, compile as compileSource, compileToClassFiles, TokenKind, parseClassMeta, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInfo, resetMethodRegistry } from "./javac.js";
+import { lex, parseAll, bindUnit, compile as compileSource, compileToClassFiles, TokenKind, parseClassMeta, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, disassemble, addKnownClasses } from "./javac.js";
 import type { KnownClassInfo, MethodSig } from "./javac/method-registry.js";
 
 // Pre-load shim method registry so compiler tests work without bundle.bin being
-// explicitly set up (mirrors index.html loadClassBundle).
-// Stored in module scope so reloadShimRegistry() can re-apply after resetMethodRegistry().
+// explicitly set up (mirrors index.html loadClassBundle). A test that needs
+// classes of its own adds them with addKnownClasses and takes them back.
 // Note: bundle.bin must exist before running tests — run `make shim` first.
 // If it is missing, all suites fail immediately with a clear message rather than
 // failing silently on individual "unknown method" errors later.
-let _shimRegistryCache: { reg: Record<string, MethodSig>; info: ReturnType<typeof buildClassInfo>; owners: string[] } | null = null;
 // Keep the raw bytes so ensureRuntimeReady() can reuse them for shimBundle without re-reading.
 let _shimBundleBytes: Uint8Array | null = null;
-
-function reloadShimRegistry(): void {
-  if (_shimRegistryCache) {
-    setKnownClassOwners(_shimRegistryCache.owners);
-    setMethodRegistry(_shimRegistryCache.reg);
-    setClassInfo(_shimRegistryCache.info);
-  }
-}
 
 {
   const shimPath = new URL("../jdk-shim/bundle.bin", import.meta.url);
   try {
     _shimBundleBytes = new Uint8Array(await readFile(shimPath));
     const metas = await parseJarMeta(_shimBundleBytes);
-    _shimRegistryCache = {
-      reg: buildMethodRegistry(metas),
-      info: buildClassInfo(metas),
-      owners: metas.map((meta) => meta.name),
-    };
-    reloadShimRegistry();
+    addKnownClasses(buildMethodRegistry(metas), buildClassInfo(metas), metas.map((meta) => meta.name));
   } catch (e: unknown) {
     throw new Error(
       `Failed to load jdk-shim/bundle.bin — run \`make shim\` before running tests.\n` +
@@ -185,14 +173,19 @@ function readClassName(bytes: Uint8Array): string {
   return "";
 }
 
-/** Parse a class file and return access flags and constant pool info */
+/**
+ * Read a class file as JVMS 4.1 lays it out, independently of the compiler's
+ * own reader: its access flags, constant pool, and every attribute at each
+ * place one may be (JVMS 4.7, table 4.7-C), the class, a field, a method and a
+ * record component, by where it is: `C` for the class, `C.f` for a field or a
+ * record component (`C.f` of kind "component"), and `C.m(D)R` for a method.
+ */
 function parseClassFile(bytes: Uint8Array) {
   const cpCount = u16(bytes, 8);
   let pos = 10;
   const utf8Strings: Map<number, string> = new Map();
   const classEntries: Map<number, number> = new Map();
   const decoder = new TextDecoder();
-
   for (let i = 1; i < cpCount; i++) {
     const tag = bytes[pos++];
     if (tag === 1) {
@@ -213,57 +206,49 @@ function parseClassFile(bytes: Uint8Array) {
     }
   }
 
+  const utf8 = (i: number) => utf8Strings.get(i) ?? "";
   const classAccessFlags = u16(bytes, pos);
-  pos += 2; // access_flags
-  pos += 2; // this_class
-  pos += 2; // super_class
-  const ifaceCount = u16(bytes, pos); pos += 2;
-  pos += ifaceCount * 2;
-
-  // fields
-  const fieldsCount = u16(bytes, pos); pos += 2;
+  const name = utf8(classEntries.get(u16(bytes, pos + 2)) ?? 0);
+  pos += 6; // access_flags, this_class, super_class
+  pos += 2 + u16(bytes, pos) * 2; // interfaces
+  const attributes: { kind: "class" | "field" | "method" | "component"; location: string; name: string; data: Uint8Array }[] = [];
+  /** The attributes at `pos`, of the place `location` of kind `kind`. */
+  const readAttributes = (kind: (typeof attributes)[number]["kind"], location: string) => {
+    const count = u16(bytes, pos); pos += 2;
+    for (let a = 0; a < count; a++) {
+      const attrName = utf8(u16(bytes, pos));
+      const length = u32(bytes, pos + 2);
+      attributes.push({ kind, location, name: attrName, data: bytes.subarray(pos + 6, pos + 6 + length) });
+      pos += 6 + length;
+    }
+  };
   const fieldFlags: Map<string, number> = new Map();
-  for (let i = 0; i < fieldsCount; i++) {
-    const af = u16(bytes, pos); pos += 2;
-    const nameIdx = u16(bytes, pos); pos += 2;
-    pos += 2; // descriptor
-    const attrCount = u16(bytes, pos); pos += 2;
-    for (let a = 0; a < attrCount; a++) {
-      pos += 2; // attr name
-      const attrLen = u32(bytes, pos); pos += 4;
-      pos += attrLen;
-    }
-    fieldFlags.set(utf8Strings.get(nameIdx) ?? "", af);
-  }
-
-  // methods
-  const methodsCount = u16(bytes, pos); pos += 2;
   const methodFlags: Map<string, number> = new Map();
-  for (let i = 0; i < methodsCount; i++) {
-    const af = u16(bytes, pos); pos += 2;
-    const nameIdx = u16(bytes, pos); pos += 2;
-    pos += 2; // descriptor
-    const attrCount = u16(bytes, pos); pos += 2;
-    for (let a = 0; a < attrCount; a++) {
-      pos += 2;
-      const attrLen = u32(bytes, pos); pos += 4;
-      pos += attrLen;
+  for (const [kind, flags] of [["field", fieldFlags], ["method", methodFlags]] as const) {
+    const count = u16(bytes, pos); pos += 2;
+    for (let i = 0; i < count; i++) {
+      const af = u16(bytes, pos), memberName = utf8(u16(bytes, pos + 2)), descriptor = utf8(u16(bytes, pos + 4));
+      pos += 6;
+      flags.set(memberName, af);
+      readAttributes(kind, kind === "field" ? `${name}.${memberName}` : `${name}.${memberName}${descriptor}`);
     }
-    methodFlags.set(utf8Strings.get(nameIdx) ?? "", af);
   }
-
-  // class attributes
-  const classAttrCount = u16(bytes, pos); pos += 2;
-  const classAttrs: Map<string, Uint8Array> = new Map();
-  for (let i = 0; i < classAttrCount; i++) {
-    const attrNameIdx = u16(bytes, pos); pos += 2;
-    const attrLen = u32(bytes, pos); pos += 4;
-    const attrName = utf8Strings.get(attrNameIdx) ?? "";
-    classAttrs.set(attrName, bytes.slice(pos, pos + attrLen));
-    pos += attrLen;
+  readAttributes("class", name);
+  // A record component has attributes of its own, in the Record attribute (JVMS 4.7.30).
+  const record = attributes.find(a => a.kind === "class" && a.name === "Record");
+  if (record) {
+    const end = pos;
+    pos = record.data.byteOffset - bytes.byteOffset;
+    const count = u16(bytes, pos); pos += 2;
+    for (let i = 0; i < count; i++) {
+      const componentName = utf8(u16(bytes, pos));
+      pos += 4; // name_index, descriptor_index
+      readAttributes("component", `${name}.${componentName}`);
+    }
+    pos = end;
   }
-
-  return { classAccessFlags, fieldFlags, methodFlags, classAttrs, utf8Strings, classEntries };
+  const classAttrs = new Map(attributes.filter(a => a.kind === "class").map(a => [a.name, a.data]));
+  return { name, classAccessFlags, fieldFlags, methodFlags, classAttrs, attributes, utf8Strings, classEntries };
 }
 
 let runtimeReady: Promise<void> | null = null;
@@ -312,18 +297,15 @@ async function runSnippet(source: string, className: string): Promise<string> {
  */
 async function withLibrary<T>(library: string[], fn: (files: Uint8Array[]) => T | Promise<T>): Promise<T> {
   const files: Uint8Array[] = [];
+  const restores: (() => void)[] = [];
   try {
     for (const unit of library) {
-      files.push(...compileToClassFiles(unit).map(c => c.bytes));
-      const metas = files.map(f => parseClassMeta(f));
-      setKnownClassOwners([..._shimRegistryCache!.owners, ...metas.map(m => m.name)]);
-      setMethodRegistry({ ..._shimRegistryCache!.reg, ...buildMethodRegistry(metas) });
-      setClassInfo({ ..._shimRegistryCache!.info, ...buildClassInfo(metas) });
+      const metas = compileToClassFiles(unit).map(c => (files.push(c.bytes), parseClassMeta(c.bytes)));
+      restores.push(addKnownClasses(buildMethodRegistry(metas), buildClassInfo(metas), metas.map(m => m.name)));
     }
     return await fn(files);
   } finally {
-    resetMethodRegistry();
-    reloadShimRegistry();
+    for (const restore of restores.reverse()) restore();
   }
 }
 
@@ -1596,8 +1578,7 @@ describe("Code generator", () => {
   });
 
   test("a type-import-on-demand does not import static methods (JLS 7.5.2)", () => {
-    setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInfo(RAOH_TEST_CLASS_INFO);
+    const restore = addKnownClasses(RAOH_TEST_REGISTRY, RAOH_TEST_CLASS_INFO, []);
     try {
       assert.throws(() => compile(`
         import net.unit8.raoh.ObjectDecoders.*;
@@ -1607,12 +1588,11 @@ describe("Code generator", () => {
           }
         }
       `), /Cannot find symbol: method Hello\.string\(\)/);
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 
   test("import static wildcard resolves same as import wildcard", () => {
-    setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInfo(RAOH_TEST_CLASS_INFO);
+    const restore = addKnownClasses(RAOH_TEST_REGISTRY, RAOH_TEST_CLASS_INFO, []);
     try {
       const bytes = compile(`
         import static net.unit8.raoh.ObjectDecoders.*;
@@ -1627,7 +1607,7 @@ describe("Code generator", () => {
       assert.ok(text.includes("ObjectDecoders"), "wildcard class in constant pool");
       // Must NOT contain 'staticnet' (the bug: static keyword prepended to class name)
       assert.ok(!text.includes("staticnet"), "no 'staticnet' corruption in constant pool");
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 
   test("unimported class does not fall back to java/lang/ package", () => {
@@ -4283,8 +4263,7 @@ public class CompactCtorTest {
   });
 
   test("RaohDomainMap compiles chain trim().toLowerCase().email().map() with invokevirtual", () => {
-    setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInfo(RAOH_TEST_CLASS_INFO);
+    const restore = addKnownClasses(RAOH_TEST_REGISTRY, RAOH_TEST_CLASS_INFO, []);
     try {
       const src = `import net.unit8.raoh.Result;
 import static net.unit8.raoh.ObjectDecoders.*;
@@ -4304,12 +4283,11 @@ public class RaohDomainMap {
       assert.ok(output.includes("invokevirtual") && output.includes("trim"), "trim must be invokevirtual");
       assert.ok(output.includes("toLowerCase"), "toLowerCase must appear in bytecode");
       assert.ok(output.includes("email"), "email must appear in bytecode");
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 
   test("decode uses the receiver's static type: invokevirtual on a class, invokeinterface on Decoder", () => {
-    setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInfo(RAOH_TEST_CLASS_INFO);
+    const restore = addKnownClasses(RAOH_TEST_REGISTRY, RAOH_TEST_CLASS_INFO, []);
     try {
       const bytes = compile(`import net.unit8.raoh.*;
 import static net.unit8.raoh.ObjectDecoders.*;
@@ -4328,7 +4306,7 @@ public class DecoderInvokeTest {
       // Decoder-typed variable the same call is an interface call.
       assert.match(output, /invokevirtual\s+#\d+ \/\/ net\.unit8\.raoh\.builtin\.StringDecoder\.decode/);
       assert.match(output, /invokeinterface\s+#\d+ \/\/ InterfaceMethod net\.unit8\.raoh\.Decoder\.decode/);
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 
   // -----------------------------------------------------------------------
@@ -4406,7 +4384,7 @@ public class DecoderInvokeTest {
       "pkg/a/Dup.foo()": { owner: "pkg/a/Dup", returnType: { className: "java/lang/String" }, paramTypes: [], isStatic: true },
       "pkg/b/Dup.foo()": { owner: "pkg/b/Dup", returnType: { className: "java/lang/String" }, paramTypes: [], isStatic: true },
     };
-    setMethodRegistry(ambigRegistry);
+    const restore = addKnownClasses(ambigRegistry, {}, []);
     try {
       assert.throws(() => compile(`
         import pkg.a.*;
@@ -4417,7 +4395,7 @@ public class DecoderInvokeTest {
           }
         }
       `), /Ambiguous class name/);
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 });
 
@@ -4733,6 +4711,8 @@ describe("Programs as javac 25 compiles them", () => {
     ["for introduces after", "public class T { public static String run() { Object o = 1; for (; !(o instanceof String s); ) o = \"x\" + o; return s; } }", "x1"],
     ["do while introduces after", "public class T { public static String run() { Object o = 1; do { o = \"y\" + o; } while (!(o instanceof String s)); return s; } }", "y1"],
     ["same pattern name twice", "public class T { static String m(Object o) { String r = \"\"; if (o instanceof String s) r += s; if (o instanceof String s) r += s.length(); return r; } public static String run() { return m(\"ab\"); } }", "ab2"],
+    ["guard binding is no variable a class captures", "public class T { String m(Object o) { return switch (o) { case Object x when x instanceof String s && s.length() > 1 -> s; default -> \"-\"; }; } public static String run() { return new T().m(\"abc\") + T.class.getDeclaredFields().length + T.class.getDeclaredConstructors()[0].getParameterCount(); } }", "abc00"],
+    ["guard binding captured after the guard", "public class T { static String m(Object o) { return switch (o) { case Object x when x instanceof String s -> ((java.util.function.Supplier<String>) () -> s + s).get(); default -> \"-\"; }; } public static String run() { return m(\"ab\") + m(1); } }", "abab-"],
     ["guard introduces binding", "public class T { static String m(Object o) { return switch (o) { case Object x when x instanceof String s && s.length() > 1 -> s; default -> \"-\"; }; } public static String run() { return m(\"abc\") + m(\"a\") + m(1); } }", "abc--"],
     ["pattern var yielded", "public class T { static String m(Object o, int k) { return switch (k) { case 1 -> { if (o instanceof String s) yield s; yield \"n\"; } default -> \"d\"; }; } public static String run() { return m(\"q\", 1) + m(2, 1) + m(\"q\", 2); } }", "qnd"],
     ["pattern scope ends after if", "public class T { static String m(Object o) { if (o instanceof String s) { } return s; } public static String run() { return m(\"a\"); } }", /Cannot find symbol: variable s/],
@@ -6594,6 +6574,17 @@ describe("Type variables of class file signatures in scope, and wildcard bounds 
     {"name":"p/N$M","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1}],"signature":"<V:Ljava/lang/Object;>Ljava/lang/Object;","outer":"p/N"},
     {"name":"p/N$M$Deep","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Function"],"fields":[{"name":"this$1","descriptor":"Lp/N$M;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N$M;)V","accessFlags":1},{"name":"apply","descriptor":"(Ljava/lang/Object;)Ljava/lang/Object;","accessFlags":1,"signature":"(TV;)TK;"}],"signature":"Ljava/lang/Object;Ljava/util/function/Function<TV;TK;>;","outer":"p/N$M"},
   ] as ReturnType<typeof parseClassMeta>[];
+  test("an inner class of a class file read while another class of its outer class's name was known reads its signatures again once that class is gone", () => {
+    const restore = addKnownClasses(buildMethodRegistry(metas), buildClassInfo(metas), metas.map(m => m.name));
+    try {
+      // While p.N declares X, not K, N.In's get() of type K does not parse.
+      const otherN = addKnownClasses({}, buildClassInfo([{ ...metas[0], signature: "<X:Ljava/lang/Object;>Ljava/lang/Object;" }]), []);
+      try {
+        compileSource(`import p.N; public class T { public static String run() { N<String> n = new N<>("ok"); Object o = n.new In().get(); return "" + o; } }`);
+      } finally { otherN(); }
+      compileSource(`import p.N; public class T { public static String run() { N<String> n = new N<>("ok"); String s = n.new In().get(); return s; } }`);
+    } finally { restore(); }
+  });
   // Each expected value is what javac 25 gives (it compiles each program against those class files); a RegExp marks a program it rejects.
   const signatures: [string, string, RegExp | undefined][] = [
     ["an inner class of a class file implements Supplier<K> of its outer class's K (JVMS 4.7.9.1)", "import p.N; import java.util.function.Supplier; public class T { public static String run() { N<String> n = new N<>(\"ok\"); Supplier<String> s = n.new In(); return s.get(); } }", undefined],
@@ -6608,13 +6599,11 @@ describe("Type variables of class file signatures in scope, and wildcard bounds 
   ];
   for (const [name, source, rejected] of signatures) {
     test(rejected ? `rejects: ${name}` : name, () => {
-      setKnownClassOwners([..._shimRegistryCache!.owners, ...metas.map(m => m.name)]);
-      setMethodRegistry({ ..._shimRegistryCache!.reg, ...buildMethodRegistry(metas) });
-      setClassInfo({ ..._shimRegistryCache!.info, ...buildClassInfo(metas) });
+      const restore = addKnownClasses(buildMethodRegistry(metas), buildClassInfo(metas), metas.map(m => m.name));
       try {
         if (rejected) assert.throws(() => compileSource(source), rejected);
         else compileSource(source);
-      } finally { resetMethodRegistry(); reloadShimRegistry(); }
+      } finally { restore(); }
     });
   }
   // Each expected value is what javac 25 and HotSpot give; a RegExp marks a program javac rejects.
@@ -6679,25 +6668,253 @@ describe("Anonymous classes of qualified class instance creations (JLS 15.9.1, 1
   }
 });
 
+describe("Signature attributes (JVMS 4.7.9)", () => {
+  test("a class and its members have the Signature and MethodParameters attributes javac 25 writes", () => {
+    const source = `import java.util.*;
+import java.util.function.*;
+public class S<T extends Comparable<T>, U extends T> implements Iterable<T> {
+  List<String> names; Map<String, List<? extends Number>> m; T[] arr; int plain; List<?>[] wild; Function<? super T, ? extends List<T>> fn;
+  S(List<T> init) {}
+  static <A, B extends A> B id(A a, B b) { return b; }
+  <X extends Exception> void boom(X x) throws X, java.io.IOException { throw x; }
+  <V extends Runnable & Comparable<V>> V both(V v) { return v; }
+  public Iterator<T> iterator() { return null; }
+  class In<Q> { Q q; In<Q> self; In(String s) {} }
+  private class PrivI { PrivI(T t) {} }
+  protected class ProtI { ProtI(T t) {} }
+  public class PubI { PubI(T t) {} }
+  private static class PrivS { PrivS(T2 t) {} static class T2 {} }
+  static class N { class NI<Q> {} }
+  S<T, U>.In<String> in; N.NI<String> ni;
+  enum E { A(List.of()); E(List<String> l) {} }
+  enum F { A; F() {} }
+  <W> void local(W w, int cap) { class L { L(String s) { System.out.println(cap); } } class L2 { L2(W w) {} } }
+  ArrayList<String> anon = new ArrayList<>() { };
+  record R<Z extends Comparable<? super Z>>(Z z, int i) {}
+  record C(List<String> s) { C {} }
+  enum G { A { }; }
+  S<T, U> self; Object qa = self.new In<String>("") { };
+  interface J<P> extends Function<P, P>, Runnable {}
+  abstract static class Base<E> { abstract E get(); }
+  static class Sub extends Base<String> { String get() { return ""; } }
+}`;
+    // Every Signature and MethodParameters attribute of the class files javac 25 writes for `source`, at each place
+    // one may be, as the Class-File API reads them. An enum constructor and the constructor of a class that captures
+    // variables have a Signature for the parameters they declare, even when erased.
+    const expected = [
+      ["S", "<T::Ljava/lang/Comparable<TT;>;U:TT;>Ljava/lang/Object;Ljava/lang/Iterable<TT;>;"],
+      ["S$1", "Ljava/util/ArrayList<Ljava/lang/String;>;"],
+      ["S$1.<init>(LS;)V", "MethodParameters _ final|mandated"],
+      ["S$1L.<init>(LS;Ljava/lang/String;I)V", "(Ljava/lang/String;)V"],
+      ["S$1L.<init>(LS;Ljava/lang/String;I)V", "MethodParameters _ final|mandated, _, _ final|synthetic"],
+      ["S$1L2.<init>(LS;Ljava/lang/Object;)V", "(TW;)V"],
+      ["S$1L2.<init>(LS;Ljava/lang/Object;)V", "MethodParameters _ final|mandated, _"],
+      ["S$2", "LS<TT;TU;>.In<Ljava/lang/String;>;"],
+      ["S$2.<init>(LS;LS;Ljava/lang/String;)V", "MethodParameters _ final|mandated, _, _"],
+      ["S$Base", "<E:Ljava/lang/Object;>Ljava/lang/Object;"],
+      ["S$Base.get()Ljava/lang/Object;", "()TE;"],
+      ["S$C.<init>(Ljava/util/List;)V", "(Ljava/util/List<Ljava/lang/String;>;)V"],
+      ["S$C.<init>(Ljava/util/List;)V", "MethodParameters s mandated"],
+      ["S$C.s", "Ljava/util/List<Ljava/lang/String;>;"],
+      ["S$C.s (component)", "Ljava/util/List<Ljava/lang/String;>;"],
+      ["S$C.s()Ljava/util/List;", "()Ljava/util/List<Ljava/lang/String;>;"],
+      ["S$E", "Ljava/lang/Enum<LS$E;>;"],
+      ["S$E.<init>(Ljava/lang/String;ILjava/util/List;)V", "(Ljava/util/List<Ljava/lang/String;>;)V"],
+      ["S$E.<init>(Ljava/lang/String;ILjava/util/List;)V", "MethodParameters _ synthetic, _ synthetic, _"],
+      ["S$E.valueOf(Ljava/lang/String;)LS$E;", "MethodParameters _ mandated"],
+      ["S$F", "Ljava/lang/Enum<LS$F;>;"],
+      ["S$F.<init>(Ljava/lang/String;I)V", "()V"],
+      ["S$F.<init>(Ljava/lang/String;I)V", "MethodParameters _ synthetic, _ synthetic"],
+      ["S$F.valueOf(Ljava/lang/String;)LS$F;", "MethodParameters _ mandated"],
+      ["S$G", "Ljava/lang/Enum<LS$G;>;"],
+      ["S$G$1.<init>(Ljava/lang/String;I)V", "MethodParameters _ synthetic, _ synthetic"],
+      ["S$G.<init>(Ljava/lang/String;I)V", "()V"],
+      ["S$G.<init>(Ljava/lang/String;I)V", "MethodParameters _ synthetic, _ synthetic"],
+      ["S$G.valueOf(Ljava/lang/String;)LS$G;", "MethodParameters _ mandated"],
+      ["S$In", "<Q:Ljava/lang/Object;>Ljava/lang/Object;"],
+      ["S$In.<init>(LS;Ljava/lang/String;)V", "MethodParameters _ final|mandated, _"],
+      ["S$In.q", "TQ;"],
+      ["S$In.self", "LS<TT;TU;>.In<TQ;>;"],
+      ["S$J", "<P:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/function/Function<TP;TP;>;Ljava/lang/Runnable;"],
+      ["S$N$NI", "<Q:Ljava/lang/Object;>Ljava/lang/Object;"],
+      ["S$N$NI.<init>(LS$N;)V", "MethodParameters _ final|mandated"],
+      ["S$PrivI.<init>(LS;Ljava/lang/Comparable;)V", "(TT;)V"],
+      ["S$PrivI.<init>(LS;Ljava/lang/Comparable;)V", "MethodParameters _ final|synthetic, _"],
+      ["S$ProtI.<init>(LS;Ljava/lang/Comparable;)V", "(TT;)V"],
+      ["S$ProtI.<init>(LS;Ljava/lang/Comparable;)V", "MethodParameters _ final|mandated, _"],
+      ["S$PubI.<init>(LS;Ljava/lang/Comparable;)V", "(TT;)V"],
+      ["S$PubI.<init>(LS;Ljava/lang/Comparable;)V", "MethodParameters _ final|mandated, _"],
+      ["S$R", "<Z::Ljava/lang/Comparable<-TZ;>;>Ljava/lang/Record;"],
+      ["S$R.<init>(Ljava/lang/Comparable;I)V", "(TZ;I)V"],
+      ["S$R.<init>(Ljava/lang/Comparable;I)V", "MethodParameters z, i"],
+      ["S$R.z", "TZ;"],
+      ["S$R.z (component)", "TZ;"],
+      ["S$R.z()Ljava/lang/Comparable;", "()TZ;"],
+      ["S$Sub", "LS$Base<Ljava/lang/String;>;"],
+      ["S.<init>(Ljava/util/List;)V", "(Ljava/util/List<TT;>;)V"],
+      ["S.anon", "Ljava/util/ArrayList<Ljava/lang/String;>;"],
+      ["S.arr", "[TT;"],
+      ["S.boom(Ljava/lang/Exception;)V", "<X:Ljava/lang/Exception;>(TX;)V^TX;^Ljava/io/IOException;"],
+      ["S.both(Ljava/lang/Runnable;)Ljava/lang/Runnable;", "<V::Ljava/lang/Runnable;:Ljava/lang/Comparable<TV;>;>(TV;)TV;"],
+      ["S.fn", "Ljava/util/function/Function<-TT;+Ljava/util/List<TT;>;>;"],
+      ["S.id(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", "<A:Ljava/lang/Object;B:TA;>(TA;TB;)TB;"],
+      ["S.in", "LS<TT;TU;>.In<Ljava/lang/String;>;"],
+      ["S.iterator()Ljava/util/Iterator;", "()Ljava/util/Iterator<TT;>;"],
+      ["S.local(Ljava/lang/Object;I)V", "<W:Ljava/lang/Object;>(TW;I)V"],
+      ["S.m", "Ljava/util/Map<Ljava/lang/String;Ljava/util/List<+Ljava/lang/Number;>;>;"],
+      ["S.names", "Ljava/util/List<Ljava/lang/String;>;"],
+      ["S.ni", "LS$N$NI<Ljava/lang/String;>;"],
+      ["S.self", "LS<TT;TU;>;"],
+      ["S.wild", "[Ljava/util/List<*>;"],
+    ];
+    const FLAGS: [number, string][] = [[0x0010, "final"], [0x1000, "synthetic"], [0x8000, "mandated"]];
+    const actual: string[][] = [];
+    for (const f of classFilesOf(compile(source))) {
+      const { attributes, utf8Strings } = parseClassFile(f);
+      for (const { kind, location, name, data } of attributes) {
+        const where = kind === "component" ? `${location} (component)` : location;
+        if (name === "Signature") actual.push([where, utf8Strings.get(u16(data, 0))!]);
+        if (name === "MethodParameters") {
+          const parameters = Array.from({ length: data[0] }, (_, i) => {
+            const nameIndex = u16(data, 1 + i * 4), flags = u16(data, 3 + i * 4);
+            const words = FLAGS.filter(([bit]) => flags & bit).map(([, word]) => word);
+            return (nameIndex ? utf8Strings.get(nameIndex)! : "_") + (words.length ? ` ${words.join("|")}` : "");
+          });
+          actual.push([where, `MethodParameters ${parameters.join(", ")}`]);
+        }
+      }
+    }
+    assert.deepEqual(actual.sort(), expected.sort());
+  });
+  test("another compilation reads the generic types of a class file the compiler writes", async () => {
+    const box = `package lib;
+import java.util.function.Function;
+public class Box<T> {
+  private final T value;
+  public Box(T value) { this.value = value; }
+  public T get() { return value; }
+  public <R> Box<R> map(Function<? super T, ? extends R> f) { return new Box<>(f.apply(value)); }
+  public class Ref { public T peek() { return value; } }
+}`;
+    const user = `import lib.Box;
+public class T { public static String run() { Box<String> b = new Box<>("a"); String s = b.map(x -> x + "b").get(); Box<String>.Ref r = b.new Ref(); return s + r.peek().length(); } }`;
+    assert.equal(await runWithLibrary([box], user, "T"), "ab1");
+  });
+  test("reflection reads the generic types of the Signature and MethodParameters attributes, as on HotSpot", async () => {
+    // What HotSpot prints for the class javac 25 compiles; VerifyClasses runs it on HotSpot too.
+    const source = `import java.lang.reflect.*;
+import java.util.*;
+import java.util.function.*;
+import java.io.Serializable;
+public class Refl {
+  static class Box<T extends Comparable<T>> implements Supplier<List<T>> {
+    List<String> names; Map<String, ? extends Number> m; T[] arr; T one;
+    Box(List<T> init) {}
+    public List<T> get() { return null; }
+    <R extends Runnable & Serializable> R both(R r, List<? super T> l) throws IllegalStateException { return r; }
+    <X extends Exception> void boom() throws X {}
+    class In { T t; In(T t) {} }
+  }
+  record Pair<L, R>(L left, List<R> rights) {}
+  enum E { A; E() {} }
+  public static String run() throws Exception {
+    StringBuilder sb = new StringBuilder();
+    Class<?> b = Box.class;
+    sb.append(Arrays.toString(b.getTypeParameters())).append('|');
+    sb.append(Arrays.toString(b.getTypeParameters()[0].getBounds())).append('|');
+    sb.append(b.getGenericSuperclass()).append('|');
+    sb.append(Arrays.toString(b.getGenericInterfaces())).append('|');
+    for (String f : new String[] {"names", "m", "arr", "one"}) sb.append(b.getDeclaredField(f).getGenericType()).append('|');
+    sb.append(b.getDeclaredField("names").toGenericString()).append('|');
+    Method both = null, boom = null, get = null;
+    for (Method x : b.getDeclaredMethods()) { if (x.getName().equals("both")) both = x; if (x.getName().equals("boom")) boom = x; if (x.getName().equals("get") && !x.isBridge()) get = x; }
+    sb.append(both.toGenericString()).append('|').append(both.toString()).append('|');
+    sb.append(boom.toGenericString()).append('|');
+    sb.append(get.getGenericReturnType()).append('|');
+    Constructor<?> c = b.getDeclaredConstructors()[0];
+    sb.append(c.toGenericString()).append('|').append(Arrays.toString(c.getGenericParameterTypes())).append('|');
+    sb.append(Box.In.class.getDeclaredField("t").getGenericType()).append('|');
+    Constructor<?> in = Box.In.class.getDeclaredConstructors()[0];
+    sb.append(Arrays.toString(in.getGenericParameterTypes())).append(' ').append(in.getParameters()[1].getParameterizedType()).append(' ').append(in.getParameters()[0].isImplicit()).append('|');
+    for (RecordComponent rc : Pair.class.getRecordComponents()) sb.append(rc.getGenericType()).append(' ').append(rc.getAccessor().getName()).append('|');
+    sb.append(Arrays.toString(E.class.getDeclaredConstructors()[0].getGenericParameterTypes())).append('|');
+    sb.append(Arrays.toString(E.class.getDeclaredConstructors()[0].getParameters())).append('|');
+    TypeVariable<?> tv = (TypeVariable<?>) b.getDeclaredField("one").getGenericType();
+    sb.append(tv.getGenericDeclaration() == b).append('|');
+    sb.append(both.equals(both) + "," + both.equals(get)).append('|');
+    ParameterizedType pt = (ParameterizedType) b.getDeclaredField("names").getGenericType();
+    sb.append(pt.getRawType() == List.class).append(pt.getActualTypeArguments()[0] == String.class);
+    return sb.toString();
+  }
+}`;
+    const expected = "[T]|[java.lang.Comparable<T>]|class java.lang.Object|[java.util.function.Supplier<java.util.List<T>>]|java.util.List<java.lang.String>|java.util.Map<java.lang.String, ? extends java.lang.Number>|T[]|T|java.util.List<java.lang.String> Refl$Box.names|<R extends java.lang.Runnable & java.io.Serializable> R Refl$Box.both(R,java.util.List<? super T>) throws java.lang.IllegalStateException|java.lang.Runnable Refl$Box.both(java.lang.Runnable,java.util.List) throws java.lang.IllegalStateException|<X extends java.lang.Exception> void Refl$Box.boom() throws X|java.util.List<T>|Refl$Box(java.util.List<T>)|[java.util.List<T>]|T|[T] T true|L left|java.util.List<R> rights|[]|[ java.lang.String arg0,  int arg1]|true|true,false|truetrue";
+    assert.equal(await runSnippet(source, "Refl"), expected);
+  });
+});
+
 describe("Class files", () => {
   // VerifyClasses.java uses the Class-File API, final since JDK 24.
-  const java = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", "java") : "java";
+  const bin = (tool: string) => process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", tool) : tool;
+  const java = bin("java");
   const javaVersion = Number(/version "(\d+)/.exec(spawnSync(java, ["-version"], { encoding: "utf8" }).stderr ?? "")?.[1] ?? 0);
 
-  test("classes compiled by the tests above have frames large enough and load through the HotSpot verifier", { skip: javaVersion < 24 && "needs JDK 24 or later" }, async () => {
-    const root = await mkdtemp(join(tmpdir(), "javac-verify-"));
-    const dirs: string[] = [];
-    for (const [i, files] of compilations.entries()) {
-      const dir = join(root, String(i));
-      await mkdir(dir);
-      for (const f of files) await writeFile(join(dir, readClassName(f).replaceAll("/", ".") + ".class"), f);
-      const run = runs.get(i);
-      if (run) await writeFile(join(dir, "run.expected"), `${run.className}\n${run.result}`);
-      dirs.push(dir);
+  const skip = javaVersion < 24 && "needs JDK 24 or later";
+  // VerifyClasses.java and VerifyClassesTest.java compiled once for their contents and the JDK, where the source
+  // launcher compiles them at each run; each compilation goes to a directory of its own, renamed into place.
+  const verifierClasses = (): string => {
+    const sources = ["VerifyClasses.java", "VerifyClassesTest.java"].map(f => new URL(`./${f}`, import.meta.url).pathname);
+    const hash = createHash("sha256").update(`${javaVersion}\n`);
+    for (const source of sources) hash.update(readFileSync(source));
+    const dir = join(tmpdir(), `199xvm-verify-${hash.digest("hex").slice(0, 16)}`);
+    if (!existsSync(dir)) {
+      const made = mkdtempSync(`${dir}-`);
+      execFileSync(bin("javac"), ["-d", made, ...sources]);
+      try { renameSync(made, dir); } catch { rmSync(made, { recursive: true, force: true }); }
     }
-    const report = execFileSync(java, [new URL("./VerifyClasses.java", import.meta.url).pathname, ...dirs], { encoding: "utf8" });
-    const failures = report.split("\n").filter(line => line.includes(" FAIL "));
-    assert.deepEqual(failures, []);
+    return dir;
+  };
+  // One JVM checks the class files of every compilation above, sent as VerifyClasses reads them, and runs VerifyClassesTest.
+  let report: string[] = [];
+  before(() => {
+    if (skip) return;
+    const parts: Buffer[] = [];
+    const int = (n: number) => { const b = Buffer.alloc(4); b.writeInt32BE(n); parts.push(b); };
+    const bytes = (b: Uint8Array) => { int(b.length); parts.push(Buffer.from(b)); };
+    const text = (s: string) => bytes(Buffer.from(s, "utf8"));
+    for (const [i, files] of compilations.entries()) {
+      text(String(i));
+      int(files.length);
+      for (const f of files) { text(readClassName(f).replaceAll("/", ".")); bytes(f); }
+      const run = runs.get(i);
+      if (run) text(`${run.className}\n${run.result}`); else int(-1);
+    }
+    report = execFileSync(java, ["-XX:TieredStopAtLevel=1", "-cp", verifierClasses(), "VerifyClassesTest"], { input: Buffer.concat(parts), encoding: "utf8", maxBuffer: 1 << 30 }).split("\n");
+  });
+  test("classes compiled by the tests above have frames large enough and load through the HotSpot verifier", { skip }, () => {
+    assert.deepEqual(report.filter(line => !line.startsWith("VerifyClassesTest") && line.includes(" FAIL ")), []);
+  });
+  test("the checks above fail what they are to find wrong in class files javac writes", { skip }, () => {
+    assert.deepEqual(report.filter(line => line.startsWith("VerifyClassesTest")), ["VerifyClassesTest: ok"]);
+  });
+  test("classes known for a while are known no more once taken back, and what they replaced is again", () => {
+    const sig: MethodSig = { owner: "lib/Gone", paramTypes: [], returnType: "int", isStatic: true, isPublic: true };
+    const source = `public class U { static int x() { return lib.Gone.m() + Integer.valueOf(1).intValue(); } }`;
+    const restore = addKnownClasses(
+      { "lib/Gone.m()": sig, "java/lang/Integer.intValue()": { ...sig, owner: "java/lang/Integer", isStatic: false, returnType: { className: "java/lang/String" } } },
+      { "lib/Gone": { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: {} } }, ["lib/Gone"]);
+    try {
+      // lib.Gone.m() is known, and Integer.intValue() is the one added, which returns a String.
+      assert.throws(() => compileSource(source), /cannot assign Ljava\/lang\/String; to I/);
+    } finally { restore(); }
+    assert.throws(() => compileSource(source), /Cannot find symbol: variable lib/);
+    compileSource(`public class U { static int x() { return Integer.valueOf(1).intValue(); } }`);
+    // A class known by its name alone, given by an iterator, which gives it once.
+    const empty = `public class U { static Object x() { lib.Empty e = null; return e; } }`;
+    const restoreEmpty = addKnownClasses({}, {}, (function* () { yield "lib/Empty"; })());
+    try {
+      compileSource(empty);
+    } finally { restoreEmpty(); }
+    assert.throws(() => compileSource(empty), /Empty/);
   });
   test("a loaded method's type parameter bound may name a later one (JLS 6.3)", () => {
     // The Signature attribute javac writes for
@@ -6706,12 +6923,10 @@ describe("Class files", () => {
       owner: "lib/Forward", paramTypes: [{ className: "java/lang/Number" }], returnType: { className: "java/lang/Number" },
       isStatic: true, isPublic: true, signature: "<A:TB;B:Ljava/lang/Number;>(TA;)TA;",
     };
-    setKnownClassOwners([..._shimRegistryCache!.owners, "lib/Forward"]);
-    setMethodRegistry({ ..._shimRegistryCache!.reg, "lib/Forward.id(Ljava/lang/Number;)": id });
-    setClassInfo({ ..._shimRegistryCache!.info, "lib/Forward": { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: {} } });
+    const restore = addKnownClasses({ "lib/Forward.id(Ljava/lang/Number;)": id }, { "lib/Forward": { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: {} } }, ["lib/Forward"]);
     try {
       compileSource(`public class UseForward { public static String run() { Integer x = lib.Forward.id(3); return "" + x; } }`);
       assert.throws(() => compileSource(`public class UseForward { public static String run() { String s = lib.Forward.id(3); return s; } }`));
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 });

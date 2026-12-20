@@ -506,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn redefinition_changes_only_method_bodies() {
+    fn redefinition_keeps_the_fields_and_methods() {
         let target = || parse(include_bytes!("../../../test-classes/RedefineTarget.class")).unwrap();
         let mut vm = Vm::new();
         vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
@@ -558,5 +558,150 @@ mod tests {
         let error = vm.load_class(changed).unwrap_err();
         assert!(error.starts_with("java/lang/UnsupportedOperationException"), "{error}");
         assert!(matches!(vm.invoke_static("SelectCaller", "call", "()I", vec![]).unwrap(), JValue::Int(2)));
+    }
+
+    /// RedefineBox, its constant pool changed by `change`.
+    fn redefine_box(change: impl FnOnce(&mut Vec<crate::class_file::ConstantPoolEntry>, &mut crate::class_file::ClassFile)) -> crate::class_file::ClassFile {
+        let mut class = parse(include_bytes!("../../../test-classes/RedefineBox.class")).unwrap();
+        let mut entries = class.constant_pool.entries.to_vec();
+        change(&mut entries, &mut class);
+        class.constant_pool.entries = Rc::new(entries);
+        class
+    }
+
+    fn utf8_index(entries: &[crate::class_file::ConstantPoolEntry], value: &str) -> u16 {
+        entries.iter().position(|e| matches!(e, crate::class_file::ConstantPoolEntry::Utf8(s) if s == value)).unwrap() as u16
+    }
+
+    fn box_vm() -> Vm {
+        let mut vm = Vm::new();
+        vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
+        vm.load_class(redefine_box(|_, _| {})).unwrap();
+        vm.load_class(parse(include_bytes!("../../../test-classes/RedefineBox$In.class")).unwrap()).unwrap();
+        vm
+    }
+
+    /// What the static method `method` of RedefineBox returns.
+    fn box_says(vm: &mut Vm, method: &str) -> String {
+        let value = vm.invoke_static("RedefineBox", method, "()Ljava/lang/String;", vec![]).unwrap();
+        let JValue::Ref(Some(s)) = value else { panic!("{method} returned {value:?}") };
+        let text = s.borrow().java_string_to_string_lossy().unwrap();
+        text
+    }
+
+    fn generics(vm: &mut Vm) -> String {
+        box_says(vm, "generics")
+    }
+
+    /// RedefineBox with its type parameter renamed from T to U.
+    fn renamed_box() -> crate::class_file::ClassFile {
+        redefine_box(|entries, _| {
+            for entry in entries.iter_mut() {
+                if let crate::class_file::ConstantPoolEntry::Utf8(s) = entry {
+                    if s.as_str() == "TT;" || s.starts_with("<T:") {
+                        *s = s.replace("TT;", "TU;").replace("<T:", "<U:");
+                    }
+                }
+            }
+        })
+    }
+
+    /// A redefinition may change the Signature attributes, as JVMTI allows:
+    /// what the Class cached of the old ones it makes again, so that it
+    /// agrees with the Fields it gives.
+    #[test]
+    fn redefinition_may_change_the_generic_signatures() {
+        let mut vm = box_vm();
+        assert_eq!(generics(&mut vm), "T T");
+        vm.load_class(renamed_box()).unwrap();
+        assert_eq!(generics(&mut vm), "U U");
+    }
+
+    /// The generic types of a class are resolved through the declarations
+    /// of others, as those of an inner class through its outer class's type
+    /// parameters: redefining the outer class alone, as javac's output for a
+    /// changed bound of them does, changes what they resolve to, for the
+    /// Class and for a Field got before.
+    #[test]
+    fn redefinition_changes_the_generic_types_resolved_through_the_class() {
+        let mut vm = box_vm();
+        assert_eq!(box_says(&mut vm, "throughIn"), "java.util.List<java.lang.String> java.util.List<java.lang.String>");
+        let rebound = redefine_box(|entries, _| {
+            let bounds = utf8_index(entries, "<T::Ljava/util/List<Ljava/lang/String;>;>Ljava/lang/Object;") as usize;
+            entries[bounds] = crate::class_file::ConstantPoolEntry::Utf8("<T::Ljava/util/List<Ljava/lang/Integer;>;>Ljava/lang/Object;".into());
+        });
+        vm.load_class(rebound).unwrap();
+        assert_eq!(box_says(&mut vm, "throughIn"), "java.util.List<java.lang.Integer> java.util.List<java.lang.Integer>");
+    }
+
+    /// A Field got before a redefinition keeps the signature of the class
+    /// file it was got from, as the JDK's does, and resolves it through the
+    /// current declarations: a type variable the redefinition renamed is
+    /// not present.
+    #[test]
+    fn a_field_got_before_a_redefinition_keeps_its_signature() {
+        let mut vm = box_vm();
+        assert_eq!(box_says(&mut vm, "kept"), "kept");
+        vm.load_class(renamed_box()).unwrap();
+        assert_eq!(box_says(&mut vm, "kept"), "java.lang.TypeNotPresentException: Type T not present");
+    }
+
+    /// What a method body comes to refer to adds attributes, which may
+    /// change: an InnerClasses entry for a nested class it names, the
+    /// bootstrap methods of a lambda. So may annotations.
+    #[test]
+    fn redefinition_may_change_attributes_a_body_adds() {
+        use crate::class_file::{Attribute, ConstantPoolEntry, InnerClassEntry};
+        let mut vm = box_vm();
+        let referring = redefine_box(|entries, class| {
+            let mut utf8 = |entries: &mut Vec<ConstantPoolEntry>, s: &str| {
+                entries.push(ConstantPoolEntry::Utf8(s.to_owned()));
+                entries.len() as u16 - 1
+            };
+            let (entry, map, simple) = (utf8(entries, "java/util/Map$Entry"), utf8(entries, "java/util/Map"), utf8(entries, "Entry"));
+            entries.push(ConstantPoolEntry::Class { name_index: entry });
+            entries.push(ConstantPoolEntry::Class { name_index: map });
+            let n = entries.len() as u16;
+            class.attributes.push(Attribute::InnerClasses(vec![InnerClassEntry {
+                inner_class_info_index: n - 2,
+                outer_class_info_index: n - 1,
+                inner_name_index: simple,
+                inner_class_access_flags: 0x0609,
+            }]));
+            class.attributes.push(Attribute::BootstrapMethods(Vec::new()));
+            let other = utf8(entries, "Ljava/lang/FunctionalInterface;");
+            for attribute in &mut class.fields[0].attributes {
+                if let Attribute::Unknown { name, data } = attribute {
+                    if name == "RuntimeVisibleAnnotations" {
+                        data[2..4].copy_from_slice(&other.to_be_bytes());
+                    }
+                }
+            }
+        });
+        vm.load_class(referring).unwrap();
+        assert_eq!(generics(&mut vm), "T T");
+    }
+
+    /// The nest, the record components and the permitted subclasses may not
+    /// change (JVMTI), nor what may be added or removed.
+    #[test]
+    fn redefinition_keeps_the_nest_record_and_permitted_subclasses() {
+        use crate::class_file::Attribute;
+        let mut vm = box_vm();
+        let this_class = redefine_box(|_, _| {}).this_class;
+        let refused = "class redefinition failed: attempted to change the class NestHost, NestMembers, Record, or PermittedSubclasses attribute";
+        for attribute in [
+            Attribute::NestHost { host_class_index: this_class },
+            Attribute::NestMembers { classes: vec![this_class] },
+            Attribute::PermittedSubclasses { classes: vec![this_class] },
+            Attribute::Record { components: Vec::new() },
+        ] {
+            let changed = redefine_box(|_, class| {
+                class.attributes.retain(|a| std::mem::discriminant(a) != std::mem::discriminant(&attribute));
+                class.attributes.push(attribute.clone());
+            });
+            let error = vm.load_class(changed).unwrap_err();
+            assert!(error.ends_with(refused), "{attribute:?}: {error}");
+        }
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1996, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2019, 2023, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -25,48 +25,152 @@
 
 package java.lang.reflect;
 
+import sun.reflect.generics.factory.CoreReflectionFactory;
+import sun.reflect.generics.factory.GenericsFactory;
+import sun.reflect.generics.repository.FieldRepository;
+import sun.reflect.generics.scope.ClassScope;
 import java.lang.annotation.Annotation;
+import java.util.Objects;
 
+/**
+ * A {@code RecordComponent} provides information about, and dynamic access to, a
+ * component of a record class.
+ *
+ * @see Class#getRecordComponents()
+ * @see java.lang.Record
+ * @jls 8.10 Record Classes
+ * @since 16
+ */
 public final class RecordComponent implements AnnotatedElement {
-    private final Class<?> clazz;
-    private final String name;
-    private final Class<?> type;
+    // declaring class
+    private Class<?> clazz;
+    private String name;
+    private Class<?> type;
+    private Method accessor;
+    private String signature;
+    // generic info repository; lazily initialized
+    private transient volatile FieldRepository genericInfo;
+    private byte[] annotations;
+    private byte[] typeAnnotations;
 
-    RecordComponent(Class<?> declaringClass, String name, Class<?> type) {
-        this.clazz = declaringClass;
-        this.name = name;
-        this.type = type;
-    }
+    // only the JVM can create record components
+    private RecordComponent() {}
 
+    /**
+     * Returns the name of this record component.
+     *
+     * @return the name of this record component
+     */
     public String getName() {
         return name;
     }
 
+    /**
+     * Returns a {@code Class} that identifies the declared type for this
+     * record component.
+     *
+     * @return a {@code Class} identifying the declared type of the component
+     * represented by this record component
+     */
     public Class<?> getType() {
         return type;
     }
 
+    /**
+     * Returns a {@code String} that describes the generic type signature for
+     * this record component.
+     *
+     * @return a {@code String} that describes the generic type signature for
+     * this record component
+     *
+     * @jvms 4.7.9.1 Signatures
+     */
+    public String getGenericSignature() {
+        return signature;
+    }
+
+    /**
+     * Returns a {@code Type} object that represents the declared type for
+     * this record component.
+     *
+     * <p>If the declared type of the record component is a parameterized type,
+     * the {@code Type} object returned reflects the actual type arguments used
+     * in the source code.
+     *
+     * <p>If the type of the underlying record component is a type variable or a
+     * parameterized type, it is created. Otherwise, it is resolved.
+     *
+     * @return a {@code Type} object that represents the declared type for
+     *         this record component
+     * @throws GenericSignatureFormatError if the generic record component
+     *         signature does not conform to the format specified in
+     *         <cite>The Java Virtual Machine Specification</cite>
+     * @throws TypeNotPresentException if the generic type
+     *         signature of the underlying record component refers to a non-existent
+     *         type declaration
+     * @throws MalformedParameterizedTypeException if the generic
+     *         signature of the underlying record component refers to a parameterized
+     *         type that cannot be instantiated for any reason
+     */
     public Type getGenericType() {
-        return type;
+        if (getGenericSignature() != null)
+            return getGenericInfo().getGenericType();
+        else
+            return getType();
     }
 
-    public Class<?> getDeclaringRecord() {
-        return clazz;
+    // Accessor for generic info repository
+    private FieldRepository getGenericInfo() {
+        var genericInfo = this.genericInfo;
+        // lazily initialize repository if necessary
+        if (genericInfo == null || !genericInfo.isCurrent()) {
+            // create and cache generic info repository
+            genericInfo = FieldRepository.make(getGenericSignature(), getFactory());
+            this.genericInfo = genericInfo;
+        }
+        return genericInfo; //return cached repository
     }
 
-    public Method getAccessor() {
-        return null;
+    // Accessor for factory
+    private GenericsFactory getFactory() {
+        Class<?> c = getDeclaringRecord();
+        // create scope and factory
+        return CoreReflectionFactory.make(c, ClassScope.make(c));
     }
 
+    /**
+     * Returns an {@code AnnotatedType} object that represents the use of a type to specify
+     * the declared type of this record component.
+     *
+     * @return an object representing the declared type of this record component
+     */
     public AnnotatedType getAnnotatedType() {
+        // 199xVM reads no type annotations (RuntimeVisibleTypeAnnotations), so it has no annotated types.
         return null;
     }
 
+    /**
+     * Returns a {@code Method} that represents the accessor for this record
+     * component.
+     *
+     * @return a {@code Method} that represents the accessor for this record
+     * component
+     */
+    public Method getAccessor() {
+        return accessor;
+    }
+
+    /**
+     * {@inheritDoc}
+     * <p>Note that any annotation returned by this method is a
+     * declaration annotation.
+     * @throws NullPointerException {@inheritDoc}
+     */
     @Override
     public <T extends Annotation> T getAnnotation(Class<T> annotationClass) {
-        Annotation[] annotations = getDeclaredAnnotations();
-        for (int i = 0; i < annotations.length; i++) {
-            Annotation a = annotations[i];
+        Objects.requireNonNull(annotationClass);
+        // 199xVM: the VM parses the annotations (getDeclaredAnnotations), not AnnotationParser.
+        for (Annotation a : getDeclaredAnnotations()) {
             if (annotationClass.isInstance(a)) {
                 return annotationClass.cast(a);
             }
@@ -74,16 +178,46 @@ public final class RecordComponent implements AnnotatedElement {
         return null;
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>Note that any annotations returned by this method are
+     * declaration annotations.
+     */
     @Override
     public Annotation[] getAnnotations() {
         return getDeclaredAnnotations();
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>Note that any annotations returned by this method are
+     * declaration annotations.
+     */
     @Override
     public native Annotation[] getDeclaredAnnotations();
 
-    @Override
+    /**
+     * Returns a string describing this record component. The format is
+     * the record component type, followed by a space, followed by the name
+     * of the record component.
+     * For example:
+     * <pre>
+     *    java.lang.String name
+     *    int age
+     * </pre>
+     *
+     * @return a string describing this record component
+     */
     public String toString() {
-        return type.getTypeName() + " " + name;
+        return (getType().getTypeName() + " " + getName());
+    }
+
+    /**
+     * Returns the record class which declares this record component.
+     *
+     * @return The record class declaring this record component.
+     */
+    public Class<?> getDeclaringRecord() {
+        return clazz;
     }
 }

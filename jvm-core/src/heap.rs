@@ -1,12 +1,14 @@
-//! Simple heap using reference-counted objects.
-//!
-//! Each [`JObject`] is represented as a reference-counted smart pointer.
-//! This avoids a full GC implementation while being sufficient for short-lived
-//! decoder invocations like Raoh.
+//! The Java heap: each [`JObject`] is reference counted, which frees it once
+//! nothing refers to it, and the objects that refer to each other are freed
+//! by the cycle collector ([`collect_cycles`]).
 
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+
+mod cycles;
+
+pub use cycles::{collect_cycles, CollectOnDrop};
 
 /// Native backing storage for `java.lang.String`.
 ///
@@ -223,6 +225,13 @@ impl std::fmt::Debug for NativePayload {
 }
 
 impl JObject {
+    /// Put `object` on the heap, where the cycle collector accounts for it.
+    pub(crate) fn allocate(object: JObject) -> JRef {
+        let r = Rc::new(RefCell::new(object));
+        cycles::allocated(&r);
+        r
+    }
+
     /// Create a plain Java object with the given class name.
     pub fn new(class_name: impl Into<String>) -> JRef {
         Self::with_field_capacity(class_name, 0)
@@ -230,22 +239,22 @@ impl JObject {
 
     /// An object whose field map has room for `field_count` fields.
     pub fn with_field_capacity(class_name: impl Into<String>, field_count: usize) -> JRef {
-        Rc::new(RefCell::new(JObject {
+        Self::allocate(JObject {
             class_name: class_name.into(),
             fields: Fields::with_capacity_and_hasher(field_count, Default::default()),
             native: NativePayload::None,
             class_id: None,
-        }))
+        })
     }
 
     /// Create a `java.lang.String` backed by a Rust `String`.
     pub fn new_string(s: impl Into<String>) -> JRef {
-        Rc::new(RefCell::new(JObject {
+        Self::allocate(JObject {
             class_name: "java/lang/String".to_owned(),
             fields: Fields::default(),
             native: NativePayload::JavaString(JavaStringValue::new(s)),
             class_id: None,
-        }))
+        })
     }
 
     /// Create a `java.lang.String` backed by raw UTF-16 code units.
@@ -255,22 +264,22 @@ impl JObject {
 
     /// Create a `java.lang.String` backed by an existing UTF-16 value.
     pub fn new_string_value(value: JavaStringValue) -> JRef {
-        Rc::new(RefCell::new(JObject {
+        Self::allocate(JObject {
             class_name: "java/lang/String".to_owned(),
             fields: Fields::default(),
             native: NativePayload::JavaString(value),
             class_id: None,
-        }))
+        })
     }
 
     /// Create an object array.
     pub fn new_array(class_name: impl Into<String>, elements: Vec<JValue>) -> JRef {
-        Rc::new(RefCell::new(JObject {
+        Self::allocate(JObject {
             class_name: class_name.into(),
             fields: Fields::default(),
             native: NativePayload::Array(elements),
             class_id: None,
-        }))
+        })
     }
 
     /// Get the string content if this is a `java.lang.String`.

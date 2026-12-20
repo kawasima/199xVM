@@ -349,6 +349,11 @@ fn check_attribute_references(cp: &[ConstantPoolEntry], attribute: &Attribute) -
                 check_ref(cp, component.descriptor_index, "record component descriptor", is_name)?;
             }
         }
+        Attribute::MethodParameters(parameters) => {
+            for parameter in parameters {
+                optional(parameter.name_index, "parameter name", is_name)?;
+            }
+        }
         Attribute::LineNumberTable(_) | Attribute::Unknown { .. } => {}
     }
     Ok(())
@@ -448,6 +453,7 @@ pub enum Attribute {
     NestMembers { classes: Vec<u16> },
     PermittedSubclasses { classes: Vec<u16> },
     Record { components: Vec<RecordComponentInfo> },
+    MethodParameters(Vec<MethodParameterEntry>),
     Unknown { name: String, data: Vec<u8> },
 }
 
@@ -498,6 +504,14 @@ pub struct InnerClassEntry {
     pub outer_class_info_index: u16,
     pub inner_name_index: u16,
     pub inner_class_access_flags: u16,
+}
+
+/// A parameter of a `MethodParameters` attribute (JVMS 4.7.24); a
+/// `name_index` of 0 is a parameter without a name.
+#[derive(Debug, Clone)]
+pub struct MethodParameterEntry {
+    pub name_index: u16,
+    pub access_flags: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -1005,6 +1019,13 @@ fn parse_attribute_body(r: &mut Reader, cp: &ConstantPool, name: &str, length: u
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Attribute::Record { components })
+        }
+        "MethodParameters" => {
+            let parameters_count = r.u8();
+            let parameters = (0..parameters_count)
+                .map(|_| MethodParameterEntry { name_index: r.u16(), access_flags: r.u16() })
+                .collect();
+            Ok(Attribute::MethodParameters(parameters))
         }
         _ => {
             let data = r.bytes(length);

@@ -389,6 +389,68 @@ export function parseFieldSignature(signature: string, classVars: Map<string, Ty
   return new SignatureReader(signature, new Map(classVars)).javaType();
 }
 
+// Signatures as a class file writes them (JVMS 4.7.9.1), the inverse of the parsers above. `isInterface` tells an
+// interface from a class: a type parameter's first bound is written after an empty class bound when it is an interface.
+
+/** The signature of a class: its type parameters, superclass and superinterfaces. */
+export function writeClassSignature(g: GenericClass, isInterface: (cls: string) => boolean): string {
+  return typeParamsSignature(g.typeParams, isInterface) + typeSignature(g.superType ?? { className: "java/lang/Object" }) + g.interfaces.map(typeSignature).join("");
+}
+
+/** The signature of a method; the throws clause is in it when it names a type variable, as javac writes it. */
+export function writeMethodSignature(m: GenericMethod, isInterface: (cls: string) => boolean): string {
+  const throwsTypes = m.throwsTypes?.some(t => t.typeVar) ? m.throwsTypes.map(t => "^" + typeSignature(t)).join("") : "";
+  return `${typeParamsSignature(m.typeParams, isInterface)}(${m.params.map(typeSignature).join("")})${typeSignature(m.returnType)}${throwsTypes}`;
+}
+
+/** The signature of a field or record component. */
+export function writeFieldSignature(t: Type): string {
+  return typeSignature(t);
+}
+
+function typeParamsSignature(params: TypeParam[], isInterface: (cls: string) => boolean): string {
+  if (params.length === 0) return "";
+  return "<" + params.map(p => {
+    const bounds = p.bounds.length > 0 ? p.bounds : [{ className: "java/lang/Object" }];
+    const first = classTypeOf(bounds[0]);
+    const classBound = first && !first.typeVar && isInterface(first.className) ? ":" : "";
+    return p.name + classBound + bounds.map(b => ":" + typeSignature(b)).join("");
+  }).join("") + ">";
+}
+
+const BASE_TYPE_CODES: Record<string, string> = {
+  byte: "B", char: "C", double: "D", float: "F", int: "I", long: "J", short: "S", boolean: "Z", void: "V",
+};
+
+/**
+ * A type as a signature writes it (JVMS 4.7.9.1). A member class of a
+ * parameterized type is written after that type, `LO<TT;>.I;`; of a raw one,
+ * by its binary name. A type no declaration can have, an intersection or a
+ * type variable the compiler made, has no signature.
+ */
+function typeSignature(t: TypeArg): string {
+  if (isWildcard(t)) return t.bound === undefined ? "*" : (t.wildcard === "extends" ? "+" : "-") + typeSignature(t.bound);
+  if (typeof t === "string") {
+    if (t === "String") return "Ljava/lang/String;";
+    const code = BASE_TYPE_CODES[t];
+    if (!code) throw new Error(`the type ${t} has no signature`);
+    return code;
+  }
+  if ("array" in t) return "[" + typeSignature(t.array);
+  if (t.typeVar) {
+    if (t.typeVar.synthetic) throw new Error(`the type variable ${t.typeVar.name} the compiler made has no signature`);
+    return `T${t.typeVar.name};`;
+  }
+  if (t.bounds) throw new Error("an intersection type has no signature");
+  return `L${classSignature(t)};`;
+}
+
+function classSignature(t: ClassType): string {
+  const args = t.typeArgs?.length ? `<${t.typeArgs.map(typeSignature).join("")}>` : "";
+  if (!t.outer || !isParameterized(t.outer)) return t.className + args;
+  return `${classSignature(t.outer)}.${t.className.slice(t.outer.className.length + 1)}${args}`;
+}
+
 /** A class's type parameters by name, for parsing the signatures of its members. */
 export function typeParamsByName(params: TypeParam[]): Map<string, TypeParam> {
   return new Map(params.map(p => [p.name, p]));

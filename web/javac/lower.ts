@@ -93,12 +93,14 @@ export function lowerRecord(decl: ClassDecl): void {
     && m.params.length === params.length && m.params.every((p, i) => identicalTypes(p.type, params[i])));
   for (const m of decl.methods) {
     if (!m.isCompactConstructor) continue;
+    // A compact constructor's parameters are mandated (JLS 8.10.4.2).
     Object.assign(m, header());
+    m.params = m.params.map(p => ({ ...p, origin: "mandated" }));
     m.body.push(...assignAll());
   }
-  if (!decl.methods.some(isCanonical)) {
-    decl.methods.unshift({ name: "<init>", returnType: "void", ...header(), body: assignAll(), isStatic: false, ...accessOf(decl) });
-  }
+  const canonical = decl.methods.find(isCanonical);
+  if (canonical) canonical.isCanonical = true;
+  else decl.methods.unshift({ name: "<init>", returnType: "void", ...header(), body: assignAll(), isStatic: false, isCanonical: true, ...accessOf(decl) });
   for (const c of components) {
     if (decl.methods.some(m => m.name === c.name && m.params.length === 0)) continue;
     decl.methods.push({ name: c.name, returnType: c.type, params: [], body: [{ kind: "return", value: field(c.name) }], isStatic: false, isPublic: true });
@@ -224,7 +226,7 @@ function lowerEnum(decl: ClassDecl): void {
       body: [{ kind: "return", value: { kind: "cast", type: array, expr: call(staticField(decl, values.name), "clone", []) } }],
     },
     {
-      name: "valueOf", returnType: self, params: [{ name: "name", type: { className: "java.lang.String" } }], isStatic: true, isPublic: true,
+      name: "valueOf", returnType: self, params: [{ name: "name", type: { className: "java.lang.String" }, origin: "mandated" }], isStatic: true, isPublic: true,
       body: [{
         kind: "return",
         value: { kind: "cast", type: self, expr: call(qualified("java.lang.Enum"), "valueOf", [{ kind: "classLit", type: self }, ident("name")]) },
@@ -244,7 +246,7 @@ function lowerEnumConstructors(decl: ClassDecl): void {
   for (const m of decl.methods) {
     if (m.name !== "<init>") continue;
     m.isPrivate = true;
-    m.params.unshift({ name, type: { className: "java.lang.String" } }, { name: ordinal, type: "int" });
+    m.params.unshift({ name, type: { className: "java.lang.String" }, origin: "synthetic" }, { name: ordinal, type: "int", origin: "synthetic" });
     const first = m.body.find(s => s.kind === "exprStmt" && s.expr.kind === "ctorCall");
     const ctorCall = first?.kind === "exprStmt" && first.expr.kind === "ctorCall" ? first.expr : undefined;
     if (ctorCall?.isSuper) throw new Error("An enum constructor cannot invoke a superclass constructor");

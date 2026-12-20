@@ -2090,3 +2090,153 @@ fn currency_reads_the_iso_4217_table_and_formats() {
         )
     );
 }
+
+/// Each method returns an object that refers to a cycle, objects of a class
+/// that refer to each other, which reference counting alone never frees.
+/// Once the test lets go of the object, a collection frees them.
+#[test]
+fn cycles_are_freed_once_nothing_refers_to_them() {
+    use jvm_core::heap::{JRef, JValue, NativePayload};
+    use std::rc::{Rc, Weak};
+
+    /// The objects of class `class_name` that `object` refers to, directly or not, itself included.
+    fn reachable(object: &JRef, class_name: &str) -> Vec<Weak<std::cell::RefCell<jvm_core::heap::JObject>>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![Rc::clone(object)];
+        let mut found = Vec::new();
+        while let Some(o) = pending.pop() {
+            if !seen.insert(Rc::as_ptr(&o)) {
+                continue;
+            }
+            let b = o.borrow();
+            if b.class_name == class_name {
+                found.push(Rc::downgrade(&o));
+            }
+            let elements = match &b.native {
+                NativePayload::Array(elements) => elements.as_slice(),
+                _ => &[],
+            };
+            for value in b.fields.values().chain(elements) {
+                if let JValue::Ref(Some(r)) = value {
+                    pending.push(Rc::clone(r));
+                }
+            }
+        }
+        found
+    }
+
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("failed to load test JAR");
+    for (method, cycle) in [
+        ("throwable", "java/lang/IllegalStateException"),
+        ("linkedList", "java/util/LinkedList$Node"),
+        ("treeMap", "java/util/TreeMap$Entry"),
+        ("parameters", "java/lang/reflect/Parameter"),
+        ("genericInfo", "sun/reflect/generics/repository/MethodRepository"),
+    ] {
+        let returned = vm
+            .invoke_static_threaded("CycleReleaseTest", method, "()Ljava/lang/Object;", vec![])
+            .unwrap_or_else(|e| panic!("{method}: {e}"));
+        let JValue::Ref(Some(object)) = returned else {
+            panic!("{method} returned {returned:?}");
+        };
+        let objects = reachable(&object, cycle);
+        assert!(!objects.is_empty(), "{method}: refers to no {cycle}");
+        drop(object);
+        assert!(objects.iter().all(|w| w.upgrade().is_some()), "{method}: the objects of {cycle} refer to each other");
+        jvm_core::heap::collect_cycles();
+        assert!(objects.iter().all(|w| w.upgrade().is_none()), "{method}: a collection frees them");
+    }
+}
+
+fn cycle_release_vm() -> jvm_core::interpreter::Vm {
+    let mut vm = jvm_core::interpreter::Vm::new();
+    vm.load_boot_jar(shim_bundle()).expect("load the shim");
+    vm.load_jar(test_jar()).expect("failed to load test JAR");
+    vm
+}
+
+/// A caught exception, which refers to itself, from `vm`.
+fn self_referring_exception(vm: &mut jvm_core::interpreter::Vm) -> jvm_core::heap::JRef {
+    match vm.invoke_static_threaded("CycleReleaseTest", "throwable", "()Ljava/lang/Object;", vec![]) {
+        Ok(jvm_core::heap::JValue::Ref(Some(exception))) => exception,
+        other => panic!("throwable returned {other:?}"),
+    }
+}
+
+/// An object a VM handed out lives as long as something refers to it, after
+/// the VM is dropped too, and once released, a collection frees it.
+#[test]
+fn objects_outliving_their_vm_are_freed_once_released() {
+    let mut vm = cycle_release_vm();
+    let exception = self_referring_exception(&mut vm);
+    drop(vm);
+    assert!(exception.borrow().fields.contains_key("cause"), "dropping the VM leaves the exception as it was");
+    let weak = std::rc::Rc::downgrade(&exception);
+    drop(exception);
+    jvm_core::heap::collect_cycles();
+    assert!(weak.upgrade().is_none());
+}
+
+/// The VMs of a thread share its collector: dropping one frees the cycles it
+/// left, and leaves the objects of another, live or not, to that one.
+#[test]
+fn vms_on_one_thread_share_the_collector() {
+    let (mut first, mut second) = (cycle_release_vm(), cycle_release_vm());
+    let from_first = std::rc::Rc::downgrade(&self_referring_exception(&mut first));
+    let kept = self_referring_exception(&mut second);
+    drop(first);
+    assert!(from_first.upgrade().is_none(), "dropping a VM frees its cycles");
+    assert!(kept.borrow().fields.contains_key("cause"), "another VM's live object keeps its references");
+    let from_second = std::rc::Rc::downgrade(&self_referring_exception(&mut second));
+    assert!(matches!(
+        second.invoke_static_threaded("CycleReleaseTest", "linkedList", "()Ljava/lang/Object;", vec![]),
+        Ok(jvm_core::heap::JValue::Ref(Some(_)))
+    ));
+    drop(second);
+    assert!(from_second.upgrade().is_none());
+}
+
+/// A VM held in thread-local storage, and a cycle it keeps: whether a
+/// collection freed the cycle once the VM was dropped.
+struct HeldVm {
+    vm: Option<jvm_core::interpreter::Vm>,
+    left: std::rc::Weak<std::cell::RefCell<jvm_core::heap::JObject>>,
+}
+
+static LEFT_CYCLE_FREED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Drop for HeldVm {
+    fn drop(&mut self) {
+        drop(self.vm.take());
+        LEFT_CYCLE_FREED.store(self.left.upgrade().is_none(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    static HELD: std::cell::RefCell<Option<HeldVm>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A VM held in thread-local storage that the thread drops after the
+/// collector's own: the thread ends normally, and the VM's handle on the
+/// tracked objects frees the cycles it kept as it is dropped, after the
+/// thread's last collection.
+#[test]
+fn a_vm_in_thread_local_storage_ends_with_its_thread() {
+    std::thread::spawn(|| {
+        // Initialized before the collector's storage, which a thread drops
+        // in the reverse order of initialization, this is dropped after it.
+        HELD.with(|_| {});
+        let mut vm = cycle_release_vm();
+        // A cycle the VM keeps, in a static field, until it is dropped.
+        let left = match vm.invoke_static_threaded("CycleReleaseTest", "kept", "()Ljava/lang/Object;", vec![]) {
+            Ok(jvm_core::heap::JValue::Ref(Some(exception))) => std::rc::Rc::downgrade(&exception),
+            other => panic!("kept returned {other:?}"),
+        };
+        HELD.with(|held| *held.borrow_mut() = Some(HeldVm { vm: Some(vm), left }));
+    })
+    .join()
+    .expect("the thread ends normally");
+    assert!(LEFT_CYCLE_FREED.load(std::sync::atomic::Ordering::SeqCst), "dropping the VM freed the cycle it kept");
+}

@@ -215,8 +215,9 @@ pub(in crate::interpreter) enum LazyClass {
     PendingBytes(Vec<u8>),
     /// JAR entry that should be decompressed only when first accessed.
     PendingJarEntry(JarEntryRef),
-    /// Fully parsed class file.
-    Ready(ClassFile),
+    /// Fully parsed class file, shared so that code holding it may still
+    /// borrow the VM mutably, as reflection does to make objects from it.
+    Ready(Rc<ClassFile>),
     /// Bytes were present but could not be parsed (malformed class).
     /// The entry is preserved so callers can distinguish "never registered"
     /// from "registered but broken", and to avoid repeated parse attempts.
@@ -239,6 +240,7 @@ pub(crate) mod launcher;
 mod native_static;
 mod native_virtual;
 mod object_methods;
+mod redefinition;
 mod reflection;
 mod string_concat;
 mod switch;
@@ -595,6 +597,9 @@ pub struct Vm {
     /// as indices into `jar_archives`, in the order they were loaded. A
     /// loader's resources are the entries of these JARs.
     class_paths: FxHashMap<LoaderId, Vec<usize>>,
+    /// Last, so that it runs once every other field has let go of its objects:
+    /// frees the cycles among them as the VM is dropped.
+    _cycles: crate::heap::CollectOnDrop,
 }
 
 /// The built-in class loader a `resource:` URL names
@@ -671,6 +676,7 @@ impl Vm {
             monitors: FxHashMap::default(),
             jar_archives: Vec::new(),
             class_paths: FxHashMap::default(),
+            _cycles: crate::heap::CollectOnDrop::new(),
         }
     }
 
@@ -1168,22 +1174,48 @@ impl Vm {
 
     /// Register a pre-parsed class file with the system loader. A class of
     /// that name that is already parsed is redefined, as JVMTI
-    /// `RedefineClasses` redefines a class: only its method bodies may
-    /// change, so it keeps its identity, its place in the hierarchy, its
-    /// fields and its static state, and every Method object of every other
-    /// class (with the call sites it has linked) stays as it is.
+    /// `RedefineClasses` redefines a class: its method bodies and the
+    /// attributes JVMTI allows may change (see `redefinition`), so it keeps
+    /// its identity, its place in the hierarchy, its fields and its static
+    /// state, and every Method object of every other class (with the call
+    /// sites it has linked) stays as it is.
     pub fn load_class(&mut self, class_file: ClassFile) -> Result<(), String> {
         let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
         let class_id = self.register_defined_class(LoaderId::SYSTEM, name);
+        let redefined = matches!(self.classes_by_id.get(&class_id), Some(LazyClass::Ready(_)));
         if let Some(LazyClass::Ready(old)) = self.classes_by_id.get(&class_id) {
-            if let Some(change) = unsupported_redefinition(old, &class_file) {
+            if let Some(change) = redefinition::unsupported_redefinition(old, &class_file) {
                 let detail = format!("class redefinition failed: attempted to {change}");
                 return Err(self.vm_error("java/lang/UnsupportedOperationException", detail));
             }
             self.forget_resolutions_against(class_id);
         }
-        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
+        self.classes_by_id.insert(class_id, LazyClass::Ready(Rc::new(class_file)));
+        if redefined {
+            self.begin_generic_generation();
+        }
         Ok(())
+    }
+
+    /// Begin another generation of generic information
+    /// (`AbstractRepository.generation`): the generic types Java code
+    /// resolved through the declarations of the classes before a
+    /// redefinition, which may change their Signature attributes, it
+    /// resolves again. Any class's may depend on the redefined one, through
+    /// a type variable of an enclosing class or method, or a type argument
+    /// checked against a class's type parameters, so it is all of them. No
+    /// generic information was made before the class is initialized.
+    fn begin_generic_generation(&mut self) {
+        let Some(repository) = self.class_id_for_initiating(LoaderId::BOOTSTRAP, "sun/reflect/generics/repository/AbstractRepository") else {
+            return;
+        };
+        if self.is_initialized(repository) {
+            let generation = match self.static_field(repository, "generation") {
+                Some(JValue::Int(generation)) => *generation,
+                _ => 0,
+            };
+            self.set_static_field(repository, "generation", JValue::Int(generation.wrapping_add(1)));
+        }
     }
 
     /// Drop what was derived from the bytes of `class_id`, which is being
@@ -1369,7 +1401,7 @@ impl Vm {
             }
         });
         let entry = match parsed {
-            Ok(cf) => LazyClass::Ready(cf),
+            Ok(cf) => LazyClass::Ready(Rc::new(cf)),
             Err(e) => LazyClass::ParseError(e),
         };
         self.classes_by_id.insert(class_id, entry);
@@ -1385,6 +1417,16 @@ impl Vm {
     pub(in crate::interpreter) fn resolve_class_by_id(&mut self, class_id: ClassId) -> Option<&ClassFile> {
         self.ensure_class_ready_by_id(class_id);
         self.get_class_by_id(class_id)
+    }
+
+    /// The class file of `class_id`, parsed if it is not yet, as a handle
+    /// that leaves the VM free to borrow mutably while it is read.
+    pub(in crate::interpreter) fn class_file(&mut self, class_id: ClassId) -> Option<Rc<ClassFile>> {
+        self.ensure_class_ready_by_id(class_id);
+        match self.classes_by_id.get(&class_id)? {
+            LazyClass::Ready(cf) => Some(Rc::clone(cf)),
+            LazyClass::PendingBytes(_) | LazyClass::PendingJarEntry(_) | LazyClass::ParseError(_) => None,
+        }
     }
 
     /// The class file of the class a `Class` object stands for; `None` for a
@@ -2031,7 +2073,7 @@ impl Vm {
             .map_err(|e| self.vm_error("java/lang/ClassFormatError", e.to_string()))?;
         let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
         let class_id = self.class_identities.register_hidden_class(defining_loader, name);
-        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
+        self.classes_by_id.insert(class_id, LazyClass::Ready(Rc::new(class_file)));
         self.link_class(class_id)?;
         Ok(class_id)
     }
@@ -2052,7 +2094,7 @@ impl Vm {
                 return Err(self.vm_error("java/lang/LinkageError", detail));
             }
         };
-        self.classes_by_id.insert(class_id, LazyClass::Ready(class_file));
+        self.classes_by_id.insert(class_id, LazyClass::Ready(Rc::new(class_file)));
         if let Err(e) = self.link_class(class_id) {
             self.classes_by_id.remove(&class_id);
             self.class_identities.forget_defined_class(class_id);
@@ -2826,49 +2868,6 @@ impl Vm {
         self.supertypes.insert(class_id, Rc::clone(&supertypes));
         supertypes
     }
-}
-
-/// What redefining `old` as `new` changes beyond method bodies, which
-/// JVMTI `RedefineClasses` refuses, in the words of its
-/// `UnsupportedOperationException`; `None` if it changes nothing else.
-/// As HotSpot allows, a private method that is static or final may be
-/// added or deleted.
-fn unsupported_redefinition(old: &ClassFile, new: &ClassFile) -> Option<&'static str> {
-    fn supertypes(class: &ClassFile) -> (Option<&str>, Vec<&str>) {
-        let cp = &class.constant_pool;
-        let superclass = (class.super_class != 0).then(|| cp.class_name(class.super_class));
-        (superclass, class.interfaces.iter().map(|&i| cp.class_name(i)).collect())
-    }
-    fn fields(class: &ClassFile) -> Vec<(&str, &str, u16)> {
-        let cp = &class.constant_pool;
-        class.fields.iter().map(|f| (cp.utf8(f.name_index), cp.utf8(f.descriptor_index), f.access_flags)).collect()
-    }
-    fn methods(class: &ClassFile) -> HashMap<(&str, &str), u16> {
-        let cp = &class.constant_pool;
-        class.methods.iter().map(|m| ((cp.utf8(m.name_index), cp.utf8(m.descriptor_index)), m.access_flags)).collect()
-    }
-    let may_come_and_go = |flags: u16| flags & ACC_PRIVATE != 0 && flags & (ACC_STATIC | ACC_FINAL) != 0;
-    if supertypes(old) != supertypes(new) {
-        return Some("change superclass or interfaces");
-    }
-    if old.access_flags != new.access_flags {
-        return Some("change the class modifiers");
-    }
-    if fields(old) != fields(new) {
-        return Some("change the schema (add/remove fields)");
-    }
-    let (old_methods, new_methods) = (methods(old), methods(new));
-    for (key, &flags) in &new_methods {
-        match old_methods.get(key) {
-            Some(&old_flags) if old_flags != flags => return Some("change method modifiers"),
-            None if !may_come_and_go(flags) => return Some("add a method"),
-            _ => {}
-        }
-    }
-    if old_methods.iter().any(|(key, &flags)| !new_methods.contains_key(key) && !may_come_and_go(flags)) {
-        return Some("delete a method");
-    }
-    None
 }
 
 /// The name a `CONSTANT_Class` entry names, as Java displays it.
