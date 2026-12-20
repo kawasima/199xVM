@@ -6573,6 +6573,69 @@ describe("Members as sets, wildcard bounds through the parameterization, and out
   }
 });
 
+describe("Type variables of class file signatures in scope, and wildcard bounds in inference (JLS 6.3, 18.2.3, 18.2.4)", () => {
+  // What parseClassMeta reads from the class files javac 25 writes for
+  // package p;
+  // import java.util.function.*;
+  // public class N<K> {
+  //     public K k;
+  //     public N(K k) { this.k = k; }
+  //     public class In implements Supplier<K> { public K get() { return k; } }
+  //     public class G<X extends K> { public X x; public G(X x) { this.x = x; } public K up() { return x; } }
+  //     public class Sh<K> implements Supplier<K> { K mine; public Sh(K m) { mine = m; } public K get() { return mine; } }
+  //     public class M<V> { public class Deep implements Function<V, K> { public K apply(V v) { return k; } } }
+  //     public static <T> T first(Supplier<T> s) { return s.get(); }
+  // }
+  const metas = [
+    {"name":"p/N","accessFlags":33,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"k","descriptor":"Ljava/lang/Object;","accessFlags":1,"signature":"TK;"}],"methods":[{"name":"<init>","descriptor":"(Ljava/lang/Object;)V","accessFlags":1,"signature":"(TK;)V"},{"name":"first","descriptor":"(Ljava/util/function/Supplier;)Ljava/lang/Object;","accessFlags":9,"signature":"<T:Ljava/lang/Object;>(Ljava/util/function/Supplier<TT;>;)TT;"}],"signature":"<K:Ljava/lang/Object;>Ljava/lang/Object;"},
+    {"name":"p/N$In","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Supplier"],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1},{"name":"get","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"Ljava/lang/Object;Ljava/util/function/Supplier<TK;>;","outer":"p/N"},
+    {"name":"p/N$G","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"x","descriptor":"Ljava/lang/Object;","accessFlags":1,"signature":"TX;"}],"methods":[{"name":"<init>","descriptor":"(Lp/N;Ljava/lang/Object;)V","accessFlags":1,"signature":"(TX;)V"},{"name":"up","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"<X:TK;>Ljava/lang/Object;","outer":"p/N"},
+    {"name":"p/N$Sh","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Supplier"],"fields":[{"name":"mine","descriptor":"Ljava/lang/Object;","accessFlags":0,"signature":"TK;"}],"methods":[{"name":"<init>","descriptor":"(Lp/N;Ljava/lang/Object;)V","accessFlags":1,"signature":"(TK;)V"},{"name":"get","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"<K:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/function/Supplier<TK;>;","outer":"p/N"},
+    {"name":"p/N$M","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1}],"signature":"<V:Ljava/lang/Object;>Ljava/lang/Object;","outer":"p/N"},
+    {"name":"p/N$M$Deep","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Function"],"fields":[{"name":"this$1","descriptor":"Lp/N$M;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N$M;)V","accessFlags":1},{"name":"apply","descriptor":"(Ljava/lang/Object;)Ljava/lang/Object;","accessFlags":1,"signature":"(TV;)TK;"}],"signature":"Ljava/lang/Object;Ljava/util/function/Function<TV;TK;>;","outer":"p/N$M"},
+  ] as ReturnType<typeof parseClassMeta>[];
+  // Each expected value is what javac 25 gives (it compiles each program against those class files); a RegExp marks a program it rejects.
+  const signatures: [string, string, RegExp | undefined][] = [
+    ["an inner class of a class file implements Supplier<K> of its outer class's K (JVMS 4.7.9.1)", "import p.N; import java.util.function.Supplier; public class T { public static String run() { N<String> n = new N<>(\"ok\"); Supplier<String> s = n.new In(); return s.get(); } }", undefined],
+    ["Supplier<K> of an inner class of a class file in inference", "import p.N; public class T { public static String run() { N<String> n = new N<>(\"ok\"); String s = N.first(n.new In()); return s; } }", undefined],
+    ["a type parameter of an inner class of a class file bounded by the outer class's K", "import p.N; public class T { public static String run() { N<CharSequence> n = new N<>(\"ok\"); N<CharSequence>.G<String> g = n.new G<>(\"x\"); CharSequence c = g.up(); String s = g.x; return s + c; } }", undefined],
+    ["an inner class of an inner class of a class file implements Function<V, K> of both outer classes", "import p.N; import java.util.function.Function; public class T { public static String run() { N<String> n = new N<>(\"ok\"); N<String>.M<Integer> m = n.new M<>(); Function<Integer, String> f = m.new Deep(); return f.apply(3); } }", undefined],
+    ["an inner class's own K shadows the outer class's (JLS 6.4.1)", "import p.N; import java.util.function.Supplier; public class T { public static String run() { N<String> n = new N<>(\"ok\"); Supplier<Integer> s = n.new Sh<>(7); return \"\" + s.get(); } }", undefined],
+    ["N<String>.In of a class file is no Supplier<Integer>", "import p.N; import java.util.function.Supplier; public class T { public static String run() { N<String> n = new N<>(\"ok\"); Supplier<Integer> s = n.new In(); return \"\" + s.get(); } }", /Type mismatch for local 's'/],
+    ["Integer is not within the bound K = CharSequence of a class file's inner class", "import p.N; public class T { public static String run() { N<CharSequence> n = new N<>(\"ok\"); N<CharSequence>.G<Integer> g = n.new G<>(1); return \"\" + g; } }", /type argument Integer is not within bounds of type-variable X/],
+  ];
+  for (const [name, source, rejected] of signatures) {
+    test(rejected ? `rejects: ${name}` : name, () => {
+      setKnownClassOwners([..._shimRegistryCache!.owners, ...metas.map(m => m.name)]);
+      setMethodRegistry({ ..._shimRegistryCache!.reg, ...buildMethodRegistry(metas) });
+      setClassInfo({ ..._shimRegistryCache!.info, ...buildClassInfo(metas) });
+      try {
+        if (rejected) assert.throws(() => compileSource(source), rejected);
+        else compileSource(source);
+      } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    });
+  }
+  // Each expected value is what javac 25 and HotSpot give; a RegExp marks a program javac rejects.
+  const programs: [string, string, string | RegExp][] = [
+    ["? of P<Integer, ?> is ? extends Number for P<X, Y extends X> when inference equates it (JLS 18.2.4)", "import java.util.List; public class T { static class P<X, Y extends X> {} static <A extends Number> A f(List<P<A, ? extends Number>> l) { return null; } public static String run() { List<P<Integer, ?>> x = null; Integer i = f(x); return \"\" + i; } }", "null"],
+    ["? of P<String, ?> is ? extends Number for P<X, Y extends Number> when inference equates it", "import java.util.List; public class T { static class P<X, Y extends Number> {} static <A> A f(List<P<A, ? extends Number>> l) { return null; } public static String run() { List<P<String, ?>> x = null; String i = f(x); return \"\" + i; } }", "null"],
+    ["? super Integer of P<String, ? super Integer> is itself in inference", "import java.util.List; public class T { static class P<X, Y extends Number> {} static <A> A f(List<P<A, ? super Integer>> l) { return null; } public static String run() { List<P<String, ? super Integer>> x = null; String i = f(x); return \"\" + i; } }", "null"],
+    ["the bound of ? in a parameter type reads the method's type parameter, not its inference variable", "import java.util.List; public class T { static class P<X, Y extends X> {} static <A> A f(List<P<A, ?>> l) { return null; } public static String run() { List<P<Integer, ? extends Integer>> x = null; Integer i = f(x); return \"\" + i; } }", /Cannot find symbol: method T.f/],
+    ["? extends Number is not ? of P<A, ?> for P<X, Y extends X> in inference", "import java.util.List; public class T { static class P<X, Y extends X> {} static <A> A f(List<P<A, ?>> l) { return null; } public static String run() { List<P<Integer, ? extends Number>> x = null; Integer i = f(x); return \"\" + i; } }", /Cannot find symbol: method T.f/],
+    ["? extends A of a parameter type is not ? of P<Number, ?>", "import java.util.List; public class T { static class P<X, Y extends X> {} static <A> A g(List<P<A, ? extends A>> l) { return null; } public static String run() { List<P<Number, ?>> x = null; Number a = g(x); return \"\" + a; } }", /Cannot find symbol: method T.g/],
+    ["? = ? extends A gives A the bound Object, as javac's isSameType of wildcards takes ? (JLS 18.2.4)", "import java.util.List; public class T { static class P<Y> {} static <A> A f(List<P<? extends A>> l) { return null; } public static String run() { List<P<?>> x = null; Object n = f(x); return \"\" + n; } }", "null"],
+    ["? = ? extends A gives A = Object, not ? of P<?>'s bound Number", "import java.util.List; public class T { static class P<Y extends Number> {} static <A extends Number> A f(List<P<? extends A>> l) { return null; } public static String run() { List<P<?>> x = null; Number n = f(x); return \"\" + n; } }", /Cannot find symbol: method T.f/],
+    ["the lub of P<Number, ?> and P<Number, ? extends Integer> contains both (JLS 4.10.4)", "public class T { static class P<X, Y extends X> {} public static String run() { P<Number, ?> a = null; P<Number, ? extends Integer> b = null; P<Number, ? extends Number> c = true ? a : b; return \"ok\"; } }", "ok"],
+  ];
+  for (const [name, source, expected] of programs) {
+    if (expected instanceof RegExp) {
+      test(`rejects: ${name}`, () => { assert.throws(() => compile(source), expected); });
+    } else {
+      test(name, async () => { assert.equal(await runSnippet(source, "T"), expected); });
+    }
+  }
+});
+
 describe("Class files", () => {
   // VerifyClasses.java uses the Class-File API, final since JDK 24.
   const java = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", "java") : "java";

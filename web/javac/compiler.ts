@@ -20,6 +20,7 @@ import type {
 import {
   getKnownClassInfo,
   knownClassGeneric,
+  knownClassVars,
   knownMethodsDeclaredBy,
   loadedGenericClass,
   knownMethodsOf,
@@ -49,7 +50,6 @@ import {
   parseFieldSignature,
   parseMethodSignature,
   substitute,
-  typeParamsByName,
   upperBound,
 } from "./generics.js";
 import type { Bindings, GenericClass, GenericMethod } from "./generics.js";
@@ -611,13 +611,6 @@ function mergeTernaryType(ctx: CompileContext, a: Type, b: Type, aExpr?: Expr, b
 // parameters of their own. Those of a loaded class are the class registry's (loadedGenericClass).
 const parsedMethodSignatures = new WeakMap<MethodSig, GenericMethod | null>();
 const parsedFieldSignatures = new WeakMap<object, Type | null>();
-
-/** The type parameters in scope in a loaded class, for parsing its member signatures: its own, and those of the classes an inner class is in (JLS 6.3). */
-function knownClassVars(owner: string): Map<string, TypeParam> {
-  const info = getKnownClassInfo(owner);
-  const own = typeParamsByName(info ? knownClassGeneric(info)?.typeParams ?? [] : []);
-  return info?.outer ? new Map([...knownClassVars(info.outer), ...own]) : own;
-}
 
 /**
  * The parameter types of a loaded method, as its descriptor gives them, but

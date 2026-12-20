@@ -207,7 +207,7 @@ export interface ArgumentSite {
  * that variable, so that `?` of `P<Number, ?>` for `P<X, Y extends X>` has
  * the bound Number (JLS 4.5, 5.1.10). Object where `site` is not known.
  */
-function argumentUpper(env: TypeEnv, w: TypeArg, site?: ArgumentSite): Type {
+export function argumentUpper(env: TypeEnv, w: TypeArg, site?: ArgumentSite): Type {
   if (!isWildcard(w)) return w;
   if (w.wildcard === "extends" && w.bound) return w.bound;
   const c = site && captureOf(env, site.type);
@@ -502,7 +502,6 @@ function lcta(env: TypeEnv, x: ArgumentSite, y: ArgumentSite, again: boolean, pa
   const [a, b] = [x.type.typeArgs![x.index], y.type.typeArgs![y.index]];
   if (contains(env, a, b, y)) return a;
   if (contains(env, b, a, x)) return b;
-  const upperOf = (w: TypeArg) => isWildcard(w) ? (w.wildcard === "extends" ? w.bound! : OBJECT) : w;
   const lowerOf = (w: TypeArg) => isWildcard(w) ? (w.wildcard === "super" ? w.bound : undefined) : w;
   const [la, lb] = [lowerOf(a), lowerOf(b)];
   const superA = isWildcard(a) && a.wildcard === "super";
@@ -514,7 +513,7 @@ function lcta(env: TypeEnv, x: ArgumentSite, y: ArgumentSite, again: boolean, pa
     return l === undefined ? ANY : wildcardOf("super", l);
   }
   if (again) return ANY;
-  const u = lubOf(env, [upperOf(a), upperOf(b)], pairs);
+  const u = lubOf(env, [argumentUpper(env, a, x), argumentUpper(env, b, y)], pairs);
   return isObject(u) ? ANY : wildcardOf("extends", u);
 }
 
@@ -629,13 +628,11 @@ function mayMeet(env: TypeEnv, s: Type, t: Type): boolean {
 /**
  * The types a type argument stands for (JLS 4.5.1): a type only itself; a
  * wildcard or a type variable those between its lower bound, if it has one,
- * and its upper bound.
+ * and its upper bound, a wildcard's from capture conversion at `site`, where
+ * it is (JLS 4.5, argumentUpper).
  */
-function rangeOf(a: TypeArg): { exact: boolean; lower?: Type; upper: Type } {
-  if (isWildcard(a)) {
-    if (a.wildcard === "super") return { exact: false, lower: a.bound, upper: OBJECT };
-    return { exact: false, upper: a.wildcard === "extends" && a.bound ? a.bound : OBJECT };
-  }
+function rangeOf(env: TypeEnv, a: TypeArg, site?: ArgumentSite): { exact: boolean; lower?: Type; upper: Type } {
+  if (isWildcard(a)) return { exact: false, lower: a.wildcard === "super" ? a.bound : undefined, upper: argumentUpper(env, a, site) };
   const c = classTypeOf(a);
   if (c?.typeVar) return { exact: false, lower: c.typeVar.lower, upper: boundOf(c.typeVar) };
   return { exact: true, lower: a as Type, upper: a as Type };
@@ -651,10 +648,10 @@ function rangeOf(a: TypeArg): { exact: boolean; lower?: Type; upper: Type } {
  * whether a cast between them may succeed. Without `lowerBounds` a type
  * variable's lower bound, as capture gives one, is not looked at.
  */
-export function provablyDistinct(env: TypeEnv, a: TypeArg, b: TypeArg, lowerBounds = true): boolean {
+export function provablyDistinct(env: TypeEnv, a: TypeArg, b: TypeArg, lowerBounds = true, sites?: [ArgumentSite, ArgumentSite]): boolean {
   if (isWildcard(a) && a.substituted) return !isWildcard(b) || b.wildcard === "extends";
   if (isWildcard(b) && b.substituted) return !isWildcard(a) || a.wildcard === "extends";
-  const [x, y] = [rangeOf(a), rangeOf(b)];
+  const [x, y] = [rangeOf(env, a, sites?.[0]), rangeOf(env, b, sites?.[1])];
   if (x.exact && y.exact) return !identicalTypes(a, b);
   if (!lowerBounds) [x.lower, y.lower] = [isTypeVar(a) ? undefined : x.lower, isTypeVar(b) ? undefined : y.lower];
   if (x.lower !== undefined && !mayBeBelow(env, x.lower, y.upper)) return true;
@@ -695,7 +692,7 @@ export function hasDistinctParameterizations(env: TypeEnv, s: ClassType, t: Clas
     const [x, y] = [asSuper(env, s, g), asSuper(env, t, g)];
     if (x?.outer && y?.outer && hasDistinctParameterizations(env, x.outer, y.outer)) return true;
     if (!x?.typeArgs?.length || !y?.typeArgs?.length || x.typeArgs.length !== y.typeArgs.length) continue;
-    if (x.typeArgs.some((a, i) => provablyDistinct(env, a, y.typeArgs![i], related))) return true;
+    if (x.typeArgs.some((a, i) => provablyDistinct(env, a, y.typeArgs![i], related, [{ type: x, index: i }, { type: y, index: i }]))) return true;
   }
   return false;
 }

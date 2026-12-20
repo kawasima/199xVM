@@ -354,9 +354,12 @@ export function asSuper(env: GenericEnv, t: ClassType, target: string, seen = ne
 // Signature attributes (JVMS 4.7.9.1)
 // ----------------------------------------------------------------------------
 
-/** Parse a class signature. */
-export function parseClassSignature(signature: string): GenericClass {
-  const r = new SignatureReader(signature, new Map());
+/**
+ * Parse a class signature; `outerVars` are the type parameters of the classes
+ * an inner class is in, by name, which its own shadow (JLS 6.3, 6.4.1).
+ */
+export function parseClassSignature(signature: string, outerVars: Map<string, TypeParam>): GenericClass {
+  const r = new SignatureReader(signature, new Map(outerVars));
   const typeParams = r.typeParams();
   const superType = r.referenceType() as ClassType;
   const interfaces: ClassType[] = [];
@@ -398,6 +401,9 @@ const BASE_TYPES: Record<string, Type> = {
 class SignatureReader {
   private pos = 0;
 
+  /** Reading a section of type parameters for their names only, whose bounds' variables are not looked up. */
+  private naming = false;
+
   constructor(private readonly s: string, private readonly vars: Map<string, TypeParam>) {}
 
   done(): boolean { return this.pos >= this.s.length || this.s[this.pos] === "^"; }
@@ -413,7 +419,10 @@ class SignatureReader {
   typeParams(): TypeParam[] {
     if (this.peek() !== "<") return [];
     const start = this.pos;
+    // The names first, as a bound may mention a parameter declared after it.
+    this.naming = true;
     const names = this.section().map(p => p.name);
+    this.naming = false;
     this.pos = start;
     const params = names.map(name => ({ name, bounds: [] }));
     for (const p of params) this.vars.set(p.name, p);
@@ -460,7 +469,9 @@ class SignatureReader {
       const end = this.s.indexOf(";", this.pos);
       const name = this.s.slice(this.pos + 1, end);
       this.pos = end + 1;
+      // A variable no class or method around declares is not one of this signature's: it does not parse.
       const param = this.vars.get(name);
+      if (!param && !this.naming) throw new Error(`type variable ${name} is not in scope`);
       return typeVariable(param ?? { name, bounds: [] });
     }
     this.expect("L");

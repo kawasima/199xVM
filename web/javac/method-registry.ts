@@ -1,5 +1,5 @@
-import type { Type } from "./ast.js";
-import { parseClassSignature, type GenericClass } from "./generics.js";
+import type { Type, TypeParam } from "./ast.js";
+import { parseClassSignature, typeParamsByName, type GenericClass } from "./generics.js";
 
 /** Class shape the compiler needs to emit valid member references. */
 export interface KnownClassInfo {
@@ -205,13 +205,24 @@ export function knownClassGeneric(info: KnownClassInfo): GenericClass | undefine
   let g = parsedClassSignatures.get(info);
   if (g === undefined) {
     try {
-      g = parseClassSignature(info.signature);
+      g = parseClassSignature(info.signature, info.outer ? knownClassVars(info.outer) : new Map());
     } catch {
       g = null;
     }
     parsedClassSignatures.set(info, g);
   }
   return g ?? undefined;
+}
+
+/**
+ * The type variables in scope in a loaded class, by name, for parsing its
+ * own and its members' signatures: its own type parameters, and those of the
+ * classes an inner class is in, which its own shadow (JLS 6.3).
+ */
+export function knownClassVars(cls: string): Map<string, TypeParam> {
+  const info = getKnownClassInfo(cls);
+  const own = typeParamsByName(info ? knownClassGeneric(info)?.typeParams ?? [] : []);
+  return info?.outer ? new Map([...knownClassVars(info.outer), ...own]) : own;
 }
 
 const loadedGenericClasses = new WeakMap<KnownClassInfo, GenericClass>();

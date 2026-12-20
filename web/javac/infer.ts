@@ -15,6 +15,7 @@ import { ARRAY_SUPERTYPES, arrayView, asSuper, boxed, classTypeOf, identicalType
 import type { Bindings } from "./generics.js";
 import {
   OBJECT,
+  argumentUpper,
   capture,
   glb,
   glbList,
@@ -26,7 +27,7 @@ import {
   sameType,
   typeKey,
 } from "./types.js";
-import type { TypeEnv } from "./types.js";
+import type { ArgumentSite, TypeEnv } from "./types.js";
 
 export interface InferenceEnv extends TypeEnv {
   /**
@@ -67,6 +68,8 @@ export class BoundSet {
   private readonly throwsVars = new Set<TypeParam>();
   /** Variables that stand for the capture of a wildcard; see captureOf. */
   private captured = new Set<TypeParam>();
+  /** The type parameter each variable `introduce` made stands for (see wildcardUpper). */
+  private origins = new Map<TypeParam, TypeArg>();
   /** Whether bounds being added are a capture variable's own: those capture conversion gives it, or its instantiation. */
   private own = false;
   private steps = 0;
@@ -91,6 +94,7 @@ export class BoundSet {
     for (const [v, bs] of this.byVar) c.byVar.set(v, [...bs]);
     c.keys = new Set(this.keys);
     c.captured = new Set(this.captured);
+    c.origins = new Map(this.origins);
     c.failed = this.failed;
     c.uncheckedConversions = this.uncheckedConversions;
     c.steps = this.steps;
@@ -102,6 +106,7 @@ export class BoundSet {
     for (const v of other.vars) this.vars.add(v);
     for (const v of other.throwsVars) this.throwsVars.add(v);
     for (const v of other.captured) this.captured.add(v);
+    for (const [v, p] of other.origins) this.origins.set(v, p);
     if (other.failed) this.fail();
     for (const b of other.bounds) this.addBound(b);
   }
@@ -117,6 +122,7 @@ export class BoundSet {
     const fresh = params.map(p => {
       const v: TypeParam = { name: `${p.name}#${++freshVars}`, bounds: [] };
       this.vars.add(v);
+      this.origins.set(v, typeVariable(p));
       theta.set(p, typeVariable(v));
       return v;
     });
@@ -259,7 +265,20 @@ export class BoundSet {
     if (view.outer && t.outer && !this.subtype(view.outer, t.outer)) return false;
     if (!t.typeArgs?.length) return true;
     if (view.typeArgs?.length !== t.typeArgs.length) return this.fail();
-    return t.typeArgs.every((a, i) => this.contained(view.typeArgs![i], a));
+    return t.typeArgs.every((a, i) => this.contained(view.typeArgs![i], a, { type: view, index: i }));
+  }
+
+  /**
+   * The upper bound of wildcard `w` at `site` (argumentUpper), as javac reads
+   * it: the bound its type parameter is declared with in the type as it was
+   * written, before the variables of an inference replaced the type
+   * parameters of the method or class it is in, which javac's substitution
+   * leaves in the wildcard. So `?` of `P<A, ?>`, for `P<X, Y extends X>`, has
+   * the bound A, not A's inference variable.
+   */
+  private wildcardUpper(w: Wildcard, site?: ArgumentSite): Type {
+    const written = site && mentions(site.type, p => this.origins.has(p)) ? { ...site, type: substitute(site.type, this.origins) as ClassType } : site;
+    return argumentUpper(this.env, w, written);
   }
 
   /** A class this compiler does not know is taken to be a subtype, as a widening conversion lets it be. */
@@ -268,17 +287,20 @@ export class BoundSet {
     return !!sc && !!tc && !sc.typeVar && !tc.typeVar && (!this.env.isKnown(sc.className) || !this.env.isKnown(tc.className));
   }
 
-  /** ‹S <= T›: type argument `s` is contained by `t` (JLS 18.2.3). */
-  contained(s: TypeArg, t: TypeArg): boolean {
+  /**
+   * ‹S <= T›: type argument `s`, at `site` where it is one, is contained by
+   * `t` (JLS 18.2.3). A wildcard `s` without `extends` is bounded above by
+   * what wildcardUpper reads, as javac's `containsType` reads it, where JLS
+   * 18.2.3 reads Object.
+   */
+  contained(s: TypeArg, t: TypeArg, site?: ArgumentSite): boolean {
     if (this.failed) return false;
     if (!isWildcard(t)) return isWildcard(s) ? this.fail() : this.equal(s, t);
     if (t.wildcard === "any") return true;
     if (t.wildcard === "extends") {
       const tb = t.bound ?? OBJECT;
       if (!isWildcard(s)) return this.subtype(s, tb);
-      if (s.wildcard === "any") return this.subtype(OBJECT, tb);
-      if (s.wildcard === "extends") return this.subtype(s.bound ?? OBJECT, tb);
-      return this.equal(OBJECT, tb);
+      return this.subtype(this.wildcardUpper(s, site), tb);
     }
     if (!isWildcard(s)) return this.subtype(t.bound!, s);
     return s.wildcard === "super" ? this.subtype(t.bound!, s.bound!) : this.fail();
@@ -311,7 +333,29 @@ export class BoundSet {
     if (s.typeVar || t.typeVar || s.className !== t.className) return this.fail();
     const [sa, ta] = [s.typeArgs ?? [], t.typeArgs ?? []];
     if (sa.length !== ta.length) return this.fail();
-    return sa.every((a, i) => this.equal(a, ta[i])) && sameOuter(s, t, (x, y) => this.equal(x, y));
+    return sa.every((a, i) => this.equalArgument({ type: s, index: i }, { type: t, index: i })) && sameOuter(s, t, (x, y) => this.equal(x, y));
+  }
+
+  /**
+   * ‹A = B› for type arguments A and B at sites `x` and `y` (JLS 18.2.4), as
+   * javac's `containsTypeEquivalent` takes it: two wildcards bounded on the
+   * same side are the same where their bounds are, `?` bounded above by
+   * Object as javac's `isSameType` of wildcards takes it, so `? = ? extends
+   * α` is ‹Object = α›; otherwise each must contain the other, reading their
+   * sites' bounds (contained), so that `?` of `P<Integer, ?>` is `? extends
+   * Number` for `P<X, Y extends Number>`.
+   */
+  private equalArgument(x: ArgumentSite, y: ArgumentSite): boolean {
+    const [a, b] = [x.type.typeArgs![x.index], y.type.typeArgs![y.index]];
+    if (!isWildcard(a) || !isWildcard(b)) return !isWildcard(a) && !isWildcard(b) ? this.equal(a, b) : this.fail();
+    const above = (w: Wildcard) => w.wildcard !== "super";
+    if (above(a) === above(b)) {
+      const [ab, bb] = [a.bound ?? OBJECT, b.bound ?? OBJECT];
+      // Bounds that mention variables are equated, as javac's `isSameType` of two wildcards equates them.
+      if (!this.isProper(ab) || !this.isProper(bb)) return this.equal(ab, bb);
+      if (sameType(this.env, ab, bb)) return true;
+    }
+    return this.contained(a, b, x) && this.contained(b, a, y);
   }
 
   private step(): boolean {
