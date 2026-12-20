@@ -305,6 +305,43 @@ async function runSnippet(source: string, className: string): Promise<string> {
   return result;
 }
 
+/**
+ * Run `fn` with the classes the compilation units `library` compile to known
+ * to the compiler, as classes of other compilations are: each unit is
+ * compiled against the ones before it. `fn` gets their class files.
+ */
+async function withLibrary<T>(library: string[], fn: (files: Uint8Array[]) => T | Promise<T>): Promise<T> {
+  const files: Uint8Array[] = [];
+  try {
+    for (const unit of library) {
+      files.push(...compileToClassFiles(unit).map(c => c.bytes));
+      const metas = files.map(f => parseClassMeta(f));
+      setKnownClassOwners([..._shimRegistryCache!.owners, ...metas.map(m => m.name)]);
+      setMethodRegistry({ ..._shimRegistryCache!.reg, ...buildMethodRegistry(metas) });
+      setClassInfo({ ..._shimRegistryCache!.info, ...buildClassInfo(metas) });
+    }
+    return await fn(files);
+  } finally {
+    resetMethodRegistry();
+    reloadShimRegistry();
+  }
+}
+
+/** `run()` of class `className` that `source` declares, compiled against `library` (see withLibrary), on 199xVM with the library's classes. */
+async function runWithLibrary(library: string[], source: string, className: string): Promise<string> {
+  await ensureRuntimeReady();
+  return withLibrary(library, files => {
+    const all = [...files, ...classFilesOf(compileSource(source))];
+    compilations.push(all);
+    const bundle = new Uint8Array(all.reduce((n, f) => n + 4 + f.length, 0));
+    let off = 0;
+    for (const f of all) { bundle.set(toBundle(f), off); off += 4 + f.length; }
+    const result = run_static(shimBundle!, bundle, className, "run", "()Ljava/lang/String;");
+    runs.set(compilations.length - 1, { className: className.replaceAll("/", "."), result });
+    return result;
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Lexer tests
 // ---------------------------------------------------------------------------
@@ -6252,6 +6289,83 @@ describe("Constant variables in each conversion context", () => {
       const source = `public class T { ${members} static String L(long x) { return "L" + x; } static String D(double x) { return "D" + x; } static String O(Object x) { return "O" + x + x.getClass().getSimpleName(); } static long R(long x) { return x; } ${methods} public static String run() { return ${contexts.map((_, i) => `c${i}()`).join(' + "|" + ')}; } }`;
       assert.equal(await runSnippet(source, "T"), expected[name]);
     });
+  }
+});
+
+describe("Members through subclasses, packages and enclosing classes (JLS 6.6, 7.5, 8.4.8, 15.11.2, 15.12.1)", () => {
+  // Each expected value is what javac 25 and HotSpot give, but where the name says javac rejects the program; a RegExp marks one javac rejects.
+  // A library is compilation units compiled before the program, whose classes it sees as class files of another compilation.
+  const L1 = ["package p;\nclass Hidden { public static class Nested { public int value() { return 3; } public static class Deep { public int d() { return 4; } } } public static int s = 5; public static int sm() { return 6; } }\npublic class PublicBase extends Hidden {}", "package p;\npublic class Pub { public static class N2 { public int k() { return 8; } } }", "package p;\npublic class Sub extends Pub {}"];
+  const L2 = ["package p;\npublic class Base { int f = 1; int m() { return 2; } static class N { int k() { return 3; } } static int sf = 4; static int sm() { return 5; } public int callM() { return m(); } }", "package q;\npublic class Middle extends p.Base {}", "package p;\npublic class Direct extends Base {}"];
+  const withLib: [string, string[], string, string | RegExp][] = [
+    ["a public member class of a class with package access, through a public subclass (JLS 6.6.1)", L1, "import p.PublicBase;\npublic class T { public static String run() { return \"\" + new PublicBase.Nested().value(); } }", "3"],
+    ["a member class of such a member class, through the public subclass", L1, "import p.PublicBase;\npublic class T { static PublicBase.Nested.Deep d = new PublicBase.Nested.Deep(); public static String run() { return \"\" + d.d(); } }", "4"],
+    ["static members of a class with package access, through a public subclass, by a qualified name", L1, "public class T { public static String run() { return \"\" + new p.PublicBase.Nested().value() + p.PublicBase.s + p.PublicBase.sm(); } }", "356"],
+    ["a public member class of a class with package access, inherited by a subclass of the public subclass", L1, "import p.PublicBase;\npublic class T extends PublicBase { public static String run() { return \"\" + new Nested().value(); } }", "3"],
+    ["a class extends a public member class named through the public subclass", L1, "import p.PublicBase;\npublic class T { static class S extends PublicBase.Nested {} public static String run() { return \"\" + new S().value(); } }", "3"],
+    ["a constructor reference and a class literal of a member class named through the public subclass", L1, "import java.util.function.*;\npublic class T { public static String run() { Supplier<p.PublicBase.Nested> s = p.PublicBase.Nested::new; return \"\" + s.get().value() + (Object) p.PublicBase.Nested.class.getSimpleName(); } }", "3Nested"],
+    ["a public member class of a public class, through a public subclass", L1, "public class T { public static String run() { return \"\" + new p.Sub.N2().k(); } }", "8"],
+    ["an import on demand of a type imports the member classes it declares, not those it inherits (JLS 7.5.2)", L1, "import p.PublicBase.*;\npublic class T { public static String run() { return \"\" + new Nested().value(); } }", /Cannot find symbol: class Nested/],
+    ["an import on demand of a public type does not import a member class it inherits", L1, "import p.Sub.*;\npublic class T { public static String run() { return \"\" + new N2().k(); } }", /Cannot find symbol: class N2/],
+    ["a member class named through its class with package access is not accessible", L1, "public class T { public static String run() { return \"\" + new p.Hidden.Nested().value(); } }", /Hidden is not public in p/],
+    ["a single-type import names a member class by its canonical name (JLS 7.5.1)", L1, "import p.PublicBase.Nested;\npublic class T { public static String run() { return \"\" + new Nested().value(); } }", /import requires canonical name for p\.Hidden\.Nested/],
+    ["a method with package access is not inherited across a class of another package (JLS 8.4.8)", L2, "package p;\npublic class T extends q.Middle { public static String run() { return \"\" + new T().m(); } }", /Cannot find symbol: method p\.T\.m\(\)/],
+    ["a method with package access inherited across another package is not one by a simple name", L2, "package p;\npublic class T extends q.Middle { int g() { return m(); } public static String run() { return \"\" + new T().g(); } }", /Cannot find symbol: method p\.T\.m\(\)/],
+    ["a field with package access is not inherited across a class of another package (JLS 8.3)", L2, "package p;\npublic class T extends q.Middle { int g() { return f; } public static String run() { return \"\" + new T().g(); } }", /f is not public in Base/],
+    ["a member class with package access is not inherited across a class of another package (JLS 8.5)", L2, "package p;\npublic class T extends q.Middle { public static String run() { return \"\" + new N().k(); } }", /Cannot find symbol: class N/],
+    ["static members with package access are not inherited across a class of another package", L2, "package p;\npublic class T extends q.Middle { public static String run() { return \"\" + sf + sm(); } }", /sf is not public in Base/],
+    ["a static field with package access is not a member of a class across another package", L2, "package p;\npublic class T extends q.Middle { public static String run() { return \"\" + T.sf; } }", /sf is not public in Base/],
+    ["super.m() finds no method with package access across a class of another package", L2, "package p;\npublic class T extends q.Middle { int g() { return super.m(); } public static String run() { return \"\" + new T().g(); } }", /Cannot find symbol: method q\.Middle\.m\(\)/],
+    ["a method of the package overrides one with package access across a class of another package (JLS 8.4.8.1)", L2, "package p;\npublic class T extends q.Middle { int m() { return 9; } public static String run() { return \"\" + ((Base) new T()).m() + new T().callM(); } }", "99"],
+    ["@Override on a method that overrides one with package access across another package", L2, "package p;\npublic class T extends q.Middle { @Override int m() { return 9; } public static String run() { return \"\" + new T().m(); } }", "9"],
+    ["a nested class of the package overrides a method with package access across another package", L2, "package p;\npublic class T { static class S extends q.Middle { int m() { return 7; } } public static String run() { Base b = new S(); return \"\" + b.m() + new S().m(); } }", "77"],
+    ["members with package access are used through a cast to their class", L2, "package p;\npublic class T extends q.Middle { int g() { return ((Base) this).m() + ((Base) this).f; } public static String run() { return \"\" + new T().g(); } }", "3"],
+    ["members with package access are inherited through a class of their package", L2, "package p;\npublic class T extends Direct { public static String run() { return \"\" + new T().m() + new T().f + new N().k() + sf; } }", "2134"],
+    ["a single-static-import of members a public subclass inherits from a class with package access (JLS 7.5.3)", L1, "import static p.PublicBase.s;\nimport static p.PublicBase.sm;\npublic class T { public static String run() { return \"\" + s + sm(); } }", "56"],
+    ["a static-import-on-demand of members a public subclass inherits from a class with package access (JLS 7.5.4)", L1, "import static p.PublicBase.*;\npublic class T { public static String run() { return \"\" + s + sm(); } }", "56"],
+    ["a static import of a class with package access is not accessible", L1, "import static p.Hidden.s;\npublic class T { public static String run() { return \"\" + s; } }", /Hidden is not public in p/],
+    ["an import on demand of a class with package access is not accessible", L1, "import p.Hidden.*;\npublic class T { public static String run() { return \"x\"; } }", /Hidden is not public in p/],
+    ["a static import names a member class by its canonical name", L1, "import static p.PublicBase.Nested.Deep.*;\npublic class T { public static String run() { return \"x\"; } }", /import requires canonical name for p\.Hidden\.Nested\.Deep/],
+    ["a single-type import names a member class of a member class by its canonical name", L1, "import p.PublicBase.Nested.Deep;\npublic class T { public static String run() { return \"x\"; } }", /import requires canonical name for p\.Hidden\.Nested\.Deep/],
+  ];
+  for (const [name, library, source, expected] of withLib) {
+    const className = /^package (\w+);/.exec(source) ? `${/^package (\w+);/.exec(source)![1]}/T` : "T";
+    if (expected instanceof RegExp) {
+      test(`rejects: ${name}`, async () => { await withLibrary(library, () => assert.throws(() => compileSource(source), expected)); });
+    } else {
+      test(name, async () => { assert.equal(await runWithLibrary(library, source, className), expected); });
+    }
+  }
+  const programs: [string, string, string | RegExp][] = [
+    ["T.super.f of a protected field of another package from an inner class, through an accessor (JLS 15.11.2)", "import java.util.ArrayList;\npublic class T extends ArrayList<String> { class In { int m() { return T.super.modCount; } } public static String run() { T t = new T(); t.add(\"a\"); return \"\" + t.new In().m(); } }", "1"],
+    ["T.super.m() from an inner class invokes the superclass's method nonvirtually (JLS 15.12.1)", "import java.util.ArrayList;\npublic class T extends ArrayList<String> { class In { int m() { return T.super.size(); } } public int size() { return 42; } public static String run() { T t = new T(); t.add(\"a\"); return \"\" + t.new In().m(); } }", "1"],
+    ["T.super.m() of a protected method of another package from an inner class", "import java.util.ArrayList;\npublic class T extends ArrayList<String> { class In { void m() { T.super.removeRange(0, 1); } } public static String run() { T t = new T(); t.add(\"a\"); t.add(\"b\"); t.new In().m(); return \"\" + t; } }", "[b]"],
+    ["T.super.f of a protected field assigned and incremented from an inner class", "import java.util.ArrayList;\npublic class T extends ArrayList<String> { class In { void m() { T.super.modCount = 7; T.super.modCount++; } } public static String run() { T t = new T(); t.new In().m(); return \"\" + t.modCount; } }", "8"],
+    ["super.f and T.super.m() in a lambda of T", "import java.util.ArrayList; import java.util.function.*;\npublic class T extends ArrayList<String> { IntSupplier s() { return () -> super.modCount + T.super.size(); } public int size() { return 42; } public static String run() { T t = new T(); t.add(\"a\"); return \"\" + t.s().getAsInt(); } }", "2"],
+    ["a method reference T.super::m from an inner class", "import java.util.ArrayList; import java.util.function.*;\npublic class T extends ArrayList<String> { class In { IntSupplier s() { return T.super::size; } } public int size() { return 42; } public static String run() { T t = new T(); t.add(\"a\"); return \"\" + t.new In().s().getAsInt(); } }", "1"],
+    ["B.super.f and B.super.m() select the superclass's field and method, not the ones B declares", "public class T { static class A { int f = 1; int g() { return 2; } } static class B extends A { int f = 10; int g() { return 20; } class In { int m() { return B.super.f + B.super.g(); } } } public static String run() { return \"\" + new B().new In().m(); } }", "3"],
+    ["T.super.f of protected fields of another package from an inner class", "import java.io.*;\npublic class T extends ByteArrayOutputStream { class In { int m() { return T.super.count + T.super.buf.length; } } public static String run() { return \"\" + new T().new In().m(); } }", "32"],
+    ["T.super.f from an inner class with a method of another subclass's parameter", "import java.util.ArrayList;\npublic class T extends ArrayList<String> { static class Other extends ArrayList<String> {} class In { int m(Other o) { return T.super.modCount; } } public static String run() { T t = new T(); t.add(\"a\"); t.add(\"b\"); return \"\" + t.new In().m(null); } }", "2"],
+    ["B.super.m() in a lambda of an inner class of B", "import java.util.function.*;\npublic class T { static class A { int g() { return 2; } } static class B extends A { int g() { return 5; } class In { IntSupplier m() { return () -> B.super.g() + B.this.g(); } } } public static String run() { return \"\" + new B().new In().m().getAsInt(); } }", "7"],
+    ["O.super.m() where O does not enclose the class is rejected", "public class T { static class O { } class In { int m() { return O.super.hashCode(); } } public static String run() { return \"x\"; } }", /Not an enclosing class: T\$O/],
+    ["a method named access$000 beside an accessor the compiler adds (javac rejects it for its own access$000)", "import java.util.ArrayList;\npublic class T extends ArrayList<String> { static int access$000(T t) { return -1; } class In { int m() { return modCount; } } public static String run() { T t = new T(); t.add(\"a\"); return \"\" + t.new In().m() + access$000(t); } }", "1-1"],
+    ["a method named access$000 that takes the accessor's parameter", "import java.util.ArrayList;\npublic class T extends ArrayList<String> { static int access$000(ArrayList<String> t) { return -1; } class In { int m() { return modCount; } } public static String run() { T t = new T(); t.add(\"a\"); return \"\" + t.new In().m() + access$000(t); } }", "1-1"],
+    ["a method named access$000 beside an accessor for B.super.m()", "public class T { static class A { int g() { return 2; } } static class B extends A { class In { int m() { return B.super.g(); } } static int access$000(B b) { return 0; } } public static String run() { return \"\" + new B().new In().m(); } }", "2"],
+    ["a method named lambda$run$0 beside a lambda of run (javac writes the method twice)", "import java.util.function.*;\npublic class T { static int lambda$run$0() { return 5; } public static String run() { IntSupplier s = () -> 7; return \"\" + s.getAsInt() + lambda$run$0(); } }", "75"],
+    ["an inner class's field named this$0", "public class T { class In { int this$0 = 4; int g() { return this$0 + h(); } } int h() { return 1; } public static String run() { return \"\" + new T().new In().g(); } }", "5"],
+    ["a local class's field named val$x beside the captured x (javac rejects it for its own val$x)", "public class T { public static String run() { int x = 3; class L { int val$x = 9; int g() { return x + val$x; } } return \"\" + new L().g(); } }", "12"],
+    ["a local variable named $assertionsDisabled does not hide the assertion status", "public class T { static int f(int x) { boolean $assertionsDisabled = true; assert x > 0 : \"neg\"; return x; } public static String run() { try { return \"\" + f(-1); } catch (AssertionError e) { return \"AE \" + e.getMessage(); } } }", "-1"],
+    ["a field named $assertionsDisabled beside the one an assertion adds (javac rejects it for its own)", "public class T { static boolean $assertionsDisabled = false; static int f(int x) { assert x > 0; return x; } public static String run() { return \"\" + f(-1) + $assertionsDisabled; } }", "-1false"],
+    ["an enum constructor's parameter named name", "public enum T { A(\"a\"), B(\"b\"); final String n; T(String name) { n = name + name(); } public static String run() { return A.n + B.n + valueOf(\"B\").ordinal(); } }", "aAbB1"],
+    ["an enum's own static field named $VALUES", "public enum T { A, B; static String $VALUES = \"s\"; public static String run() { return values().length + $VALUES; } }", "2s"],
+    ["an enum's own static field named $VALUES of another type", "public enum T { A; static int[] $VALUES; public static String run() { return \"\" + values().length; } }", "1"],
+  ];
+  for (const [name, source, expected] of programs) {
+    if (expected instanceof RegExp) {
+      test(`rejects: ${name}`, () => { assert.throws(() => compile(source), expected); });
+    } else {
+      test(name, async () => { assert.equal(await runSnippet(source, "T"), expected); });
+    }
   }
 });
 

@@ -13,9 +13,30 @@ export function accessOf(m: { isPrivate?: boolean; isProtected?: boolean; isPubl
 
 /**
  * Whether a member that class `owner` declares with access `access` is a
- * member of its subclass `cls` (JLS 8.2, 8.3, 8.4.8, 8.5): a private one is
- * not inherited, nor one with package access in another package.
+ * member of its subtype `cls` (JLS 8.2, 8.3, 8.4.8, 8.5). A class inherits
+ * the members of its direct superclass and superinterfaces, so membership
+ * holds at each step from `owner` down to `cls`, not between the two ends: a
+ * private member is not inherited, and one with package access only while
+ * each class on the way is in `owner`'s package, which is the superclass
+ * chain, as an interface has no member with package access (javac's
+ * `Symbol.isInheritedIn`). `superclassOf` gives a class's direct superclass.
  */
-export function isInherited(owner: string, access: number, cls: string): boolean {
-  return owner === cls || access !== 0 && (access !== 1 || packageOf(owner) === packageOf(cls));
+export function isInherited(owner: string, access: number, cls: string, superclassOf: (c: string) => string | undefined): boolean {
+  if (owner === cls || access >= 2) return true;
+  if (access === 0) return false;
+  let c: string | undefined = cls;
+  while (c && c !== owner && packageOf(c) === packageOf(owner)) c = superclassOf(c);
+  return c === owner;
+}
+
+/**
+ * Whether a method of class `cls` may override one that class `owner`
+ * declares with access `access` (JLS 8.4.8.1): one that is not private, and
+ * with package access only from `owner`'s package. Unlike membership, this
+ * asks of the two classes alone: a method with package access is overridden
+ * from its package even across a class of another package, which does not
+ * inherit it.
+ */
+export function mayOverride(owner: string, access: number, cls: string): boolean {
+  return access !== 0 && (access !== 1 || packageOf(owner) === packageOf(cls));
 }

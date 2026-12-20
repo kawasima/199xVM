@@ -13,6 +13,25 @@ const qualified = (name: string): Expr =>
   name.split(".").reduce<Expr | undefined>((object, part) => object ? { kind: "fieldAccess", object, field: part } : ident(part), undefined)!;
 const call = (object: Expr | undefined, method: string, args: Expr[]): Expr => ({ kind: "call", ...(object ? { object } : {}), method, args });
 const not = (operand: Expr): Expr => ({ kind: "unary", op: "!", operand });
+/**
+ * Static field `name` of class `decl`, named by the class's binary name, which
+ * no variable of the source can hide as it could a simple name (JLS 6.4.1).
+ */
+const staticField = (decl: ClassDecl, name: string): Expr => ({ kind: "fieldAccess", object: { kind: "typeRef", type: { className: decl.name } }, field: name });
+
+/**
+ * The name of a member the compiler adds to a class: the first of `nth(start)`,
+ * `nth(start + 1)`, ... that `taken` does not reject. The source may name its
+ * own members so (JLS 3.8), and a class may not have two fields or two
+ * methods with one name and descriptor (JVMS 4.5, 4.6).
+ */
+export function syntheticName(nth: (n: number) => string, start: number, taken: (name: string) => boolean): string {
+  for (let n = start; ; n++) if (!taken(nth(n))) return nth(n);
+}
+
+/** A name for a field the compiler adds to class `decl`: `base`, with `$` appended while the class declares a field so named. */
+const syntheticFieldName = (decl: ClassDecl, base: string): string =>
+  syntheticName(n => base + "$".repeat(n), 0, x => decl.fields.some(f => f.name === x));
 const and = (left: Expr, right: Expr): Expr => ({ kind: "binary", op: "&&", left, right });
 const assignField = (name: string, value: Expr): Stmt => ({ kind: "exprStmt", expr: { kind: "assign", target: field(name), value } });
 
@@ -194,7 +213,7 @@ function lowerEnum(decl: ClassDecl): void {
   const array: Type = { array: self };
   const constants = decl.fields.filter(f => f.isEnumConstant);
   const values: FieldDecl = {
-    name: "$VALUES", type: array, isStatic: true, isPrivate: true, isFinal: true, isSynthetic: true,
+    name: syntheticFieldName(decl, "$VALUES"), type: array, isStatic: true, isPrivate: true, isFinal: true, isSynthetic: true,
     initializer: { kind: "arrayInit", type: { array: self }, elements: constants.map(c => ident(c.name)) },
   };
   decl.fields.push(values);
@@ -202,7 +221,7 @@ function lowerEnum(decl: ClassDecl): void {
   decl.methods.push(
     {
       name: "values", returnType: array, params: [], isStatic: true, isPublic: true,
-      body: [{ kind: "return", value: { kind: "cast", type: array, expr: call(ident("$VALUES"), "clone", []) } }],
+      body: [{ kind: "return", value: { kind: "cast", type: array, expr: call(staticField(decl, values.name), "clone", []) } }],
     },
     {
       name: "valueOf", returnType: self, params: [{ name: "name", type: { className: "java.lang.String" } }], isStatic: true, isPublic: true,
@@ -219,8 +238,9 @@ function lowerEnum(decl: ClassDecl): void {
  * constructor through every constructor of the enum, ahead of its own arguments.
  */
 function lowerEnumConstructors(decl: ClassDecl): void {
-  const name = "$enum$name";
-  const ordinal = "$enum$ordinal";
+  // Names with `#`, which no source can use.
+  const name = "#name";
+  const ordinal = "#ordinal";
   for (const m of decl.methods) {
     if (m.name !== "<init>") continue;
     m.isPrivate = true;
@@ -247,6 +267,7 @@ function lowerEnumConstructors(decl: ClassDecl): void {
 function lowerStatements(top: ClassDecl): void {
   for (const decl of allClasses([top])) {
     let asserts = false;
+    const disabledName = syntheticFieldName(decl, "$assertionsDisabled");
     const rewrite = (n: Node) => forEachNode(n, s => {
       if (s.kind === "tryCatch" && s.resources.length > 0) {
         for (const r of s.resources) {
@@ -260,7 +281,7 @@ function lowerStatements(top: ClassDecl): void {
         const error: Expr = { kind: "newExpr", className: "java.lang.AssertionError", args: s.message ? [s.message] : [] };
         // The assertion stays a condition of its own, which a boolean is the target of, as javac types it.
         const check: Stmt = { kind: "if", cond: s.cond, then: [], else_: [{ kind: "throw", expr: error }] };
-        replaceNode(s, { kind: "if", cond: not(ident("$assertionsDisabled")), then: [check] });
+        replaceNode(s, { kind: "if", cond: not(staticField(decl, disabledName)), then: [check] });
       }
     });
     for (const m of decl.methods) m.body.forEach(rewrite);
@@ -270,7 +291,7 @@ function lowerStatements(top: ClassDecl): void {
     }
     if (!asserts) continue;
     const disabled: FieldDecl = {
-      name: "$assertionsDisabled", type: "boolean", isStatic: true, isFinal: true, isSynthetic: true,
+      name: disabledName, type: "boolean", isStatic: true, isFinal: true, isSynthetic: true,
       ...(decl.kind === "interface" ? { isPublic: true } : {}),
       initializer: not(call({ kind: "classLit", type: { className: top.name } }, "desiredAssertionStatus", [])),
     };

@@ -113,6 +113,8 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     }
     return undefined;
   };
+  /** The direct superclass of class `c`. */
+  const superclassOf = (c: string): string | undefined => classes.get(c)?.superClass ?? getKnownClassInfo(c)?.superClass;
   const ofInterface = (c: string) => {
     const decl = classes.get(c);
     return decl ? decl.kind === "interface" || decl.kind === "annotation" : !!getKnownClassInfo(c)?.isInterface;
@@ -127,7 +129,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       const decl = classes.get(c);
       const f = decl ? decl.fields.find(f => f.name === name) : getKnownClassInfo(c)?.fields[name];
       if (!f) return false;
-      if (isInherited(c, accessOf(f, ofInterface(c)), cls)) found = { owner: c, name, ...(decl ? { decl: f as FieldDecl } : {}) };
+      if (isInherited(c, accessOf(f, ofInterface(c)), cls, superclassOf)) found = { owner: c, name, ...(decl ? { decl: f as FieldDecl } : {}) };
       return true;
     });
     return found;
@@ -150,14 +152,17 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   const memberType = (cls: string, name: string): string | undefined => {
     let found: string | undefined;
     inHierarchy(cls, c => {
-      const decl = classes.get(c);
-      const member = decl
-        ? decl.nestedClasses.find(n => !n.isLocal && n.simpleName === name)?.name
-        : isClass(`${c}$${name}`) ? `${c}$${name}` : undefined;
-      if (member && isInherited(c, classAccess(member), cls)) found = member;
+      const member = declaredMemberType(c, name);
+      if (member && isInherited(c, classAccess(member), cls, superclassOf)) found = member;
       return member !== undefined;
     });
     return found;
+  };
+  /** The member type `name` that class `cls` declares (JLS 8.5): the one a canonical name names (JLS 6.7). */
+  const declaredMemberType = (cls: string, name: string): string | undefined => {
+    const decl = classes.get(cls);
+    if (decl) return decl.nestedClasses.find(n => !n.isLocal && n.simpleName === name)?.name;
+    return isClass(`${cls}$${name}`) ? `${cls}$${name}` : undefined;
   };
   /** The class whose body declares class `c`, if it is a member class (JLS 8.5). */
   const outerOf = (c: string): string | undefined => {
@@ -179,14 +184,17 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     return c;
   };
   /**
-   * Why class `cls` is not accessible in the body of class `from`, as javac
-   * says it, or none where it is (JLS 6.6.1): a member class is, if the class
-   * declaring it is and its access lets it be.
+   * Why class `cls` is not accessible in the body of class `from` by its own
+   * access, as javac says it, or none where it is (JLS 6.6.1). A member class
+   * is accessible if, besides, the type it is named as a member of is, which
+   * need not be the class that declares it: a public member class of a class
+   * with package access is accessible as a member of a public subclass of
+   * that class. So a qualified name is checked a step at a time, each member
+   * as the member of the type before it (`memberAccess`), and a canonical name
+   * with each class that encloses it (`canonicalAccessError`).
    */
   const typeAccessError = (from: string, cls: string): string | undefined => {
     const outer = outerOf(cls);
-    const outerError = outer && typeAccessError(from, outer);
-    if (outerError) return outerError;
     const name = cls.slice(Math.max(cls.lastIndexOf("/"), cls.lastIndexOf("$")) + 1);
     const where = outer ? outer.slice(Math.max(outer.lastIndexOf("/"), outer.lastIndexOf("$")) + 1) : packageOf(cls).slice(0, -1).replace(/\//g, ".");
     switch (classAccess(cls)) {
@@ -202,42 +210,65 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         return `${name} has protected access in ${where}`;
     }
   };
+  /** Why class `cls`, named by its canonical name, is not accessible in the body of class `from`: it or a class enclosing it is not. */
+  const canonicalAccessError = (from: string, cls: string): string | undefined => {
+    const outer = outerOf(cls);
+    return (outer && canonicalAccessError(from, outer)) || typeAccessError(from, cls);
+  };
   /** The class whose body `scope` is in. */
   const classIn = (scope: Scope | undefined): string => {
     for (let s = scope; s; s = s.parent) if (s.cls) return s.cls.name;
     return tops[0]?.name ?? "";
   };
-  /** `cls`, which a name in `scope` names; an error where it is not accessible there (JLS 6.6). */
-  const accessibleType = (scope: Scope | undefined, cls: string): string => {
-    const error = typeAccessError(classIn(scope), cls);
-    if (error) throw new Error(error);
+  /** `cls`, unless `error` says why it is not accessible in `scope` (JLS 6.6). */
+  const accessible = (scope: Scope | undefined, cls: string, error: (from: string, cls: string) => string | undefined): string => {
+    const why = error(classIn(scope), cls);
+    if (why) throw new Error(why);
     return cls;
   };
+  /** The member type `name` of `cls`, which is accessible in `scope`, if it has one; an error where that is not (JLS 6.6.1). */
+  const memberAccess = (scope: Scope | undefined, cls: string, name: string): string | undefined => {
+    const member = memberType(cls, name);
+    return member && accessible(scope, member, typeAccessError);
+  };
 
-  /** The class a simple type name names in `scope` (JLS 6.5.5.1). */
+  /**
+   * The class a simple type name names in `scope` (JLS 6.5.5.1); an error
+   * where it is not accessible there. A member type of a class the name is in
+   * the body of is checked as a member of that class, an imported class
+   * where its import is declared (JLS 7.5).
+   */
   const resolveSimple = (scope: Scope | undefined, name: string): string | undefined => {
     for (let s = scope; s; s = s.parent) {
-      const local = s.types?.get(name) ?? (s.cls && memberType(s.cls.name, name));
+      const local = s.types?.get(name) ?? (s.cls && memberAccess(scope, s.cls.name, name));
       if (local) return local;
     }
-    const unit = unitTypes.get(name) ?? tops[0]?.importMap.get(name);
+    const unit = unitTypes.get(name);
     if (unit) return unit;
+    // An import is accessible where it is declared, which is checked there.
+    const imported = tops[0]?.importMap.get(name);
+    if (imported) return imported;
     // The classes of the unit's package are in scope, ahead of the classes imported on demand (JLS 6.4.1, 7.4.1).
     const pkg = tops[0]?.packageName;
     if (pkg && isClass(`${pkg}/${name}`)) return `${pkg}/${name}`;
     const imports = tops[0]?.packageImports ?? ["java/lang"];
     const matches = new Set<string>();
     for (const pkg of imports) {
-      // `import p.*` imports p's classes, `import T.*` T's member types.
+      // `import p.*` imports p's classes, `import T.*` the member types T declares, as javac takes it.
       // Of the classes it names, only accessible ones are imported (JLS 7.5.2).
-      const candidate = isClass(pkg) ? memberType(pkg, name) : `${pkg}/${name}`;
-      if (candidate && isClass(candidate) && !typeAccessError(classIn(scope), candidate)) matches.add(candidate);
+      const candidate = isClass(pkg) ? declaredMemberType(pkg, name) : `${pkg}/${name}`;
+      if (candidate && isClass(candidate) && !canonicalAccessError(classIn(scope), candidate)) matches.add(candidate);
     }
     if (matches.size > 1) throw new Error(`Ambiguous class name '${name}': found in ${[...matches].join(" and ")}`);
     return matches.values().next().value;
   };
 
-  /** The class a qualified name `a.b.C` names (JLS 6.5.5.2): a type and its member types, or a package and a class in it. */
+  /**
+   * The class a qualified name `a.b.C` names (JLS 6.5.5.2): a type and its
+   * member types, or a package and a class in it; an error where one of them
+   * is not accessible in `scope`, each member type as a member of the type
+   * before it.
+   */
   const resolveQualified = (scope: Scope | undefined, name: string): string | undefined => {
     const segments = name.split(".");
     let cls = resolveSimple(scope, segments[0]);
@@ -245,13 +276,13 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (cls === undefined) {
       for (; i <= segments.length && cls === undefined; i++) {
         const candidate = segments.slice(0, i).join("/");
-        if (i > 1 && isClass(candidate)) cls = candidate;
+        if (i > 1 && isClass(candidate)) cls = accessible(scope, candidate, typeAccessError);
       }
       i--;
       if (cls === undefined) return undefined;
     }
     for (; i < segments.length; i++) {
-      const member = memberType(cls, segments[i]);
+      const member = memberAccess(scope, cls, segments[i]);
       if (!member) return undefined;
       cls = member;
     }
@@ -262,7 +293,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (name.includes("/") || classes.has(name)) return name;
     const resolved = name.includes(".") ? resolveQualified(scope, name) : resolveSimple(scope, name);
     if (resolved === undefined) throw new Error(`Cannot find symbol: class ${name}`);
-    return accessibleType(scope, resolved);
+    return resolved;
   };
 
   /**
@@ -455,7 +486,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       return;
     }
     const type = resolveSimple(scope, e.name);
-    if (type) typeNameOf.set(e, accessibleType(scope, type));
+    if (type) typeNameOf.set(e, type);
   };
 
   /** A field access whose qualifier names a type or package may name a type itself (JLS 6.5.2). */
@@ -473,13 +504,13 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         fieldOf.set(e, field);
         return;
       }
-      const member = memberType(owner, e.field);
-      if (member) typeNameOf.set(e, accessibleType(scope, member));
+      const member = memberAccess(scope, owner, e.field);
+      if (member) typeNameOf.set(e, member);
       return;
     }
     // A package name: `java.util` in `java.util.List`.
     const path = packagePath(e);
-    if (path && isClass(path)) typeNameOf.set(e, accessibleType(scope, path));
+    if (path && isClass(path)) typeNameOf.set(e, accessible(scope, path, typeAccessError));
   };
 
   const packagePath = (e: Expr): string | undefined => {
@@ -524,7 +555,12 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       case "this": case "super":
         if (e.qualifier) e.qualifier = resolveClassName(scope, e.qualifier);
         return NONE;
-      case "typeRef": e.type = resolveType(scope, e.type); return NONE;
+      case "typeRef": {
+        e.type = resolveType(scope, e.type);
+        // A class type names its class, as a qualifier of its static members.
+        if (typeof e.type === "object" && "className" in e.type && !e.type.typeVar) typeNameOf.set(e, e.type.className);
+        return NONE;
+      }
       case "classLit": e.type = resolveType(scope, e.type); return NONE;
       case "instanceof": {
         expr(e.expr, scope, frame);
@@ -769,6 +805,23 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (decl.permittedSubclasses.length === 0) throw new Error(`Sealed class ${decl.simpleName} must have subclasses`);
   }
   for (const top of tops) enterMembers(top, undefined, undefined);
+  // An import names a type by its canonical name (JLS 6.7, 7.5): a member type by the class that declares it,
+  // not by a subclass that inherits it. The type must be accessible, with each class enclosing it.
+  // A type this compiler does not know is left to where it is used.
+  const unit = tops[0];
+  const importedTypes = unit ? [...unit.importMap.values(), ...unit.staticImports.map(i => i.owner), ...unit.packageImports] : [];
+  for (const cls of importedTypes) {
+    if (isClass(cls)) {
+      const error = canonicalAccessError(unit!.name, cls);
+      if (error) throw new Error(error);
+      continue;
+    }
+    const [top, ...members] = cls.split("$");
+    if (members.length === 0) continue;
+    let inherited: string | undefined = isClass(top) ? top : undefined;
+    for (const m of members) inherited = inherited && memberType(inherited, m);
+    if (inherited) throw new Error(`import requires canonical name for ${inherited.replace(/[/$]/g, ".")}`);
+  }
   try {
     for (const top of tops) bodies(top, undefined, undefined);
   } finally {

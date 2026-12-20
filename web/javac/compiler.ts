@@ -54,8 +54,8 @@ import { BoundSet } from "./infer.js";
 import type { InferenceEnv } from "./infer.js";
 import { bindUnit, capturesOf, symOf, typeNameOf, writtenTypesOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
-import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences } from "./lower.js";
-import { accessOf, isInherited, packageOf } from "./access.js";
+import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences, syntheticName } from "./lower.js";
+import { accessOf, isInherited, mayOverride, packageOf } from "./access.js";
 import { childrenOf, containsNode, forEachNode, type Node } from "./tree.js";
 import { computeCodeLimits, methodDescriptorSlots } from "./code-limits.js";
 import { canCompleteNormally, checkFlow, isEffectivelyFinal } from "./flow.js";
@@ -1563,7 +1563,8 @@ function outermostClass(ctx: CompileContext, cls: string): string {
  * javac says it after the member's name, or none where it can (JLS 6.6). As javac takes
  * them, membership is part of it: a private member is one only of the class
  * that declares it (JLS 8.2), and a member with package access only of
- * classes in its package (JLS 8.4.8). A protected instance member or
+ * the subclasses reached from it through classes of its package (JLS 8.4.8),
+ * so `via` must be one. A protected instance member or
  * constructor is used from another package only in the body of a subclass S
  * of `owner`, through S or a subclass of it: `super(...)` and an anonymous
  * class are, `new C(...)` is not (JLS 6.6.2).
@@ -1575,7 +1576,7 @@ function accessError(ctx: CompileContext, owner: string, access: number, isStati
     case 0:
       return site.via === owner && outermostClass(ctx, site.from) === outermostClass(ctx, owner) ? undefined : `has private access in ${simpleNameOf(owner)}`;
     case 1:
-      return packageOf(site.via) === packageOf(owner) && packageOf(site.from) === packageOf(owner)
+      return packageOf(site.from) === packageOf(owner) && isInherited(owner, access, site.via, c => superClassOf(ctx.classSupers, c))
         ? undefined : `is not public in ${simpleNameOf(owner)}; cannot be accessed from outside package`;
     default:
       for (let s: string | undefined = site.from; s; s = enclosingClass(ctx, s)) {
@@ -1602,9 +1603,10 @@ function protectedAccessibleIn(ctx: CompileContext, cls: string, owner: string, 
  * overridden ones included, see `notOverridden`. Signatures with one erasure
  * need not be override-equivalent, nor override-equivalent ones have one
  * erasure: a type variable's erasure is its first bound's (JLS 4.6). A
- * private method, a static method of an interface or a method of another
- * package that is neither public nor protected is a member only of the class
- * that declares it (JLS 8.4.8, 9.4.1). Of Object's methods, an interface has
+ * private method or a static method of an interface is a member only of the
+ * class that declares it, and a method with package access only of the
+ * subclasses reached from it through classes of its package (JLS 8.4.8,
+ * 9.4.1). Of Object's methods, an interface has
  * the public instance ones, as abstract methods of its own (JLS 9.2); see
  * `overridesFrom`.
  */
@@ -1617,7 +1619,7 @@ function inheritedMethods(ctx: CompileContext, self: ClassType, supers: string[]
     for (const m of declaredMethods(ctx, owner, name)) {
       if (m.name === "<init>" || m.name === "<clinit>") continue;
       if (isInterface && owner === "java/lang/Object" && (m.access !== 3 || m.isStatic)) continue;
-      if (owner !== own && (m.isStatic && m.isInterface || !isInherited(owner, m.access, own ?? ctx.className))) continue;
+      if (owner !== own && (m.isStatic && m.isInterface || !isInherited(owner, m.access, own ?? ctx.className, c => superClassOf(ctx.classSupers, c)))) continue;
       const key = `${m.name}/${m.paramTypes.length}`;
       byName.set(key, [...byName.get(key) ?? [], memberWith(m, as)]);
     }
@@ -1653,7 +1655,7 @@ function notOverridden(ctx: CompileContext, fromClass: boolean, g: Member[]): Me
  */
 function overridesFrom(ctx: CompileContext, fromClass: boolean, sub: Member, sup: Member): boolean {
   const [s, p] = [sub.m, sup.m];
-  if (s === p || s.owner === p.owner || !isInherited(p.owner, p.access, s.owner) || !isSubsignature(sub, sup)) return false;
+  if (s === p || s.owner === p.owner || !mayOverride(p.owner, p.access, s.owner) || !isSubsignature(sub, sup)) return false;
   if (s.isInterface && !p.isInterface) return !fromClass && p.owner === "java/lang/Object";
   if (isClassSupertype(ctx, p.owner, s.owner)) return true;
   return fromClass && p.isInterface && !s.isInterface && !s.isAbstract;
@@ -2277,6 +2279,7 @@ type InvokeKind = "static" | "virtual" | "special";
  * Compile `args` for `target` and invoke `method` through a symbolic
  * reference to `owner`. The reference is an InterfaceMethodref exactly when
  * `owner` is an interface, which also turns a virtual call into invokeinterface.
+ * `self` is the class whose `super` a call goes through; see emitMemberInsn.
  */
 function emitInvoke(
   ctx: CompileContext,
@@ -2287,6 +2290,7 @@ function emitInvoke(
   target: ResolvedMethodCandidate,
   inv: InvocationType,
   args: Expr[],
+  self?: string,
 ): void {
   compileCallArgs(ctx, emitter, args, target.paramTypes, target.varargs, inv.paramTypes);
   const desc = "(" + target.paramTypes.map(typeToDescriptor).join("") + ")" + typeToDescriptor(target.returnType);
@@ -2294,7 +2298,7 @@ function emitInvoke(
     ? isInterfaceType(ctx, owner)
     : target.isInterface;
   const op = kind === "static" ? 0xb8 : kind === "special" ? 0xb7 : isInterface ? 0xb9 : 0xb6;
-  emitMemberInsn(ctx, emitter, op, { cls: owner, name: method, desc, isInterface }, target.owner, target.access ?? 3);
+  emitMemberInsn(ctx, emitter, op, { cls: owner, name: method, desc, isInterface }, target.owner, target.access ?? 3, self);
 }
 
 /** A symbolic reference to a field or method (JVMS 4.4.2): its class, name and descriptor. */
@@ -2305,11 +2309,16 @@ interface MemberRef {
   isInterface?: boolean;
 }
 
-/** A static method a class declares that performs field or method instruction `op` on `ref` for a class nested in it; see emitMemberInsn. */
+/**
+ * A static method a class declares that performs field or method instruction
+ * `op` on `ref` for a class nested in it, on an object of class `self` where
+ * the instruction goes through `self`'s `super`; see emitMemberInsn.
+ */
 interface Accessor {
   name: string;
   op: number;
   ref: MemberRef;
+  self?: string;
 }
 
 const isStaticInsn = (op: number) => op === 0xb2 || op === 0xb3 || op === 0xb8;
@@ -2317,24 +2326,37 @@ const isFieldInsn = (op: number) => op >= 0xb2 && op <= 0xb5;
 
 /**
  * Emit field or method instruction `op` on `ref`, a member that class
- * `owner` declares with access `access`. A protected member of another
- * package may be accessible in a class only as it is in the body of a class
- * enclosing it (JLS 6.6.2.1), which the JVM does not allow (JVMS 5.4.4):
- * then the innermost such class declares a static accessor that performs
- * the instruction, taking what it takes and leaving what it leaves, and the
- * class invokes that, as javac's access$NNN methods do.
+ * `owner` declares with access `access`. Three classes are apart here: the
+ * one that declares the member, the one `ref` names it by (JLS 13.1), and
+ * the class of the object an instance instruction takes, which for an
+ * access through `super` or `T.super` is `self`, this class or T, and is
+ * otherwise `ref`'s. The JVM may then ask for the instruction to be in
+ * another class than this one, an enclosing class it is accessible in:
+ * a protected member of another package is accessible in an inner class
+ * of a subclass (JLS 6.6.2.1), but to the JVM only in a subclass, through
+ * an object of that subclass (JVMS 5.4.4); and `T.super.m()` invokes
+ * `m` nonvirtually on T's object, which only T may do (JVMS 6.5
+ * invokespecial). The innermost class that may then declares a static
+ * accessor that performs the instruction, taking what it takes and leaving
+ * what it leaves, and this class invokes that, as javac's access$NNN
+ * methods do.
  */
-function emitMemberInsn(ctx: CompileContext, emitter: BytecodeEmitter, op: number, ref: MemberRef, owner: string, access: number): void {
-  const accessibleIn = (cls: string) => protectedAccessibleIn(ctx, cls, owner, isStaticInsn(op), ref.cls);
+function emitMemberInsn(ctx: CompileContext, emitter: BytecodeEmitter, op: number, ref: MemberRef, owner: string, access: number, self?: string): void {
+  const accessibleIn = (cls: string) => protectedAccessibleIn(ctx, cls, owner, isStaticInsn(op), self ?? ref.cls);
   let host: string | undefined;
-  if (access === 2 && op !== 0xb7 && !accessibleIn(ctx.className)) {
+  if (op === 0xb7 && self && self !== ctx.className) host = self;
+  else if (access === 2 && op !== 0xb7 && !accessibleIn(ctx.className)) {
     for (let cls = enclosingClass(ctx, ctx.className); cls && !host; cls = enclosingClass(ctx, cls)) if (accessibleIn(cls)) host = cls;
   }
   if (host) {
     const accessors = ctx.accessors.get(host) ?? [];
     ctx.accessors.set(host, accessors);
-    let accessor = accessors.find(a => a.op === op && a.ref.cls === ref.cls && a.ref.name === ref.name && a.ref.desc === ref.desc);
-    if (!accessor) accessors.push(accessor = { name: `access$${String(accessors.length).padStart(3, "0")}`, op, ref });
+    let accessor = accessors.find(a => a.op === op && a.self === self && a.ref.cls === ref.cls && a.ref.name === ref.name && a.ref.desc === ref.desc);
+    if (!accessor) {
+      const declared = ctx.classDecls.get(host)?.methods.map(m => m.name) ?? [];
+      const name = syntheticName(n => `access$${String(n).padStart(3, "0")}`, accessors.length, n => declared.includes(n) || accessors.some(a => a.name === n));
+      accessors.push(accessor = { name, op, ref, ...(self ? { self } : {}) });
+    }
     emitter.emitInvoke(0xb8, ctx.cp.addMethodref(host, accessor.name, accessorDescriptor(accessor)));
     return;
   }
@@ -2343,9 +2365,29 @@ function emitMemberInsn(ctx: CompileContext, emitter: BytecodeEmitter, op: numbe
   if (isFieldInsn(op)) { emitter.emit(op); emitter.emitU16(index); } else emitter.emitInvoke(op, index);
 }
 
+const syntheticFieldNames = new WeakMap<ClassDecl, Map<string, string>>();
+
+/**
+ * The name of the field class `decl` keeps `base` in: `this$0` for its
+ * enclosing instance, `val$x` for captured variable x, with `$` appended
+ * while the class declares a field so named or has given the name to another,
+ * as javac names them. Another class reads the field by this name too.
+ */
+function syntheticFieldName(decl: ClassDecl, base: string): string {
+  let names = syntheticFieldNames.get(decl);
+  if (!names) syntheticFieldNames.set(decl, names = new Map());
+  let name = names.get(base);
+  if (name === undefined) {
+    const given = new Set(names.values());
+    name = syntheticName(n => base + "$".repeat(n), 0, x => given.has(x) || decl.fields.some(f => f.name === x));
+    names.set(base, name);
+  }
+  return name;
+}
+
 /** The descriptor of `accessor`: what its instruction takes, the object first for an instance member, and what it leaves. */
-function accessorDescriptor({ op, ref }: Accessor): string {
-  const object = isStaticInsn(op) ? "" : `L${ref.cls};`;
+function accessorDescriptor({ op, ref, self }: Accessor): string {
+  const object = isStaticInsn(op) ? "" : `L${self ?? ref.cls};`;
   if (op === 0xb2 || op === 0xb4) return `(${object})${ref.desc}`;
   if (op === 0xb3 || op === 0xb5) return `(${object}${ref.desc})V`;
   return `(${object}${ref.desc.slice(1)}`;
@@ -2649,19 +2691,18 @@ interface FieldTarget {
   field: ResolvedField;
   valueType: Type;
   receiver?: Expr;
+  /** The class whose `super` the field is accessed through; see emitMemberInsn. */
+  self?: string;
 }
 
 /** The field `object.field` names. */
 function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: string): FieldTarget {
   // `super.f` and `T.super.f` name a field of the superclass of this class or of T, in this object or T's (JLS 15.11.2).
   if (object.kind === "super") {
-    const decl = ctx.classDecls.get(object.qualifier ?? ctx.className);
-    if (!decl || decl.kind === "interface") throw new Error(`Not an enclosing class: ${(object.qualifier ?? ctx.className).split("/").join(".")}`);
-    const sup = decl.superType ?? { className: decl.superClass };
+    const { self, superType: sup, receiver } = superOf(ctx, object.qualifier);
     const resolved = requireField(ctx, sup.className, field);
     const valueType = resolved.isStatic ? resolved.type : memberType(ctx, resolved.type, resolved.owner, sup);
-    const receiver: Expr = object.qualifier ? { kind: "this", qualifier: object.qualifier } : { kind: "this" };
-    return { owner: sup.className, name: field, field: resolved, valueType, receiver };
+    return { owner: sup.className, name: field, field: resolved, valueType, receiver, self };
   }
   const classRef = staticClassRefOf(ctx, object);
   if (classRef) {
@@ -2675,6 +2716,22 @@ function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: stri
   // The field is a member of the captured type of the expression (JLS 15.11.1).
   const valueType = resolved.isStatic ? resolved.type : memberType(ctx, resolved.type, resolved.owner, captured(ctx, objType));
   return { owner, name: field, field: resolved, valueType, receiver: object };
+}
+
+/**
+ * What `super` or `T.super` stands for, as the qualifier of a field access or
+ * method invocation (JLS 15.11.2, 15.12.1): the superclass of `self`, this
+ * class or T, which must enclose it, as a member of which the member is
+ * looked up, and `self`'s object, `this` or `T.this`, which it is used on.
+ */
+function superOf(ctx: CompileContext, qualifier: string | undefined): { self: string; superType: ClassType; receiver: Expr } {
+  const self = qualifier ?? ctx.className;
+  let encloses = false;
+  for (let c: string | undefined = ctx.className; c && !encloses; c = enclosingClass(ctx, c)) encloses = c === self;
+  const decl = ctx.classDecls.get(self);
+  if (!encloses || !decl || decl.kind === "interface") throw new Error(`Not an enclosing class: ${self.split("/").join(".")}`);
+  const receiver: Expr = self === ctx.className ? { kind: "this" } : { kind: "this", qualifier: self };
+  return { self, superType: decl.superType ?? { className: decl.superClass }, receiver };
 }
 
 /** The class whose body declares `cls`, if any. */
@@ -2704,7 +2761,7 @@ function localAccess(ctx: CompileContext, sym: LocalSym): LocalVar | FieldTarget
   if (local) return local;
   if (capturesOf.get(ctx.decl)?.includes(sym)) {
     const type = localType(ctx, sym);
-    const name = `val$${sym.name}`;
+    const name = syntheticFieldName(ctx.decl, `val$${sym.name}`);
     return { owner: ctx.className, name, field: { type, isStatic: false, owner: ctx.className, access: 0 }, valueType: type, receiver: { kind: "this" } };
   }
   throw new Error(`Cannot find symbol: variable ${sym.name}`);
@@ -2765,7 +2822,7 @@ function emitThis(ctx: CompileContext, emitter: BytecodeEmitter, qualifier?: str
   emitter.emitAload(fromSlot ? ctx.outerSlot! : 0);
   for (const decl of path.slice(fromSlot ? 1 : 0)) {
     emitter.emit(0xb4); // getfield
-    emitter.emitU16(ctx.cp.addFieldref(decl.name, "this$0", `L${decl.outer};`));
+    emitter.emitU16(ctx.cp.addFieldref(decl.name, syntheticFieldName(decl, "this$0"), `L${decl.outer};`));
   }
 }
 
@@ -2830,7 +2887,7 @@ function requireName(ctx: CompileContext, name: string, node?: Expr): LocalVar |
 
 /** Emit field instruction `op` on the field `target` names. */
 function emitFieldInsn(ctx: CompileContext, emitter: BytecodeEmitter, op: number, target: FieldTarget): void {
-  emitMemberInsn(ctx, emitter, op, { cls: target.owner, name: target.name, desc: typeToDescriptor(target.field.type) }, target.field.owner, target.field.access);
+  emitMemberInsn(ctx, emitter, op, { cls: target.owner, name: target.name, desc: typeToDescriptor(target.field.type) }, target.field.owner, target.field.access, target.self);
 }
 
 /** Read the field `target` names. */
@@ -4253,7 +4310,9 @@ function emitFunctionObject(
   // A lambda in a constructor's prologue cannot use the object, which is not yet initialized (JLS 8.8.7.1).
   const needsThis = !ctx.ownerIsStatic && !ctx.early;
   // As javac names them: an initializer's lambdas take `new` or `static` for the method name.
-  const implName = `lambda$${{ "<init>": "new", "<clinit>": "static" }[ctx.method.name] ?? ctx.method.name}$${ctx.lambdaCounter.value++}`;
+  const prefix = `lambda$${{ "<init>": "new", "<clinit>": "static" }[ctx.method.name] ?? ctx.method.name}$`;
+  const implName = syntheticName(n => `${prefix}${n}`, ctx.lambdaCounter.value, x => ctx.decl.methods.some(m => m.name === x));
+  ctx.lambdaCounter.value = Number(implName.slice(prefix.length)) + 1;
   const captureParams = captures.map((sym): ParamDecl => {
     const decl = { name: sym.name, type: localType(ctx, sym) };
     symOf.set(decl, sym);
@@ -4560,6 +4619,8 @@ interface CallTarget {
   method: ResolvedMethodCandidate;
   /** The receiver, which a static method's invocation evaluates and discards (JLS 15.12.4.1). */
   receiver?: Expr;
+  /** The class whose `super` the method is invoked through; see emitMemberInsn. */
+  self?: string;
 }
 
 /**
@@ -4642,18 +4703,19 @@ function resolveCallIn(ctx: CompileContext, expr: Expr & { kind: "call" }): Call
   if (object.kind === "super") {
     if (ctx.ownerIsStatic) throw noCurrentInstance(ctx, "variable super", "super");
     const qualifier = object.qualifier;
-    if (qualifier && !isInterfaceType(ctx, qualifier)) {
-      throw new Error(`${qualifier.replace(/\//g, ".")}.super.${expr.method}() of an enclosing class is not supported`);
+    if (!qualifier || !isInterfaceType(ctx, qualifier)) {
+      const { self, superType, receiver } = superOf(ctx, qualifier);
+      const method = resolve(superType.className, superType, { unqualified: true });
+      return method.isStatic ? { kind: "static", owner: superType.className, method }
+        : { kind: "special", owner: superType.className, method, receiver, self };
     }
-    if (qualifier && !(ctx.decl.interfaces ?? []).includes(qualifier)) {
+    if (!(ctx.decl.interfaces ?? []).includes(qualifier)) {
       throw new Error(`Not an enclosing class or a direct superinterface: ${qualifier.replace(/\//g, ".")}`);
     }
-    const owner = qualifier ?? ctx.superClass;
-    const receiver = qualifier
-      ? ctx.decl.interfaceTypes?.find(t => t.className === qualifier) ?? { className: qualifier }
-      : ctx.decl.superType ?? { className: owner };
-    const method = resolve(owner, receiver, { unqualified: true });
-    return method.isStatic ? { kind: "static", owner, method } : { kind: "special", owner, method, receiver: { kind: "this" } };
+    // `I.super.m()` invokes the method of direct superinterface I on this object (JLS 15.12.1).
+    const receiver = ctx.decl.interfaceTypes?.find(t => t.className === qualifier) ?? { className: qualifier };
+    const method = resolve(qualifier, receiver, { unqualified: true });
+    return method.isStatic ? { kind: "static", owner: qualifier, method } : { kind: "special", owner: qualifier, method, receiver: { kind: "this" } };
   }
   const typeName = object.kind === "typeRef" ? classRefOf(ctx, object.type) : staticClassRefOf(ctx, object);
   if (typeName) {
@@ -4706,7 +4768,7 @@ function compileCall(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr &
       emitCheckcast(ctx, emitter, { className: call.owner });
     }
   }
-  emitInvoke(ctx, emitter, call.kind, call.owner, expr.method, target, inv, expr.args);
+  emitInvoke(ctx, emitter, call.kind, call.owner, expr.method, target, inv, expr.args, call.self);
   // Erasure casts the value to the type its context expects, or to its own where the context expects no reference type
   // (JLS 4.6), and a discarded value to none, as javac does.
   if (context === "void" || target.returnType === "void") return target.returnType;
@@ -5790,8 +5852,8 @@ function compileMethod(classCtx: CompileContext, method: MethodDecl): CompiledCo
       emitter.emitU16(ctx.cp.addFieldref(ctx.className, name, typeToDescriptor(type)));
     };
     // Stored before the superclass's constructor runs, which may call a method that uses them.
-    if (extras.outer) store("this$0", { className: extras.outer }, () => emitter.emitAload(outerSlot!));
-    extras.captures.forEach((sym, i) => store(`val$${sym.name}`, symType(sym), () => emitLoadLocalByType(emitter, captureSlots[i], symType(sym))));
+    if (extras.outer) store(syntheticFieldName(ctx.decl, "this$0"), { className: extras.outer }, () => emitter.emitAload(outerSlot!));
+    extras.captures.forEach((sym, i) => store(syntheticFieldName(ctx.decl, `val$${sym.name}`), symType(sym), () => emitLoadLocalByType(emitter, captureSlots[i], symType(sym))));
     if (!method.body.some(isConstructorCall)) compileCtorCall(ctx, emitter, { kind: "ctorCall", isSuper: true, args: [] });
   } else if (method.name === "<clinit>") {
     compileInitializers(ctx, emitter, true);
@@ -5978,9 +6040,19 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
   const superClass = cp.addClass(decl.superClass);
   const interfaces = (decl.interfaces ?? []).map(i => u2(cp.addClass(i)));
 
+  // A class file has one field and one method of each name and descriptor (JVMS 4.5, 4.6). Two the source
+  // declares are rejected before; where one the compiler adds meets one, the error is javac's.
+  const members = new Set<string>();
+  const unique = (kind: string, name: string, descriptor: string) => {
+    const key = `${kind} ${name} ${descriptor}`;
+    if (members.has(key)) throw new Error(`the symbol ${name} conflicts with a compiler-synthesized symbol in ${simpleNameOf(decl.name)}`);
+    members.add(key);
+  };
   const fields: number[][] = [];
-  const field = (flags: number, name: string, type: Type) =>
+  const field = (flags: number, name: string, type: Type) => {
+    unique("field", name, typeToDescriptor(type));
     fields.push([...u2(flags), ...u2(cp.addUtf8(name)), ...u2(cp.addUtf8(typeToDescriptor(type))), ...u2(0)]);
+  };
   for (const f of decl.fields) {
     const flags = memberAccess(f) | (f.isStatic ? 0x0008 : 0) | (f.isFinal ? 0x0010 : 0) | (f.isVolatile ? 0x0040 : 0)
       | (f.isTransient ? 0x0080 : 0) | (f.isSynthetic ? 0x1000 : 0) | (f.isEnumConstant ? 0x4000 : 0);
@@ -5988,12 +6060,14 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
   }
   checkDeclaration(ctx, decl);
   const extras = constructorExtras(ctx, decl.name);
-  if (extras.outer) field(0x1010, "this$0", { className: extras.outer }); // ACC_FINAL | ACC_SYNTHETIC
-  for (const sym of extras.captures) field(0x1012, `val$${sym.name}`, symType(sym)); // ACC_PRIVATE | ACC_FINAL | ACC_SYNTHETIC
+  if (extras.outer) field(0x1010, syntheticFieldName(decl, "this$0"), { className: extras.outer }); // ACC_FINAL | ACC_SYNTHETIC
+  for (const sym of extras.captures) field(0x1012, syntheticFieldName(decl, `val$${sym.name}`), symType(sym)); // ACC_PRIVATE | ACC_FINAL | ACC_SYNTHETIC
 
   const methods: number[][] = [];
-  const method = (flags: number, name: string, descriptor: string, attributes: number[][]) =>
+  const method = (flags: number, name: string, descriptor: string, attributes: number[][]) => {
+    unique("method", name, descriptor);
     methods.push([...u2(flags), ...u2(cp.addUtf8(name)), ...u2(cp.addUtf8(descriptor)), ...counted(attributes)]);
+  };
   const codeAttribute = (descriptor: string, isStatic: boolean, { code, exceptionTable }: CompiledCode) => {
     const entries = exceptionTable.map(e => [...u2(e.startPc), ...u2(e.endPc), ...u2(e.handlerPc), ...u2(e.catchType)]);
     const { maxStack, maxLocals } = computeCodeLimits(code, exceptionTable, i => cp.descriptorOf(i),
