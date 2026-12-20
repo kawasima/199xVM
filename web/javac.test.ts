@@ -6571,6 +6571,17 @@ describe("Type variables of class file signatures in scope, and wildcard bounds 
     {"name":"p/N$M","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1}],"signature":"<V:Ljava/lang/Object;>Ljava/lang/Object;","outer":"p/N"},
     {"name":"p/N$M$Deep","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Function"],"fields":[{"name":"this$1","descriptor":"Lp/N$M;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N$M;)V","accessFlags":1},{"name":"apply","descriptor":"(Ljava/lang/Object;)Ljava/lang/Object;","accessFlags":1,"signature":"(TV;)TK;"}],"signature":"Ljava/lang/Object;Ljava/util/function/Function<TV;TK;>;","outer":"p/N$M"},
   ] as ReturnType<typeof parseClassMeta>[];
+  test("an inner class of a class file read while another class of its outer class's name was known reads its signatures again once that class is gone", () => {
+    const restore = addKnownClasses(buildMethodRegistry(metas), buildClassInfo(metas), metas.map(m => m.name));
+    try {
+      // While p.N declares X, not K, N.In's get() of type K does not parse.
+      const otherN = addKnownClasses({}, buildClassInfo([{ ...metas[0], signature: "<X:Ljava/lang/Object;>Ljava/lang/Object;" }]), []);
+      try {
+        compileSource(`import p.N; public class T { public static String run() { N<String> n = new N<>("ok"); Object o = n.new In().get(); return "" + o; } }`);
+      } finally { otherN(); }
+      compileSource(`import p.N; public class T { public static String run() { N<String> n = new N<>("ok"); String s = n.new In().get(); return s; } }`);
+    } finally { restore(); }
+  });
   // Each expected value is what javac 25 gives (it compiles each program against those class files); a RegExp marks a program it rejects.
   const signatures: [string, string, RegExp | undefined][] = [
     ["an inner class of a class file implements Supplier<K> of its outer class's K (JVMS 4.7.9.1)", "import p.N; import java.util.function.Supplier; public class T { public static String run() { N<String> n = new N<>(\"ok\"); Supplier<String> s = n.new In(); return s.get(); } }", undefined],
@@ -6879,6 +6890,13 @@ describe("Class files", () => {
     } finally { restore(); }
     assert.throws(() => compileSource(source), /Cannot find symbol: variable lib/);
     compileSource(`public class U { static int x() { return Integer.valueOf(1).intValue(); } }`);
+    // A class known by its name alone, given by an iterator, which gives it once.
+    const empty = `public class U { static Object x() { lib.Empty e = null; return e; } }`;
+    const restoreEmpty = addKnownClasses({}, {}, (function* () { yield "lib/Empty"; })());
+    try {
+      compileSource(empty);
+    } finally { restoreEmpty(); }
+    assert.throws(() => compileSource(empty), /Empty/);
   });
   test("a loaded method's type parameter bound may name a later one (JLS 6.3)", () => {
     // The Signature attribute javac writes for

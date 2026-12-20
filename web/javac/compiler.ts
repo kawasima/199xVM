@@ -20,6 +20,7 @@ import type {
 import {
   getKnownClassInfo,
   knownClassGeneric,
+  KnownClassesCache,
   knownClassVars,
   knownMethodsDeclaredBy,
   loadedGenericClass,
@@ -612,8 +613,8 @@ function mergeTernaryType(ctx: CompileContext, a: Type, b: Type, aExpr?: Expr, b
 // The generic forms of a loaded method and field, one for each declaration, since a type variable is the
 // type parameter that declares it (JLS 4.4): two methods with one Signature attribute declare type
 // parameters of their own. Those of a loaded class are the class registry's (loadedGenericClass).
-const parsedMethodSignatures = new WeakMap<MethodSig, GenericMethod | null>();
-const parsedFieldSignatures = new WeakMap<object, Type | null>();
+const parsedMethodSignatures = new KnownClassesCache<MethodSig, GenericMethod | null>();
+const parsedFieldSignatures = new KnownClassesCache<object, Type | null>();
 
 /**
  * The parameter types of a loaded method, as its descriptor gives them, but
