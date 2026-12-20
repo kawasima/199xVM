@@ -56,7 +56,7 @@ import type { Bindings, GenericClass, GenericMethod } from "./generics.js";
 import { capture, classesCastable, hasDistinctParameterizations, illFormedArgument, isSubtype, isUncheckedConvertible, lub, mentions, sameType, typeKey, typeText, upward, upwardSynthetic } from "./types.js";
 import { BoundSet } from "./infer.js";
 import type { InferenceEnv } from "./infer.js";
-import { bindUnit, capturesOf, createdOuterOf, genericClassOfDecl, symOf, typeNameOf, writtenTypesOf } from "./bind.js";
+import { bindCreatedBody, bindUnit, capturesOf, createdMemberClass, createdOuterOf, genericClassOfDecl, qualifiedBodies, symOf, typeNameOf, unboundBodies, writtenTypesOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
 import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences, syntheticName } from "./lower.js";
 import { accessOf, isInherited, mayOverride, membersNamed, packageOf } from "./access.js";
@@ -2777,32 +2777,36 @@ function iterationElementType(ctx: CompileContext, iterable: Type): Type {
   return arg ? upperBound(arg) : OBJECT_TYPE;
 }
 
-/** The class type `new C<...>(...)` creates, before a diamond's type arguments are inferred. */
-/** The class type `expr` creates (JLS 15.9.1): of an inner member class, a member of the type of its qualifying expression or of the type it is named in (`ClassType.outer`). */
+/**
+ * The class type `expr` creates (JLS 15.9.1), before a diamond's type
+ * arguments are inferred: of an inner member class, a
+ * member of the type of its qualifying expression or of the type it is named
+ * in (`ClassType.outer`). `o.new C()` creates the member class C of the
+ * class of the type of `o`; an inner class is a member of a class, and only
+ * the class of an intersection, its first bound, is one, so that is its
+ * erasure's. Of `o.new C() {...}`, this binds the anonymous class's body,
+ * which waits for C (bindCreatedBody).
+ */
 function newExprType(ctx: CompileContext, expr: Expr & { kind: "newExpr" }): ClassType {
-  const className = expr.outer ? innerClassOf(ctx, expr.outer, expr.className) : expr.className;
+  const qualifier = expr.outer && captured(ctx, inferType(ctx, expr.outer));
+  const owner = qualifier && toInternalClassName(ctx, qualifier);
+  if (expr.outer && !owner) throw new Error(`Cannot find symbol: class ${expr.className}`);
+  const className = owner ? createdMemberClass(expr, owner) : expr.className;
   const declaredIn = genericClassOf(ctx, className)?.outer;
   // The outer type is the parameterization of the class that declares the created class (javac's `asOuterSuper`).
-  const qualifier = declaredIn && expr.outer ? classTypeOf(captured(ctx, inferType(ctx, expr.outer))) : undefined;
+  const qualifierType = declaredIn && qualifier ? classTypeOf(qualifier) : undefined;
   const outer = !declaredIn ? undefined
-    : qualifier ? asSuper(genericEnv(ctx), qualifier, declaredIn) ?? { className: declaredIn } : createdOuterOf.get(expr);
-  return { className, ...expr.typeArgs ? { typeArgs: expr.typeArgs } : {}, ...outer ? { outer } : {} };
-}
-
-/** The inner member class `name` of the type of `outer`, which `outer.new name()` creates (JLS 15.9.1). */
-function innerClassOf(ctx: CompileContext, outer: Expr, name: string): string {
-  const owner = toInternalClassName(ctx, inferType(ctx, outer));
-  for (const cls of owner ? ownerSearchOrder(ctx, owner) : []) {
-    const binary = `${cls}$${name}`;
-    const decl = ctx.classDecls.get(cls);
-    const member = decl
-      ? decl.nestedClasses.find(n => !n.isLocal && n.simpleName === name)
-      : getKnownClassInfo(binary) && { name: binary, isStatic: !getKnownClassInfo(binary)!.outer };
-    if (!member) continue;
-    if (member.isStatic) throw new Error(`Qualified new of static class ${member.name.split("/").join(".")}`);
-    return member.name;
+    : qualifierType ? asSuper(genericEnv(ctx), qualifierType, declaredIn) ?? { className: declaredIn } : createdOuterOf.get(expr);
+  const created = { className, ...expr.typeArgs ? { typeArgs: expr.typeArgs } : {}, ...outer ? { outer } : {} };
+  if (expr.body && expr.outer) {
+    // The anonymous class extends C as a member of the type of `o`, which must be one that can be written, as javac requires.
+    if (created.outer && !isDenotable(created.outer)) {
+      throw new Error(`enclosing class type: ${typeText(created.outer)} is non-denotable, try casting to a denotable type`);
+    }
+    bindCreatedBody(expr, created);
+    ctx.classSupers.set(expr.body.name, expr.body.superClass);
   }
-  throw new Error(`Cannot find symbol: class ${name}`);
+  return created;
 }
 
 /** The class `expr` names when it is a type name, such as `Math` in `Math.abs(x)` (JLS 6.5.2). */
@@ -3929,11 +3933,11 @@ function inferType(ctx: CompileContext, expr: Expr, target?: Type): Type {
       return promoted;
     }
     case "newExpr": {
+      const created = newExprType(ctx, expr);
       if (expr.body) {
         if (expr.typeArgs?.length === 0) newExprInvocation(ctx, expr, target);
         return { className: expr.body.name };
       }
-      const created = newExprType(ctx, expr);
       return created.typeArgs?.length !== 0 ? created : newExprInvocation(ctx, expr, target).resultType;
     }
     case "call": return invocationOf(ctx, resolveCall(ctx, expr).method, target, expr).resultType;
@@ -4265,43 +4269,44 @@ function emitLoadLocal(ctx: CompileContext, emitter: BytecodeEmitter, sym: Local
 
 /**
  * What a constructor of `cls` takes besides the parameters it declares: the
- * enclosing instance of an inner class first (JLS 8.1.3, 15.9.2), and the
- * local variables a local or anonymous class captures last.
+ * enclosing instance of an inner class first (JLS 8.1.3, 15.9.2); then, of
+ * an anonymous class `o.new C() {...}`, the value of `o`, of C's enclosing
+ * class, which it passes on as the enclosing instance of its superclass
+ * (JLS 15.9.5.1); and the local variables a local or anonymous class
+ * captures last.
  */
-function constructorExtras(ctx: CompileContext, cls: string): { outer?: string; captures: LocalSym[] } {
+function constructorExtras(ctx: CompileContext, cls: string): { outer?: string; qualifier?: string; captures: LocalSym[] } {
   const decl = ctx.classDecls.get(cls);
   if (!decl) {
     const outer = getKnownClassInfo(cls)?.outer;
     return outer ? { outer, captures: [] } : { captures: [] };
   }
-  return { ...(decl.outer && !decl.isStatic ? { outer: decl.outer } : {}), captures: capturesOf.get(decl) ?? [] };
+  const qualifier = qualifiedBodies.has(decl) ? constructorExtras(ctx, decl.superClass).outer : undefined;
+  return { ...(decl.outer && !decl.isStatic ? { outer: decl.outer } : {}), ...qualifier ? { qualifier } : {}, captures: capturesOf.get(decl) ?? [] };
 }
 
 function constructorDescriptor(ctx: CompileContext, cls: string, params: Type[]): string {
-  const { outer, captures } = constructorExtras(ctx, cls);
-  const types = [...(outer ? [{ className: outer }] : []), ...params, ...captures.map(symType)];
+  const { outer, qualifier, captures } = constructorExtras(ctx, cls);
+  const types = [...[outer, qualifier].flatMap(c => c ? [{ className: c }] : []), ...params, ...captures.map(symType)];
   return "(" + types.map(typeToDescriptor).join("") + ")V";
 }
 
 /**
  * Invoke constructor `target` of `owner` on the object on the stack with
- * `args`, passing what `constructorExtras` adds: an explicit enclosing
- * instance `outer`, which must not be null (JLS 15.9.4), or else the
- * innermost one of the class around `owner`.
+ * `args`, passing what `constructorExtras` adds: the value of the qualifier
+ * `outer`, which must not be null (JLS 15.9.4), as the enclosing instance of
+ * an inner class or the qualifier an anonymous class takes, and otherwise
+ * the innermost enclosing instance of the class around `owner`.
  */
 function emitConstructorCall(ctx: CompileContext, emitter: BytecodeEmitter, owner: string, callee: { paramTypes: Type[]; varargs?: boolean }, inv: InvocationType, args: Expr[], outer?: Expr): void {
   const extras = constructorExtras(ctx, owner);
-  if (extras.outer) {
-    if (outer) {
-      compileExpr(ctx, emitter, outer);
-      emitter.emit(0x59); // dup
-      emitter.emitInvoke(0xb8, ctx.cp.addMethodref("java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;"));
-      emitter.emit(0x57); // pop
-    } else {
-      emitThis(ctx, emitter, extras.outer);
-    }
-  } else if (outer) {
-    throw new Error(`${owner.replace(/\//g, ".")} is not an inner class`);
+  if (extras.outer && !(outer && !extras.qualifier)) emitThis(ctx, emitter, extras.outer);
+  if (outer) {
+    if (!extras.outer && !extras.qualifier) throw new Error(`${owner.replace(/\//g, ".")} is not an inner class`);
+    compileExpr(ctx, emitter, outer);
+    emitter.emit(0x59); // dup
+    emitter.emitInvoke(0xb8, ctx.cp.addMethodref("java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+    emitter.emit(0x57); // pop
   }
   compileCallArgs(ctx, emitter, args, callee.paramTypes, callee.varargs, inv.paramTypes);
   for (const sym of extras.captures) emitLoadLocal(ctx, emitter, sym);
@@ -4381,6 +4386,20 @@ function notionalConstructor(iface: string): MethodOverload {
   };
 }
 
+/**
+ * Whether type argument `t` can be written (JLS 4.1, 15.9.5): no capture
+ * variable, intersection type or type variable with a lower bound is in it,
+ * in its type arguments or its outer type.
+ */
+function isDenotable(t: TypeArg): boolean {
+  if (isWildcard(t)) return t.bound === undefined || isDenotable(t.bound);
+  if (isArrayType(t as Type)) return isDenotable((t as { array: Type }).array);
+  const c = classTypeOf(t as Type);
+  if (!c) return true;
+  if (c.bounds || c.typeVar?.synthetic || c.typeVar?.lower) return false;
+  return (c.typeArgs ?? []).every(isDenotable) && (!c.outer || isDenotable(c.outer));
+}
+
 /** Anonymous classes whose supertype a diamond has inferred with a target type, which a later inference without one does not change. */
 const targetedAnonymousSupertypes = new WeakSet<ClassDecl>();
 
@@ -4392,15 +4411,7 @@ const targetedAnonymousSupertypes = new WeakSet<ClassDecl>();
 function setAnonymousSupertype(decl: ClassDecl, type: ClassType, targeted: boolean): void {
   if (targetedAnonymousSupertypes.has(decl)) return;
   if (targeted) targetedAnonymousSupertypes.add(decl);
-  const denotable = (t: TypeArg): boolean => {
-    if (isWildcard(t)) return t.bound === undefined || denotable(t.bound);
-    if (isArrayType(t as Type)) return denotable((t as { array: Type }).array);
-    const c = classTypeOf(t as Type);
-    if (!c) return true;
-    if (c.bounds || c.typeVar?.synthetic || c.typeVar?.lower) return false;
-    return (c.typeArgs ?? []).every(denotable);
-  };
-  if (!(type.typeArgs ?? []).every(denotable)) {
+  if (!(type.typeArgs ?? []).every(isDenotable)) {
     throw new Error(`cannot infer type arguments for ${simpleNameOf(type.className)}<>: ${typeText(type)} is not allowed as the supertype of an anonymous class`);
   }
   if (decl.superClass === "java/lang/Object" && decl.interfaces?.length) decl.interfaceTypes = [type];
@@ -5975,6 +5986,7 @@ function compileMethod(classCtx: CompileContext, method: MethodDecl): CompiledCo
   const isConstructor = method.name === "<init>";
   const extras = isConstructor ? constructorExtras(classCtx, classCtx.className) : { captures: [] };
   const outerSlot = extras.outer ? slot++ : undefined;
+  if (extras.qualifier) param(anonymousQualifiers.get(classCtx.decl), { className: extras.qualifier });
   for (const p of method.params) param(symOf.get(p), p.type);
   const captureSlots = extras.captures.map(sym => (param(sym, symType(sym)), slot - slotSize(symType(sym))));
   const ctx = methodContext(classCtx, method, vars, slot);
@@ -6059,9 +6071,19 @@ function compileInitializers(ctx: CompileContext, emitter: BytecodeEmitter, isSt
   }
 }
 
-/** The constructor of an anonymous class: it passes its arguments to the superclass constructor the creation chose (JLS 15.9.5.1). */
+/** The qualifier each anonymous class of `o.new C() {...}` takes, as its constructor reads it (constructorExtras). */
+const anonymousQualifiers = new WeakMap<ClassDecl, LocalSym>();
+
+/**
+ * The constructor of an anonymous class: it passes its arguments to the
+ * superclass constructor the creation chose, and the qualifier of `o.new
+ * C() {...}` as its enclosing instance, as `o.super(...)` (JLS 15.9.5.1).
+ */
 function anonymousConstructor(ctx: CompileContext): MethodDecl {
   const target = anonymousConstructorType(ctx, ctx.decl);
+  const qualifier = constructorExtras(ctx, ctx.className).qualifier;
+  const outer = qualifier && syntheticSym(ctx, "$q", { className: qualifier });
+  if (outer) anonymousQualifiers.set(ctx.decl, outer);
   const syms = target.params.map((type, i) => syntheticSym(ctx, `$p${i}`, type));
   const params = syms.map((sym): ParamDecl => {
     const p = { name: sym.name, type: sym.type! };
@@ -6070,7 +6092,7 @@ function anonymousConstructor(ctx: CompileContext): MethodDecl {
   });
   // It throws what the superclass constructor and its initializers throw (JLS 15.9.5.1, 11.2.3).
   const throwsTypes = [...target.throwsTypes, ...[...thrownByInitializers(ctx, false)].map(className => ({ className }))];
-  return { name: "<init>", returnType: "void", params, isStatic: false, ...target.typeParams.length ? { typeParams: target.typeParams } : {}, ...target.varargs ? { isVarargs: true } : {}, ...(throwsTypes.length ? { throwsTypes } : {}), body: [{ kind: "exprStmt", expr: { kind: "ctorCall", isSuper: true, args: syms.map(syntheticIdent) } }] };
+  return { name: "<init>", returnType: "void", params, isStatic: false, ...target.typeParams.length ? { typeParams: target.typeParams } : {}, ...target.varargs ? { isVarargs: true } : {}, ...(throwsTypes.length ? { throwsTypes } : {}), body: [{ kind: "exprStmt", expr: { kind: "ctorCall", isSuper: true, ...outer ? { outer: syntheticIdent(outer) } : {}, args: syms.map(syntheticIdent) } }] };
 }
 
 /** The access flags of a member as declared (JVMS 4.5, 4.6). */
@@ -6133,11 +6155,33 @@ function enclosingMethods(decls: ClassDecl[]): Map<ClassDecl, MethodDecl | null>
   return out;
 }
 
+/**
+ * Bind the bodies of the anonymous classes of qualified class instance
+ * creations `o.new C() {...}`, which extend the member class C of the type of
+ * `o` (JLS 15.9.1, bindCreatedBody): the code of each class that creates
+ * one is typed as it is compiled, and what it compiles to is not kept, as
+ * javac attributes a class before its flow is analyzed and its code is
+ * generated. A body bound declares classes that may have such bodies of
+ * their own. A class with none is not typed here.
+ */
+function bindCreatedBodies(decls: ClassDecl[]): void {
+  while (unboundBodies.size > 0) {
+    const creators = new Set(unboundBodies.values());
+    const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls), accessors: new Map() };
+    for (const decl of decls) if (creators.has(decl)) generateClassFile(decl, unit);
+    for (const [body, creator] of unboundBodies) {
+      // Every expression of a class is typed as it is compiled, so its code reaches every body it creates.
+      if (creators.has(creator)) throw new Error(`the anonymous class ${body.name} was not reached`);
+    }
+  }
+}
+
 /** Compile a compilation unit to the class files of its classes, outer classes first. */
 export function compileToClassFiles(source: string, implicitClassName?: string): { name: string; bytes: Uint8Array }[] {
   const tops = parseAll(lex(source), implicitClassName);
   lowerUnit(tops);
   const decls = bindUnit(tops);
+  bindCreatedBodies(decls);
   checkFlow(decls);
   const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls), accessors: new Map() };
   // A class's methods may ask the classes enclosing it for accessors (see emitMemberInsn): every class's are compiled first.
