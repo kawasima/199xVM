@@ -583,9 +583,28 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     newSym(scope, frame, p, p.name, p.type, !!p.isFinal);
   };
 
+  /**
+   * The frames a use of `sym` in `frame` reaches across: from `frame` out to
+   * the first that is the frame `sym` is declared in or one around it. That
+   * frame need not be around `frame`: a binding a guard introduces is
+   * declared in the guard's frame, and in scope after the guard too (JLS
+   * 6.3.1), where the frames between are only those out to the case's.
+   */
+  const across = (sym: LocalSym, frame: Frame): Frame[] => {
+    const frames: Frame[] = [];
+    for (let f: Frame | undefined = frame; f; f = f.parent) {
+      if (f === sym.frame) return frames;
+      frames.push(f);
+    }
+    const around = new Set<Frame>();
+    for (let f: Frame | undefined = sym.frame; f; f = f.parent) around.add(f);
+    const end = frames.findIndex(f => around.has(f));
+    return end < 0 ? frames : frames.slice(0, end);
+  };
+
   /** Record that `sym` is used where `frame` is, capturing it into each lambda and class between. */
   const use = (sym: LocalSym, frame: Frame): void => {
-    for (let f: Frame | undefined = frame; f && f !== sym.frame; f = f.parent) {
+    for (const f of across(sym, frame)) {
       if (f.guard) {
         mustBeEffectivelyFinal.push({ sym, reason: "a guard" });
         continue;
@@ -728,9 +747,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         exprs([e.target, e.value], scope, frame);
         // A guard may assign only the variables declared in it (JLS 14.11.1).
         const sym = symOf.get(e.target);
-        for (let f: Frame | undefined = frame; sym && f && f !== sym.frame; f = f.parent) {
-          if (f.guard) throw new Error(`Cannot assign to ${sym.name}, as it was not declared inside the guard`);
-        }
+        if (sym && across(sym, frame).some(f => f.guard)) throw new Error(`Cannot assign to ${sym.name}, as it was not declared inside the guard`);
         return NONE;
       }
       case "call":
