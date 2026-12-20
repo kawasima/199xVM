@@ -1,13 +1,18 @@
 import java.lang.classfile.*;
 import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.classfile.attribute.MethodParameterInfo;
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
-import java.nio.file.*;
+import java.io.DataInputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /**
- * Checks class files the web compiler produced, for web/javac.test.ts. Each
- * argument is a directory holding the classes of one compilation. Every method
+ * Checks class files the web compiler produced, for web/javac.test.ts. The
+ * compilations come on standard input, each one a label, its classes and what
+ * its `run()` returned (see `main`), so that no file is written for them. Every method
  * body is rebuilt through the Class-File API, which adds stack maps and computes
  * the frame sizes a method needs; a class whose max_stack or max_locals is
  * below those fails. The API finds branch targets in a class without stack maps
@@ -15,8 +20,8 @@ import java.util.*;
  * at its own version. The rebuilt class is then loaded, so that HotSpot verifies
  * it. Prints one line per class: "OK", "SKIP" when a class it needs is not on
  * the JDK, or "FAIL" and the reason; a missing class of the compilation
- * itself fails the class that needs it (see `missing`). A directory may also
- * hold a file `run.expected`: a class name on its first line, then what its
+ * itself fails the class that needs it (see `missing`). A compilation may
+ * also have a run: a class name on its first line, then what its
  * `static String run()` returned on 199xVM, which for an exception is
  * "ERROR: " and its simple class name. The method is run on HotSpot too, the
  * classes defined again so that it initializes them in its own order, and a
@@ -26,20 +31,38 @@ import java.util.*;
  * `Signatures`).
  */
 public class VerifyClasses {
+    /**
+     * Reads compilations from standard input until it ends, each one a text,
+     * its label; an int, the number of its classes, and for each a text, its
+     * binary name, and its bytes; then a text, its run, or the int -1 for
+     * none. An int is four bytes, big-endian, and bytes and a text are an
+     * int, their length, and as many bytes, a text's in UTF-8. Prints a line
+     * "label class result" for each class.
+     */
     public static void main(String[] args) throws Exception {
-        for (String arg : args) {
-            Path dir = Path.of(arg);
-            Map<String, byte[]> classes = new TreeMap<>();
-            Path expectedRun = dir.resolve("run.expected");
-            try (var files = Files.list(dir)) {
-                for (Path file : (Iterable<Path>) files::iterator) {
-                    if (file.equals(expectedRun)) continue;
-                    classes.put(file.getFileName().toString().replace(".class", ""), Files.readAllBytes(file));
-                }
+        DataInputStream in = new DataInputStream(new BufferedInputStream(System.in));
+        while (true) {
+            String label;
+            try {
+                label = text(in);
+            } catch (EOFException end) {
+                return;
             }
-            String run = Files.exists(expectedRun) ? Files.readString(expectedRun) : null;
-            verify(classes, run).forEach((name, result) -> System.out.println(dir.getFileName() + " " + name + " " + result.replace('\n', ' ')));
+            Map<String, byte[]> classes = new TreeMap<>();
+            for (int n = in.readInt(); n > 0; n--) classes.put(text(in), bytes(in));
+            String run = text(in);
+            verify(classes, run).forEach((name, result) -> System.out.println(label + " " + name + " " + result.replace('\n', ' ')));
         }
+    }
+
+    static byte[] bytes(DataInputStream in) throws IOException {
+        int length = in.readInt();
+        return length < 0 ? null : in.readNBytes(length);
+    }
+
+    static String text(DataInputStream in) throws IOException {
+        byte[] bytes = bytes(in);
+        return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
     }
 
     /**

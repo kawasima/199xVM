@@ -16,7 +16,7 @@
 // fails the run: no verdict is taken from it. Run `make javac` first, or
 // `make inference-diff SEED=n COUNT=n`.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -130,9 +130,6 @@ function program(name) {
 
 const dir = mkdtempSync(join(tmpdir(), "inference-diff-"));
 process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
-// Our class files, a directory for each program.
-const classDir = join(dir, "ours");
-mkdirSync(classDir);
 const programs = new Map();
 for (let i = 0; i < count; i++) {
   const name = `G${i}`;
@@ -172,27 +169,31 @@ j.setMethodRegistry(j.buildMethodRegistry(metas));
 j.setClassInfo(j.buildClassInfo(metas));
 
 // What ours says of each program: undefined where it accepts it, else its error.
+// The classes of each program ours accepts, as web/VerifyClasses.java reads them.
 const verdicts = new Map();
+const accepted = [];
+const int = (n) => { const b = Buffer.alloc(4); b.writeInt32BE(n); accepted.push(b); };
+const bytes = (b) => { int(b.length); accepted.push(Buffer.from(b)); };
+const text = (s) => bytes(Buffer.from(s, "utf8"));
 for (const [name, { source }] of programs) {
   try {
-    const out = join(classDir, name);
-    mkdirSync(out);
-    for (const c of j.compileToClassFiles(source, name)) writeFileSync(join(out, `${c.name.replaceAll("/", ".")}.class`), c.bytes);
+    const classes = j.compileToClassFiles(source, name);
+    text(name);
+    int(classes.length);
+    for (const c of classes) { text(c.name.replaceAll("/", ".")); bytes(c.bytes); }
+    int(-1);
     verdicts.set(name, undefined);
   } catch (e) { verdicts.set(name, e.message.split("\n")[0]); }
 }
 
-// The classes of each program ours accepts go through HotSpot's verifier (web/VerifyClasses.java): accepting a
-// program javac accepts is no agreement when its class files do not load.
+// They go through HotSpot's verifier: accepting a program javac accepts is no agreement when its class files do
+// not load.
 const unverified = new Map();
-const accepted = [...verdicts].filter(([, v]) => v === undefined).map(([n]) => n);
-for (let k = 0; k < accepted.length; k += 500) {
-  const run = spawnSync(bin("java"), [new URL("./VerifyClasses.java", import.meta.url).pathname, ...accepted.slice(k, k + 500).map(n => join(classDir, n))], { encoding: "utf8", maxBuffer: 1 << 30 });
-  if (run.error || run.status !== 0) throw new Error(`VerifyClasses failed: ${run.error?.message ?? `status ${run.status}`}\n${(run.stderr ?? "").slice(0, 2000)}`);
-  for (const line of run.stdout.split("\n")) {
-    const [n, cls, result, ...reason] = line.split(" ");
-    if (result === "FAIL" && !unverified.has(n)) unverified.set(n, `${cls}: ${reason.join(" ").slice(0, 200)}`);
-  }
+const run = spawnSync(bin("java"), [new URL("./VerifyClasses.java", import.meta.url).pathname], { input: Buffer.concat(accepted), encoding: "utf8", maxBuffer: 1 << 30 });
+if (run.error || run.status !== 0) throw new Error(`VerifyClasses failed: ${run.error?.message ?? `status ${run.status}`}\n${(run.stderr ?? "").slice(0, 2000)}`);
+for (const line of run.stdout.split("\n")) {
+  const [n, cls, result, ...reason] = line.split(" ");
+  if (result === "FAIL" && !unverified.has(n)) unverified.set(n, `${cls}: ${reason.join(" ").slice(0, 200)}`);
 }
 
 let differences = 0;

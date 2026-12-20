@@ -10,8 +10,10 @@ import javax.tools.*;
  * Checks VerifyClasses on class files javac writes and on copies made wrong
  * in one place each: what it is to find wrong fails, and what it cannot check
  * without a class missing from the JDK does not hide what it can. Run by
- * web/javac.test.ts; prints each case that went otherwise, and exits with 1
- * if one did.
+ * web/javac.test.ts, it prints "VerifyClassesTest: ok", or a line
+ * "VerifyClassesTest: " and the case for each case that went otherwise. Then
+ * it checks the compilations on standard input as VerifyClasses does, so that
+ * one JVM compiles and runs both.
  */
 public class VerifyClassesTest {
     static final String SOURCE = """
@@ -92,8 +94,8 @@ public class VerifyClassesTest {
         withoutIn.remove("K$In");
         expect("a nested class of the compilation missing", withoutIn, Map.of(), "K", "FAIL K InnerClasses: missing class K$In");
 
-        if (failures > 0) System.exit(1);
-        System.out.println("ok");
+        if (failures == 0) System.out.println("VerifyClassesTest: ok");
+        VerifyClasses.main(args);
     }
 
     /** Check that VerifyClasses reports for class `name` of `classes`, each of `changes` changed, a result starting with `expected`. */
@@ -103,7 +105,7 @@ public class VerifyClassesTest {
         String result = VerifyClasses.verify(changed, null).get(name);
         if (result == null || !result.startsWith(expected)) {
             failures++;
-            System.out.println(what + ": expected " + expected + ", got " + result);
+            System.out.println("VerifyClassesTest: " + what + ": expected " + expected + ", got " + result);
         }
     }
 
