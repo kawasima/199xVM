@@ -7,8 +7,10 @@
 // wildcard-parameterized types. Every program is compiled by javac (from
 // JAVA_HOME, else on the PATH) and by web/javac.js, or the build of it at the
 // path `compiler`, and each one that one of the two accepts and the other
-// rejects is printed, with what ours said. Run `make javac` first, or
-// `make inference-diff SEED=n COUNT=n`.
+// rejects is printed, with what ours said. With ECJ set to the path of an
+// Eclipse compiler jar, each such program also gets ecj's verdict, a second
+// reading of JLS 18 where javac's own order of resolution decides. Run
+// `make javac` first, or `make inference-diff SEED=n COUNT=n`.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -97,15 +99,20 @@ for (let i = 0; i < count; i++) {
   writeFileSync(join(dir, `${name}.java`), sources.get(name));
 }
 
-// javac reports every file it rejects in one run.
-const javac = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", "javac") : "javac";
-let report = "";
-try {
-  execFileSync(javac, ["-Xmaxerrs", "100000", "-nowarn", "-d", join(dir, "out"), ...[...sources.keys()].map(n => join(dir, `${n}.java`))], { encoding: "utf8", stdio: "pipe" });
-} catch (e) {
-  report = String(e.stderr ?? "");
+// Each compiler reports every file it rejects in one run.
+const files = [...sources.keys()].map(n => join(dir, `${n}.java`));
+function rejectedBy(command, args, pattern) {
+  try {
+    execFileSync(command, [...args, ...files], { encoding: "utf8", stdio: "pipe", maxBuffer: 1 << 28 });
+    return new Set();
+  } catch (e) {
+    return new Set((String(e.stdout ?? "") + String(e.stderr ?? "")).match(pattern) ?? []);
+  }
 }
-const rejectedByJavac = new Set(report.match(/G\d{4}(?=\.java:)/g) ?? []);
+const bin = (tool) => process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", tool) : tool;
+const rejectedByJavac = rejectedBy(bin("javac"), ["-Xmaxerrs", "100000", "-nowarn", "-d", join(dir, "out")], /G\d{4}(?=\.java:)/g);
+const rejectedByEcj = process.env.ECJ
+  && rejectedBy(bin("java"), ["-jar", process.env.ECJ, "--release", "25", "-proc:none", "-nowarn", "-d", "none"], /(?<=ERROR in \S*)G\d{4}(?=\.java)/g);
 
 const j = await import(process.argv[4] ? new URL(process.argv[4], `file://${process.cwd()}/`).href : new URL("./javac.js", import.meta.url).href);
 const metas = await j.parseJarMeta(new Uint8Array(readFileSync(new URL("../jdk-shim/bundle.bin", import.meta.url))));
@@ -119,7 +126,8 @@ for (const [name, source] of sources) {
   try { j.compile(source, name); ours = undefined; } catch (e) { ours = e.message.split("\n")[0]; }
   if ((ours !== undefined) === rejectedByJavac.has(name)) continue;
   differences++;
-  console.log(`${name}: javac ${rejectedByJavac.has(name) ? "rejects" : "accepts"}, ours ${ours === undefined ? "accepts" : `rejects: ${ours}`}`);
+  const ecj = rejectedByEcj ? `, ecj ${rejectedByEcj.has(name) ? "rejects" : "accepts"}` : "";
+  console.log(`${name}: javac ${rejectedByJavac.has(name) ? "rejects" : "accepts"}${ecj}, ours ${ours === undefined ? "accepts" : `rejects: ${ours}`}`);
   console.log(source.split("\n").filter(l => /static (void|<T)/.test(l)).join("\n"));
 }
-console.log(`seed ${seed}: javac rejects ${rejectedByJavac.size} of ${count} programs; ${differences} differ`);
+console.log(`seed ${seed}: javac rejects ${rejectedByJavac.size}${rejectedByEcj ? `, ecj ${rejectedByEcj.size},` : ""} of ${count} programs; ${differences} differ from javac`);

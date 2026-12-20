@@ -561,25 +561,38 @@ export class BoundSet {
    * javac accepts `pick(1, onlyA())` of `<X> X pick(X a, X b)` and
    * `<Y extends A> Y onlyA()`, where X is Object and Y a Y bounded by A,
    * which JLS 18.4 rejects, A & Y_X being no well-formed bound (JLS 4.9).
+   * Variables bound equal to each other are one variable, as javac merges
+   * them (InferenceContext.min) and ecj does too, where JLS 18.4 would give
+   * each its own Y and so make the set false.
    */
   private fresh(vs: TypeParam[]): boolean {
-    const uppers = vs.map(v => this.on(v)
+    const parent = new Map(vs.map(v => [v, v]));
+    const find = (v: TypeParam): TypeParam => parent.get(v) === v ? v : find(parent.get(v)!);
+    for (const v of vs) {
+      for (const b of this.on(v)) {
+        const [l, r] = [this.varOf(b.s), this.varOf(b.t)];
+        if (b.kind === "=" && l && r && parent.has(l) && parent.has(r)) parent.set(find(l), find(r));
+      }
+    }
+    const classes = [...new Set(vs.map(find))];
+    const uppers = classes.map(c => vs.filter(v => find(v) === c).flatMap(v => this.on(v)
       .filter(b => b.kind === "<:" && this.varOf(b.s) === v && this.varsIn(b.t).every(w => this.holds(v, b, w)))
-      .map(b => b.t));
-    const ys = vs.map((v, i) => uppers[i].some(u => mentions(u, p => vs.includes(p)))
-      ? { name: v.name.replace(/#\d+$/, ""), bounds: [] as Type[], synthetic: true } as TypeParam
+      .map(b => b.t)));
+    const ys = classes.map((c, i) => uppers[i].some(u => mentions(u, p => parent.has(p)))
+      ? { name: c.name.replace(/#\d+$/, ""), bounds: [] as Type[], synthetic: true } as TypeParam
       : undefined);
     const theta: Bindings = new Map();
     for (const v of this.vars) {
       const inst = this.instantiation(v);
       if (inst !== undefined) theta.set(v, inst);
     }
-    const insts: Type[] = [];
-    for (let i = 0; i < vs.length; i++) {
+    const insts = new Map<TypeParam, Type>();
+    for (let i = 0; i < classes.length; i++) {
       const y = ys[i];
       const inst = y ? typeVariable(y) : glb(this.env, uppers[i].map(u => substitute(u, theta)));
       if (!inst || !this.isProper(inst)) return this.fail();
-      theta.set(vs[i], insts[i] = inst);
+      insts.set(classes[i], inst);
+      for (const v of vs) if (find(v) === classes[i]) theta.set(v, inst);
     }
     // A Y's bounds, which may mention the other Ys, are their glb once every Y has them.
     ys.forEach((y, i) => { if (y) y.bounds = uppers[i].map(u => refreshTypeVars(substitute(u, theta))); });
@@ -587,7 +600,7 @@ export class BoundSet {
     if (glbs.some((g, i) => ys[i] && !g)) return this.fail();
     ys.forEach((y, i) => { if (y) y.bounds = glbs[i]!; });
     const second = this.copy();
-    for (let i = 0; i < vs.length; i++) if (!second.instantiateAs(vs[i], insts[i])) return this.fail();
+    for (const v of vs) if (!second.instantiateAs(v, insts.get(find(v))!)) return this.fail();
     return second.failed ? this.fail() : this.adopt(second);
   }
 
