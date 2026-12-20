@@ -58,7 +58,7 @@ export const createdOuterOf = new WeakMap<Expr, ClassType>();
  * themselves.
  */
 export function genericOuterOf(decl: ClassDecl, lookup: (cls: string) => ClassDecl | undefined): string | undefined {
-  if (!decl.outer || decl.isStatic || decl.isLocal || decl.kind !== "class") return undefined;
+  if (!decl.outer || !decl.hasEnclosingInstance || decl.isLocal || decl.kind !== "class") return undefined;
   const o = lookup(decl.outer);
   return o && (o.typeParams?.length || genericOuterOf(o, lookup)) ? decl.outer : undefined;
 }
@@ -444,7 +444,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         }
         return asOuter(self, declaredIn);
       }
-      fromStatic ||= !!s.isStatic || !!s.cls?.isStatic;
+      fromStatic ||= !!s.isStatic || !!s.cls && !s.cls.hasEnclosingInstance;
     }
     return { className: declaredIn };
   };
@@ -478,7 +478,12 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     register(decl);
     header(decl, outer);
   };
+  /** Add `decl` to the classes of the unit, whose binary names are distinct: two member types of one name in one body are one error (JLS 8.5, 9.5, 13.1). */
   const register = (decl: ClassDecl): void => {
+    if (classes.has(decl.name)) {
+      const shown = (name: string) => name.replace(/\//g, ".").replace(/\$/g, ".");
+      throw new Error(decl.outer ? `${decl.simpleName} is already defined in ${shown(decl.outer)}` : `duplicate class: ${shown(decl.name)}`);
+    }
     classes.set(decl.name, decl);
     order.push(decl);
   };
@@ -840,7 +845,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
 
   /** A class declared in a constructor's prologue has no enclosing instance of the class being constructed (JLS 8.1.3, 15.9.2). */
   const inPrologue = (decl: ClassDecl, frame: Frame): void => {
-    for (let f: Frame | undefined = frame; f && f.cls === frame.cls; f = f.parent) if (f.early) decl.isStatic = true;
+    for (let f: Frame | undefined = frame; f && f.cls === frame.cls; f = f.parent) if (f.early) decl.hasEnclosingInstance = false;
   };
 
   /**
@@ -883,7 +888,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   /** Whether class `cls` is an inner member class, which has an enclosing instance (JLS 8.1.3). */
   const isInner = (cls: string): boolean => {
     const decl = classes.get(cls);
-    return decl ? !decl.isStatic : !!getKnownClassInfo(cls)?.outer;
+    return decl ? !!decl.hasEnclosingInstance : !!getKnownClassInfo(cls)?.outer;
   };
 
   /** `scope` as it is now: the declarations later in its blocks are not in it (JLS 6.3). */

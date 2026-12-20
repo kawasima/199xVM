@@ -1296,12 +1296,12 @@ describe("Parser", () => {
 
   test("volatile on nested class is rejected", () => {
     assert.throws(() => parse(lex(`public class Outer { volatile static class Inner {} }`)),
-      /volatile.*transient.*not allowed/i);
+      /'volatile' is not allowed on class declarations/);
   });
 
   test("transient on nested interface is rejected", () => {
     assert.throws(() => parse(lex(`public class Outer { transient interface Inner {} }`)),
-      /volatile.*transient.*not allowed/i);
+      /'transient' is not allowed on interface declarations/);
   });
 
   test("private interface method without body is rejected", () => {
@@ -6666,6 +6666,65 @@ describe("Anonymous classes of qualified class instance creations (JLS 15.9.1, 1
       test(name, async () => { assert.equal(await runSnippet(source, "T"), expected); });
     }
   }
+});
+
+describe("Type declarations at top level, as members and in blocks (JLS 7.6, 8.1.3, 8.5, 8.9, 8.10, 9.5, 14.3)", () => {
+  // Each expected value is what javac 25 and HotSpot give; a RegExp marks a program javac rejects.
+  const programs: [string, string, string | RegExp][] = [
+    ["a member record and a member enum (#100)", "public class T { record P(String name, int x) {} enum Level { LOW, HIGH } public static String run() { return new P(\"a\", 1).name(); } }", "a"],
+    ["a member enum's values, valueOf and ordinal", "public class T { enum Level { LOW, HIGH } public static String run() { return \"\" + Level.values().length + Level.valueOf(\"HIGH\").ordinal() + Level.LOW; } }", "21LOW"],
+    ["a generic member record", "public class T { record Box<X>(X v) {} public static String run() { Box<String> b = new Box<>(\"q\"); return b.v() + b; } }", "qBox[v=q]"],
+    ["member types of one simple name in different classes", "public class T { static class A { record R(int x) {} } static class B { enum R { K } } public static String run() { return \"\" + new A.R(1).x() + B.R.K; } }", "1K"],
+    ["an inner class beside a member record and enum", "public class T { int base = 10; class In { int g() { return base + new R(2).x(); } } record R(int x) {} enum E { A } public static String run() { return \"\" + new T().new In().g() + E.A; } }", "12A"],
+    ["a member record and enum of a record", "public class T { record O(int a) { record I(int b) {} enum K { P } } public static String run() { return \"\" + new O.I(3).b() + O.K.P; } }", "3P"],
+    ["member types of an interface", "public class T { interface I { record R(int x) {} enum E { X } class C { int k() { return 5; } } interface J { int V = 6; } } public static String run() { return \"\" + new I.R(1).x() + I.E.X + new I.C().k() + I.J.V; } }", "1X56"],
+    ["a local class, which is inner, names the type variable of its static method", "public class T { static <X> String f(X v) { class L { X get() { return v; } } return \"\" + new L().get(); } public static String run() { return f(\"z\"); } }", "z"],
+    ["a local record, which is static, does not name the type variable of its method", "public class T { static <X> String f(X v) { record L(X x) {} return \"\"; } public static String run() { return f(\"z\"); } }", /non-static type variable X cannot be referenced from a static context/],
+    ["a member record does not name the type variable of its class", "public class T<X> { record R(X x) {} public static String run() { return \"\"; } }", /non-static type variable X cannot be referenced from a static context/],
+    ["a member enum does not name an instance field of its class", "public class T { int f = 1; enum E { A; int g() { return f; } } public static String run() { return \"\"; } }", /No enclosing instance of type T is in scope/],
+    ["a private member record of an interface", "interface I { private record R() {} }\npublic class T { public static String run() { return \"\"; } }", /'private' is not allowed on interface members/],
+    ["a protected member enum of an interface", "interface I { protected enum E { A } }\npublic class T { public static String run() { return \"\"; } }", /'protected' is not allowed on interface members/],
+    ["a static top-level class", "static class T { public static String run() { return \"\"; } }", /'static' is not allowed on top-level declarations/],
+    ["a private top-level record", "private record R() {}\npublic class T { public static String run() { return \"\"; } }", /'private' is not allowed on top-level declarations/],
+    ["a static local record", "public class T { public static String run() { static record L() {} return \"\"; } }", /'static' is not allowed on local declarations/],
+    ["a static local enum", "public class T { public static String run() { static enum L { A } return \"\"; } }", /'static' is not allowed on local declarations/],
+    ["a public local class", "public class T { public static String run() { public class L {} return \"\"; } }", /'public' is not allowed on local declarations/],
+    ["a local annotation interface", "public class T { public static String run() { @interface A {} return \"\"; } }", /An annotation interface cannot be local/],
+    ["a member class and a member record of one name", "public class T { static class R {} record R() {} public static String run() { return \"\"; } }", /R is already defined in T/],
+    ["a member enum and a member interface of one name", "public class T { enum R { A } interface R {} public static String run() { return \"\"; } }", /R is already defined in T/],
+    ["two top-level classes of one name", "class A {}\nclass A {}\npublic class T { public static String run() { return \"\"; } }", /duplicate class: A/],
+  ];
+  for (const [name, source, expected] of programs) {
+    if (expected instanceof RegExp) {
+      test(`rejects: ${name}`, () => { assert.throws(() => compile(source), expected); });
+    } else {
+      test(name, async () => { assert.equal(await runSnippet(source, "T"), expected); });
+    }
+  }
+
+  test("member types of an interface are public, so another package uses them and their implicit constructors (JLS 8.8.9, 8.10.4, 9.5)", async () => {
+    const library = ["package p;\npublic interface I { record R(int x) {} enum E { X } class C { public int k() { return 5; } } }"];
+    assert.equal(await runWithLibrary(library, "public class T { public static String run() { return \"\" + new p.I.R(1).x() + p.I.E.X + new p.I.C().k(); } }", "T"), "1X5");
+  });
+
+  test("the InnerClasses attribute gives each member type the flags javac gives it (JVMS 4.7.6)", () => {
+    const source = "public class T { record P(int x) {} enum L { A } class In {} interface I { record R(int x) {} enum E { X } class C {} interface J {} } }";
+    const flags = new Map<string, number>();
+    for (const file of classFilesOf(compile(source))) {
+      const { classAttrs, utf8Strings, classEntries } = parseClassFile(file);
+      const data = classAttrs.get("InnerClasses");
+      if (!data) continue;
+      const className = (i: number) => utf8Strings.get(classEntries.get(i) ?? 0) ?? "";
+      for (let k = 0, n = (data[0] << 8) | data[1]; k < n; k++) {
+        const at = 2 + k * 8;
+        flags.set(className((data[at] << 8) | data[at + 1]), (data[at + 6] << 8) | data[at + 7]);
+      }
+    }
+    assert.deepEqual(Object.fromEntries([...flags].filter(([n]) => n.startsWith("T$")).sort()), {
+      "T$I": 0x0608, "T$I$C": 0x0009, "T$I$E": 0x4019, "T$I$J": 0x0609, "T$I$R": 0x0019,
+      "T$In": 0x0000, "T$L": 0x4018, "T$P": 0x0018,
+    });
+  });
 });
 
 describe("Signature attributes (JVMS 4.7.9)", () => {

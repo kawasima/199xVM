@@ -41,6 +41,21 @@ interface Enclosing {
   staticContext: boolean;
 }
 
+/** Where a type is declared: in a compilation unit, as a member of a class or interface, or in a block (JLS 7.6, 8.5, 9.5, 14.3). */
+type DeclarationContext =
+  | { kind: "topLevel" }
+  | { kind: "member"; owner: Enclosing }
+  | { kind: "local"; owner: Enclosing };
+
+/** What a type declaration's context and modifiers make it (JLS 6.6.1, 8.1.3). */
+interface TypeDeclarationProperties {
+  access: ClassDecl["access"];
+  /** Inner: neither explicitly nor implicitly static, so the type variables around it are in scope in its body. */
+  inner: boolean;
+  /** Inner and not declared in a static context. */
+  hasEnclosingInstance: boolean;
+}
+
 /** Binary operators by precedence, loosest first (JLS 15.17–15.24). */
 const BINARY_LEVELS: TokenKind[][] = [
   [TokenKind.Or], [TokenKind.And], [TokenKind.BitOr], [TokenKind.BitXor], [TokenKind.BitAnd],
@@ -440,7 +455,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     // A compact compilation unit is in the unnamed package (JLS 7.3).
     if (packageName) fail("A compact source file cannot have a package declaration");
     const name = implicitClassName ?? "Main";
-    const decl = newClassDecl(name, name, "class", { isStatic: true, isFinal: true, isImplicit: true });
+    const decl = newClassDecl(name, name, "class", { isFinal: true, isImplicit: true });
     parseClassBodyMembers(decl, TokenKind.EOF);
     return [decl];
   }
@@ -449,7 +464,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     if (match(TokenKind.Semi)) continue;
     const mods = parseModifiers();
     if (!startsTypeDecl()) fail(`Expected a class, interface, enum or record declaration but got ${peek().kind} ("${peek().value}")`);
-    results.push(parseTypeDecl(mods, undefined));
+    results.push(parseTypeDecl(mods, { kind: "topLevel" }));
   }
   return results;
 
@@ -515,40 +530,63 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   }
 
   /**
-   * A class, interface, enum, record or annotation interface declaration
-   * (JLS 8.1, 8.9, 8.10, 9.1, 9.6), at top level, as a member of `outer`, or
-   * with `local` in a block.
+   * What a type declaration is, from where it is declared and the modifiers
+   * it has, before its body is read: the access it has, explicit or implicit,
+   * whether it is inner, and whether it has an enclosing instance. The
+   * modifiers its context does not allow are rejected here (JLS 7.6, 8.1.1,
+   * 8.1.3, 8.5, 8.9, 8.10, 9.1.1, 9.5, 14.3). Whether an enum is final or
+   * sealed waits for its constants (JLS 8.9).
    */
-  function parseTypeDecl(mods: Set<Modifier>, outer: Enclosing | undefined, local = false): ClassDecl {
-    // A local class or a member class not declared static is inner unless it is an interface, enum or record, or a member of an interface (JLS 8.1.3).
-    const inner = !!outer && peek().kind === TokenKind.KwClass && !mods.has("static")
-      && (local || outer.decl.kind !== "interface" && outer.decl.kind !== "annotation");
+  function resolveTypeDeclaration(kind: DeclKind, context: DeclarationContext, mods: Set<Modifier>): TypeDeclarationProperties {
+    checkModifiers(mods);
+    const what = kind === "annotation" ? "annotation interface" : kind;
+    const reject = (m: Modifier, where = `${what} declarations`): never => { throw new Error(`'${m}' is not allowed on ${where}`); };
+    for (const m of ["default", "synchronized", "volatile", "transient", "native"] as Modifier[]) if (mods.has(m)) reject(m);
+    if ((kind === "interface" || kind === "annotation") && mods.has("final")) reject("final");
+    // A record class is final, and an enum class final or sealed by its constants (JLS 8.9, 8.10).
+    if (kind === "record" || kind === "enum") {
+      for (const m of ["abstract", "sealed", "non-sealed", ...(kind === "enum" ? ["final"] : [])] as Modifier[]) if (mods.has(m)) reject(m);
+    }
+    if (context.kind === "topLevel") {
+      for (const m of ["protected", "private", "static"] as Modifier[]) if (mods.has(m)) reject(m, "top-level declarations");
+      return { access: accessOf(mods), inner: false, hasEnclosingInstance: false };
+    }
+    if (context.kind === "local") {
+      if (kind === "annotation") throw new Error("An annotation interface cannot be local");
+      for (const m of ["public", "protected", "private", "static"] as Modifier[]) if (mods.has(m)) reject(m, "local declarations");
+      // A local class is inner; a local interface, enum or record is static (JLS 8.1.3, 14.3).
+      const inner = kind === "class";
+      return { access: undefined, inner, hasEnclosingInstance: inner && !context.owner.staticContext };
+    }
+    // A member of an interface is public and static (JLS 9.5).
+    if (context.owner.decl.kind === "interface" || context.owner.decl.kind === "annotation") {
+      for (const m of ["protected", "private"] as Modifier[]) if (mods.has(m)) reject(m, "interface members");
+      return { access: "public", inner: false, hasEnclosingInstance: false };
+    }
+    // A member interface, enum or record of a class is static, and a member class is unless declared static (JLS 8.1.3, 8.5.1).
+    const inner = kind === "class" && !mods.has("static");
+    return { access: accessOf(mods), inner, hasEnclosingInstance: inner };
+  }
+
+  /**
+   * A class, interface, enum, record or annotation interface declaration
+   * (JLS 8.1, 8.9, 8.10, 9.1, 9.6) in `context`.
+   */
+  function parseTypeDecl(mods: Set<Modifier>, context: DeclarationContext): ClassDecl {
+    const kind: DeclKind = match(TokenKind.KwClass) ? "class" : match(TokenKind.KwInterface) ? "interface"
+      : match(TokenKind.KwEnum) ? "enum" : matchWord("record") ? "record"
+      : (expect(TokenKind.At), expect(TokenKind.KwInterface), "annotation");
+    const { access, inner, hasEnclosingInstance } = resolveTypeDeclaration(kind, context, mods);
+    const outer = context.kind === "topLevel" ? undefined : context.owner;
     return withinDeclaration({ kind: "class", inner }, () => {
-      checkModifiers(mods);
-      const kind: DeclKind = match(TokenKind.KwClass) ? "class" : match(TokenKind.KwInterface) ? "interface"
-        : match(TokenKind.KwEnum) ? "enum" : matchWord("record") ? "record"
-        : (expect(TokenKind.At), expect(TokenKind.KwInterface), "annotation");
-      if (kind === "interface" && mods.has("final")) throw new Error("'final' is not allowed on interface declarations");
-      // A record class is final, and an enum class final or sealed by its constants (JLS 8.9, 8.10).
-      if (kind === "record" || kind === "enum") {
-        for (const m of ["abstract", "sealed", "non-sealed", ...(kind === "enum" ? ["final"] : [])] as Modifier[]) {
-          if (mods.has(m)) throw new Error(`'${m}' is not allowed on ${kind} declarations`);
-        }
-      }
-      if ((mods.has("volatile") || mods.has("transient"))) {
-        throw new Error("'volatile' and 'transient' are not allowed on class or interface declarations");
-      }
       const simpleName = ident();
-      const name = !outer ? (packageName ? `${packageName}/${simpleName}` : simpleName) : local ? localClassName(outer.decl.name, simpleName) : `${outer.decl.name}$${simpleName}`;
-      // A member or local interface, enum or record is static (JLS 8.1.3, 8.9, 8.10, 9.1.1); so is a member of an interface.
-      const implicitlyStatic = kind !== "class" || outer?.decl.kind === "interface" || outer?.decl.kind === "annotation";
-      // Static: without an enclosing instance (JLS 8.1.3, 15.9.2).
-      const isStatic = !outer || mods.has("static") || implicitlyStatic || (local && outer.staticContext);
+      const name = !outer ? (packageName ? `${packageName}/${simpleName}` : simpleName)
+        : context.kind === "local" ? localClassName(outer.decl.name, simpleName) : `${outer.decl.name}$${simpleName}`;
       const decl = newClassDecl(name, simpleName, kind, {
         outer: outer?.decl.name,
-        isStatic,
-        isLocal: local || undefined,
-        access: accessOf(mods),
+        hasEnclosingInstance: hasEnclosingInstance || undefined,
+        isLocal: context.kind === "local" || undefined,
+        access,
         isFinal: mods.has("final") || undefined,
         isAbstract: mods.has("abstract") || undefined,
         isSealed: mods.has("sealed") || undefined,
@@ -611,7 +649,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     const n = (anonymousCount.get(outer.decl.name) ?? 0) + 1;
     anonymousCount.set(outer.decl.name, n);
     const decl = newClassDecl(`${outer.decl.name}$${n}`, "", "class", {
-      outer: outer.decl.name, isStatic: outer.staticContext, isLocal: true, superClass: superName,
+      outer: outer.decl.name, hasEnclosingInstance: !outer.staticContext || undefined, isLocal: true, superClass: superName,
     });
     outer.decl.nestedClasses.push(decl);
     expect(TokenKind.LBrace);
@@ -669,8 +707,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     }
     const mods = parseModifiers();
     if (startsTypeDecl()) {
-      if (mods.has("synchronized") && inInterface) throw new Error("'synchronized' is not allowed on interface or annotation members");
-      parseTypeDecl(mods, current());
+      parseTypeDecl(mods, { kind: "member", owner: current() });
       return;
     }
     // A field of an interface is static (JLS 9.3); whether a member is a field is known by its first `(`, `=`, `,` or `;`.
@@ -889,7 +926,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   function parseBlockStatement(): Stmt[] {
     const start = pos;
     const mods = parseModifiers();
-    if (startsTypeDecl()) return [{ kind: "localClass", decl: parseTypeDecl(mods, current(), true) }];
+    if (startsTypeDecl()) return [{ kind: "localClass", decl: parseTypeDecl(mods, { kind: "local", owner: current() }) }];
     const decls = parseLocalVarDecl(mods.has("final"));
     if (decls) {
       expect(TokenKind.Semi);

@@ -3007,7 +3007,7 @@ function enclosingInstancePath(ctx: CompileContext, qualifier?: string): ClassDe
   const path: ClassDecl[] = [];
   for (let cls = ctx.className; qualifier && !isClassSupertype(ctx, qualifier, cls);) {
     const decl = ctx.classDecls.get(cls);
-    if (!decl?.outer || decl.isStatic) throw new Error(`No enclosing instance of type ${qualifier.replace(/\//g, ".")} is in scope`);
+    if (!decl?.outer || !decl.hasEnclosingInstance) throw new Error(`No enclosing instance of type ${qualifier.replace(/\//g, ".")} is in scope`);
     path.push(decl);
     cls = decl.outer;
   }
@@ -4286,7 +4286,7 @@ function constructorExtras(ctx: CompileContext, cls: string): { outer?: string; 
     return outer ? { outer, captures: [] } : { captures: [] };
   }
   const qualifier = qualifiedBodies.has(decl) ? constructorExtras(ctx, decl.superClass).outer : undefined;
-  return { ...(decl.outer && !decl.isStatic ? { outer: decl.outer } : {}), ...qualifier ? { qualifier } : {}, captures: capturesOf.get(decl) ?? [] };
+  return { ...(decl.hasEnclosingInstance ? { outer: decl.outer! } : {}), ...qualifier ? { qualifier } : {}, captures: capturesOf.get(decl) ?? [] };
 }
 
 function constructorDescriptor(ctx: CompileContext, cls: string, params: Type[]): string {
@@ -6164,7 +6164,7 @@ function counted(items: number[][]): number[] {
 function classFlags(decl: ClassDecl, nested: boolean): number {
   const access = decl.access === "public" ? 0x0001 : decl.access === "protected" ? 0x0004 : decl.access === "private" ? 0x0002 : 0;
   let flags = nested ? access : (access & 0x0005 ? 0x0001 : 0);
-  if (nested && decl.isStatic && decl.outer && !decl.isLocal && decl.simpleName !== "") flags |= 0x0008;
+  if (nested && decl.outer && !decl.hasEnclosingInstance && !decl.isLocal) flags |= 0x0008;
   if (decl.kind === "interface" || decl.kind === "annotation") {
     flags |= 0x0600 | (decl.kind === "annotation" ? 0x2000 : 0); // ACC_INTERFACE | ACC_ABSTRACT, ACC_ANNOTATION
   } else {

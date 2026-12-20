@@ -71,8 +71,13 @@ export interface ClassDecl {
   kind: "class" | "interface" | "enum" | "record" | "annotation";
   /** Binary name of the class whose body declares this one. */
   outer?: string;
-  /** Without an enclosing instance (JLS 8.1.3): top level, static, or declared in a static context. */
-  isStatic?: boolean;
+  /**
+   * With an enclosing instance (JLS 8.1.3, 15.9.2): an inner class not
+   * declared in a static context. This is not the negation of being static:
+   * a top-level class is not static and has none, and neither has a local
+   * class declared in a static method, which is inner.
+   */
+  hasEnclosingInstance?: boolean;
   /** Declared in a block, or by a class instance creation (JLS 14.3, 15.9.5). */
   isLocal?: boolean;
   access?: "public" | "protected" | "private";
