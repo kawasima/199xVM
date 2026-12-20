@@ -185,14 +185,19 @@ function readClassName(bytes: Uint8Array): string {
   return "";
 }
 
-/** Parse a class file and return access flags and constant pool info */
+/**
+ * Read a class file as JVMS 4.1 lays it out, independently of the compiler's
+ * own reader: its access flags, constant pool, and every attribute at each
+ * place one may be (JVMS 4.7, table 4.7-C), the class, a field, a method and a
+ * record component, by where it is: `C` for the class, `C.f` for a field or a
+ * record component (`C.f` of kind "component"), and `C.m(D)R` for a method.
+ */
 function parseClassFile(bytes: Uint8Array) {
   const cpCount = u16(bytes, 8);
   let pos = 10;
   const utf8Strings: Map<number, string> = new Map();
   const classEntries: Map<number, number> = new Map();
   const decoder = new TextDecoder();
-
   for (let i = 1; i < cpCount; i++) {
     const tag = bytes[pos++];
     if (tag === 1) {
@@ -213,57 +218,49 @@ function parseClassFile(bytes: Uint8Array) {
     }
   }
 
+  const utf8 = (i: number) => utf8Strings.get(i) ?? "";
   const classAccessFlags = u16(bytes, pos);
-  pos += 2; // access_flags
-  pos += 2; // this_class
-  pos += 2; // super_class
-  const ifaceCount = u16(bytes, pos); pos += 2;
-  pos += ifaceCount * 2;
-
-  // fields
-  const fieldsCount = u16(bytes, pos); pos += 2;
+  const name = utf8(classEntries.get(u16(bytes, pos + 2)) ?? 0);
+  pos += 6; // access_flags, this_class, super_class
+  pos += 2 + u16(bytes, pos) * 2; // interfaces
+  const attributes: { kind: "class" | "field" | "method" | "component"; location: string; name: string; data: Uint8Array }[] = [];
+  /** The attributes at `pos`, of the place `location` of kind `kind`. */
+  const readAttributes = (kind: (typeof attributes)[number]["kind"], location: string) => {
+    const count = u16(bytes, pos); pos += 2;
+    for (let a = 0; a < count; a++) {
+      const attrName = utf8(u16(bytes, pos));
+      const length = u32(bytes, pos + 2);
+      attributes.push({ kind, location, name: attrName, data: bytes.subarray(pos + 6, pos + 6 + length) });
+      pos += 6 + length;
+    }
+  };
   const fieldFlags: Map<string, number> = new Map();
-  for (let i = 0; i < fieldsCount; i++) {
-    const af = u16(bytes, pos); pos += 2;
-    const nameIdx = u16(bytes, pos); pos += 2;
-    pos += 2; // descriptor
-    const attrCount = u16(bytes, pos); pos += 2;
-    for (let a = 0; a < attrCount; a++) {
-      pos += 2; // attr name
-      const attrLen = u32(bytes, pos); pos += 4;
-      pos += attrLen;
-    }
-    fieldFlags.set(utf8Strings.get(nameIdx) ?? "", af);
-  }
-
-  // methods
-  const methodsCount = u16(bytes, pos); pos += 2;
   const methodFlags: Map<string, number> = new Map();
-  for (let i = 0; i < methodsCount; i++) {
-    const af = u16(bytes, pos); pos += 2;
-    const nameIdx = u16(bytes, pos); pos += 2;
-    pos += 2; // descriptor
-    const attrCount = u16(bytes, pos); pos += 2;
-    for (let a = 0; a < attrCount; a++) {
-      pos += 2;
-      const attrLen = u32(bytes, pos); pos += 4;
-      pos += attrLen;
+  for (const [kind, flags] of [["field", fieldFlags], ["method", methodFlags]] as const) {
+    const count = u16(bytes, pos); pos += 2;
+    for (let i = 0; i < count; i++) {
+      const af = u16(bytes, pos), memberName = utf8(u16(bytes, pos + 2)), descriptor = utf8(u16(bytes, pos + 4));
+      pos += 6;
+      flags.set(memberName, af);
+      readAttributes(kind, kind === "field" ? `${name}.${memberName}` : `${name}.${memberName}${descriptor}`);
     }
-    methodFlags.set(utf8Strings.get(nameIdx) ?? "", af);
   }
-
-  // class attributes
-  const classAttrCount = u16(bytes, pos); pos += 2;
-  const classAttrs: Map<string, Uint8Array> = new Map();
-  for (let i = 0; i < classAttrCount; i++) {
-    const attrNameIdx = u16(bytes, pos); pos += 2;
-    const attrLen = u32(bytes, pos); pos += 4;
-    const attrName = utf8Strings.get(attrNameIdx) ?? "";
-    classAttrs.set(attrName, bytes.slice(pos, pos + attrLen));
-    pos += attrLen;
+  readAttributes("class", name);
+  // A record component has attributes of its own, in the Record attribute (JVMS 4.7.30).
+  const record = attributes.find(a => a.kind === "class" && a.name === "Record");
+  if (record) {
+    const end = pos;
+    pos = record.data.byteOffset - bytes.byteOffset;
+    const count = u16(bytes, pos); pos += 2;
+    for (let i = 0; i < count; i++) {
+      const componentName = utf8(u16(bytes, pos));
+      pos += 4; // name_index, descriptor_index
+      readAttributes("component", `${name}.${componentName}`);
+    }
+    pos = end;
   }
-
-  return { classAccessFlags, fieldFlags, methodFlags, classAttrs, utf8Strings, classEntries };
+  const classAttrs = new Map(attributes.filter(a => a.kind === "class").map(a => [a.name, a.data]));
+  return { name, classAccessFlags, fieldFlags, methodFlags, classAttrs, attributes, utf8Strings, classEntries };
 }
 
 let runtimeReady: Promise<void> | null = null;
@@ -6680,7 +6677,7 @@ describe("Anonymous classes of qualified class instance creations (JLS 15.9.1, 1
 });
 
 describe("Signature attributes (JVMS 4.7.9)", () => {
-  test("a class and its members have the Signature attributes javac 25 writes", () => {
+  test("a class and its members have the Signature and MethodParameters attributes javac 25 writes", () => {
     const source = `import java.util.*;
 import java.util.function.*;
 public class S<T extends Comparable<T>, U extends T> implements Iterable<T> {
@@ -6698,33 +6695,60 @@ public class S<T extends Comparable<T>, U extends T> implements Iterable<T> {
   <W> void local(W w, int cap) { class L { L(String s) { System.out.println(cap); } } class L2 { L2(W w) {} } }
   ArrayList<String> anon = new ArrayList<>() { };
   record R<Z extends Comparable<? super Z>>(Z z, int i) {}
+  record C(List<String> s) { C {} }
+  enum G { A { }; }
+  S<T, U> self; Object qa = self.new In<String>("") { };
   interface J<P> extends Function<P, P>, Runnable {}
   abstract static class Base<E> { abstract E get(); }
   static class Sub extends Base<String> { String get() { return ""; } }
 }`;
-    // What parseClassMeta reads from the class files javac 25 writes for `source`. An enum constructor and the
-    // constructor of a class that captures variables have one for the parameters they declare, even when erased.
+    // Every Signature and MethodParameters attribute of the class files javac 25 writes for `source`, at each place
+    // one may be, as the Class-File API reads them. An enum constructor and the constructor of a class that captures
+    // variables have a Signature for the parameters they declare, even when erased.
     const expected = [
+      ["S", "<T::Ljava/lang/Comparable<TT;>;U:TT;>Ljava/lang/Object;Ljava/lang/Iterable<TT;>;"],
       ["S$1", "Ljava/util/ArrayList<Ljava/lang/String;>;"],
+      ["S$1.<init>(LS;)V", "MethodParameters _ final|mandated"],
       ["S$1L.<init>(LS;Ljava/lang/String;I)V", "(Ljava/lang/String;)V"],
+      ["S$1L.<init>(LS;Ljava/lang/String;I)V", "MethodParameters _ final|mandated, _, _ final|synthetic"],
       ["S$1L2.<init>(LS;Ljava/lang/Object;)V", "(TW;)V"],
+      ["S$1L2.<init>(LS;Ljava/lang/Object;)V", "MethodParameters _ final|mandated, _"],
+      ["S$2", "LS<TT;TU;>.In<Ljava/lang/String;>;"],
+      ["S$2.<init>(LS;LS;Ljava/lang/String;)V", "MethodParameters _ final|mandated, _, _"],
       ["S$Base", "<E:Ljava/lang/Object;>Ljava/lang/Object;"],
       ["S$Base.get()Ljava/lang/Object;", "()TE;"],
+      ["S$C.<init>(Ljava/util/List;)V", "(Ljava/util/List<Ljava/lang/String;>;)V"],
+      ["S$C.<init>(Ljava/util/List;)V", "MethodParameters s mandated"],
+      ["S$C.s", "Ljava/util/List<Ljava/lang/String;>;"],
+      ["S$C.s (component)", "Ljava/util/List<Ljava/lang/String;>;"],
+      ["S$C.s()Ljava/util/List;", "()Ljava/util/List<Ljava/lang/String;>;"],
       ["S$E", "Ljava/lang/Enum<LS$E;>;"],
       ["S$E.<init>(Ljava/lang/String;ILjava/util/List;)V", "(Ljava/util/List<Ljava/lang/String;>;)V"],
+      ["S$E.<init>(Ljava/lang/String;ILjava/util/List;)V", "MethodParameters _ synthetic, _ synthetic, _"],
+      ["S$E.valueOf(Ljava/lang/String;)LS$E;", "MethodParameters _ mandated"],
       ["S$F", "Ljava/lang/Enum<LS$F;>;"],
       ["S$F.<init>(Ljava/lang/String;I)V", "()V"],
+      ["S$F.<init>(Ljava/lang/String;I)V", "MethodParameters _ synthetic, _ synthetic"],
+      ["S$F.valueOf(Ljava/lang/String;)LS$F;", "MethodParameters _ mandated"],
+      ["S$G", "Ljava/lang/Enum<LS$G;>;"],
+      ["S$G$1.<init>(Ljava/lang/String;I)V", "MethodParameters _ synthetic, _ synthetic"],
+      ["S$G.<init>(Ljava/lang/String;I)V", "()V"],
+      ["S$G.<init>(Ljava/lang/String;I)V", "MethodParameters _ synthetic, _ synthetic"],
+      ["S$G.valueOf(Ljava/lang/String;)LS$G;", "MethodParameters _ mandated"],
       ["S$In", "<Q:Ljava/lang/Object;>Ljava/lang/Object;"],
+      ["S$In.<init>(LS;Ljava/lang/String;)V", "MethodParameters _ final|mandated, _"],
       ["S$In.q", "TQ;"],
       ["S$In.self", "LS<TT;TU;>.In<TQ;>;"],
       ["S$J", "<P:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/function/Function<TP;TP;>;Ljava/lang/Runnable;"],
       ["S$N$NI", "<Q:Ljava/lang/Object;>Ljava/lang/Object;"],
+      ["S$N$NI.<init>(LS$N;)V", "MethodParameters _ final|mandated"],
       ["S$R", "<Z::Ljava/lang/Comparable<-TZ;>;>Ljava/lang/Record;"],
       ["S$R.<init>(Ljava/lang/Comparable;I)V", "(TZ;I)V"],
-      ["S$R.z()Ljava/lang/Comparable;", "()TZ;"],
+      ["S$R.<init>(Ljava/lang/Comparable;I)V", "MethodParameters z, i"],
       ["S$R.z", "TZ;"],
+      ["S$R.z (component)", "TZ;"],
+      ["S$R.z()Ljava/lang/Comparable;", "()TZ;"],
       ["S$Sub", "LS$Base<Ljava/lang/String;>;"],
-      ["S", "<T::Ljava/lang/Comparable<TT;>;U:TT;>Ljava/lang/Object;Ljava/lang/Iterable<TT;>;"],
       ["S.<init>(Ljava/util/List;)V", "(Ljava/util/List<TT;>;)V"],
       ["S.anon", "Ljava/util/ArrayList<Ljava/lang/String;>;"],
       ["S.arr", "[TT;"],
@@ -6738,14 +6762,25 @@ public class S<T extends Comparable<T>, U extends T> implements Iterable<T> {
       ["S.m", "Ljava/util/Map<Ljava/lang/String;Ljava/util/List<+Ljava/lang/Number;>;>;"],
       ["S.names", "Ljava/util/List<Ljava/lang/String;>;"],
       ["S.ni", "LS$N$NI<Ljava/lang/String;>;"],
+      ["S.self", "LS<TT;TU;>;"],
       ["S.wild", "[Ljava/util/List<*>;"],
     ];
+    const FLAGS: [number, string][] = [[0x0010, "final"], [0x1000, "synthetic"], [0x8000, "mandated"]];
     const actual: string[][] = [];
     for (const f of classFilesOf(compile(source))) {
-      const meta = parseClassMeta(f);
-      if (meta.signature) actual.push([meta.name, meta.signature]);
-      for (const x of meta.fields) if (x.signature) actual.push([`${meta.name}.${x.name}`, x.signature]);
-      for (const x of meta.methods) if (x.signature) actual.push([`${meta.name}.${x.name}${x.descriptor}`, x.signature]);
+      const { attributes, utf8Strings } = parseClassFile(f);
+      for (const { kind, location, name, data } of attributes) {
+        const where = kind === "component" ? `${location} (component)` : location;
+        if (name === "Signature") actual.push([where, utf8Strings.get(u16(data, 0))!]);
+        if (name === "MethodParameters") {
+          const parameters = Array.from({ length: data[0] }, (_, i) => {
+            const nameIndex = u16(data, 1 + i * 4), flags = u16(data, 3 + i * 4);
+            const words = FLAGS.filter(([bit]) => flags & bit).map(([, word]) => word);
+            return (nameIndex ? utf8Strings.get(nameIndex)! : "_") + (words.length ? ` ${words.join("|")}` : "");
+          });
+          actual.push([where, `MethodParameters ${parameters.join(", ")}`]);
+        }
+      }
     }
     assert.deepEqual(actual.sort(), expected.sort());
   });
