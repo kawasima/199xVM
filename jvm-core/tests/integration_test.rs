@@ -2198,14 +2198,30 @@ fn vms_on_one_thread_share_the_collector() {
     assert!(from_second.upgrade().is_none());
 }
 
-thread_local! {
-    static HELD: std::cell::RefCell<Option<(jvm_core::interpreter::Vm, jvm_core::heap::JRef)>> =
-        const { std::cell::RefCell::new(None) };
+/// A VM held in thread-local storage, and a cycle it keeps: whether a
+/// collection freed the cycle once the VM was dropped.
+struct HeldVm {
+    vm: Option<jvm_core::interpreter::Vm>,
+    left: std::rc::Weak<std::cell::RefCell<jvm_core::heap::JObject>>,
 }
 
-/// A VM, and an object in a cycle, held in thread-local storage that the
-/// thread drops after the collector's own: they are dropped as the thread
-/// ends, without a collection, and the thread ends normally.
+static LEFT_CYCLE_FREED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl Drop for HeldVm {
+    fn drop(&mut self) {
+        drop(self.vm.take());
+        LEFT_CYCLE_FREED.store(self.left.upgrade().is_none(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    static HELD: std::cell::RefCell<Option<HeldVm>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A VM held in thread-local storage that the thread drops after the
+/// collector's own: the thread ends normally, and the VM's handle on the
+/// tracked objects frees the cycles it kept as it is dropped, after the
+/// thread's last collection.
 #[test]
 fn a_vm_in_thread_local_storage_ends_with_its_thread() {
     std::thread::spawn(|| {
@@ -2213,9 +2229,14 @@ fn a_vm_in_thread_local_storage_ends_with_its_thread() {
         // in the reverse order of initialization, this is dropped after it.
         HELD.with(|_| {});
         let mut vm = cycle_release_vm();
-        let exception = self_referring_exception(&mut vm);
-        HELD.with(|held| *held.borrow_mut() = Some((vm, exception)));
+        // A cycle the VM keeps, in a static field, until it is dropped.
+        let left = match vm.invoke_static_threaded("CycleReleaseTest", "kept", "()Ljava/lang/Object;", vec![]) {
+            Ok(jvm_core::heap::JValue::Ref(Some(exception))) => std::rc::Rc::downgrade(&exception),
+            other => panic!("kept returned {other:?}"),
+        };
+        HELD.with(|held| *held.borrow_mut() = Some(HeldVm { vm: Some(vm), left }));
     })
     .join()
     .expect("the thread ends normally");
+    assert!(LEFT_CYCLE_FREED.load(std::sync::atomic::Ordering::SeqCst), "dropping the VM freed the cycle it kept");
 }

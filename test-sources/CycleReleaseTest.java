@@ -22,6 +22,14 @@ public class CycleReleaseTest {
         }
     }
 
+    static Object kept;
+
+    /** A Throwable, as {@code throwable}, that the class keeps until the VM is dropped. */
+    public static Object kept() {
+        kept = throwable();
+        return kept;
+    }
+
     /** The nodes of a LinkedList refer to the nodes beside them. */
     public static Object linkedList() {
         LinkedList<String> list = new LinkedList<>();

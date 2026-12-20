@@ -20,9 +20,16 @@
 //! one reach the bytes the tracked objects it left take, so that its cost,
 //! in proportion to those objects, stays in proportion to the allocations
 //! before it, and garbage holding large arrays does not wait for many
-//! smaller allocations. A collection also runs when a VM is dropped, and
-//! a last one when the thread ends. What is allocated as the thread ends,
-//! once its heap is gone, is not tracked: reference counting alone frees it.
+//! smaller allocations. A collection also runs when a VM is dropped.
+//!
+//! The tracked objects are kept by the thread's storage and by each VM on
+//! the thread, and the last of those to go runs a last collection. A thread
+//! drops its storage in an order Rust does not set, so a VM held in
+//! thread-local storage may be dropped after the thread's own handle: its
+//! handle still collects the cycles it leaves. What remains are cycles
+//! released after the thread's handle and every VM on the thread are gone,
+//! which nothing collects, and objects allocated then, which are not
+//! tracked: reference counting alone frees those.
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -134,18 +141,18 @@ impl Heap {
 }
 
 impl Drop for Heap {
-    /// The thread ends: free the garbage left.
+    /// The last handle goes: free the garbage left.
     fn drop(&mut self) {
         self.collect();
     }
 }
 
 thread_local! {
-    static HEAP: RefCell<Heap> = RefCell::new(Heap {
+    static HEAP: Rc<RefCell<Heap>> = Rc::new(RefCell::new(Heap {
         objects: Vec::new(),
         allocated: 0,
         due: fixed_interval().unwrap_or(MIN_BYTES),
-    });
+    }));
 }
 
 /// Account for `object`, newly allocated, tracking it if it may hold
@@ -193,16 +200,32 @@ pub fn collect_cycles() -> usize {
     HEAP.try_with(|heap| heap.borrow_mut().collect()).unwrap_or(0)
 }
 
-/// Collects cycles when dropped. The last field of a `Vm`, it runs once the
-/// VM has dropped every object it held, so that the cycles among them, such
-/// as a class mirror and the generic information it caches, are freed
-/// without waiting for the next collection.
-#[derive(Default)]
-pub struct CollectOnDrop;
+/// A VM's handle on the tracked objects of its thread, which collects
+/// cycles when dropped. The last field of a `Vm`, it runs once the VM has
+/// dropped every object it held, so that the cycles among them, such as a
+/// class mirror and the generic information it caches, are freed without
+/// waiting for the next collection, even after the thread's storage is gone.
+pub struct CollectOnDrop(Option<Rc<RefCell<Heap>>>);
+
+impl CollectOnDrop {
+    /// A handle on the current thread's tracked objects; none once the
+    /// thread's storage is gone.
+    pub fn new() -> Self {
+        CollectOnDrop(HEAP.try_with(Rc::clone).ok())
+    }
+}
+
+impl Default for CollectOnDrop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Drop for CollectOnDrop {
     fn drop(&mut self) {
-        collect_cycles();
+        if let Some(mut heap) = self.0.as_ref().and_then(|heap| heap.try_borrow_mut().ok()) {
+            heap.collect();
+        }
     }
 }
 
