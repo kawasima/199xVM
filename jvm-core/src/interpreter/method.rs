@@ -506,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn redefinition_changes_only_method_bodies() {
+    fn redefinition_keeps_the_fields_and_methods() {
         let target = || parse(include_bytes!("../../../test-classes/RedefineTarget.class")).unwrap();
         let mut vm = Vm::new();
         vm.load_boot_jar(include_bytes!("../../../jdk-shim/bundle.bin")).expect("load the shim");
@@ -580,12 +580,20 @@ mod tests {
         vm
     }
 
-    /// A redefinition may change no declaration: renaming the type variable
-    /// of `RedefineBox<T>` to `U` keeps every descriptor, but not what
-    /// reflection reads, such as the type parameters a `Class` caches.
+    fn generics(vm: &mut Vm) -> String {
+        let value = vm.invoke_static("RedefineBox", "generics", "()Ljava/lang/String;", vec![]).unwrap();
+        let JValue::Ref(Some(s)) = value else { panic!("generics returned {value:?}") };
+        let text = s.borrow().java_string_to_string_lossy().unwrap();
+        text
+    }
+
+    /// A redefinition may change the Signature attributes, as JVMTI allows:
+    /// what the Class cached of the old ones it makes again, so that it
+    /// agrees with the Fields it gives.
     #[test]
-    fn redefinition_keeps_the_generic_signatures() {
+    fn redefinition_may_change_the_generic_signatures() {
         let mut vm = box_vm();
+        assert_eq!(generics(&mut vm), "T T");
         let renamed = redefine_box(|entries, _| {
             for entry in entries.iter_mut() {
                 if let crate::class_file::ConstantPoolEntry::Utf8(s) = entry {
@@ -595,56 +603,63 @@ mod tests {
                 }
             }
         });
-        let error = vm.load_class(renamed).unwrap_err();
-        assert!(error.ends_with("class redefinition failed: attempted to change the attributes of a field"), "{error}");
+        vm.load_class(renamed).unwrap();
+        assert_eq!(generics(&mut vm), "U U");
     }
 
-    /// Declarations are compared by what their constant pool indices refer
-    /// to, which a change to a method body may move.
+    /// What a method body comes to refer to adds attributes, which may
+    /// change: an InnerClasses entry for a nested class it names, the
+    /// bootstrap methods of a lambda. So may annotations.
     #[test]
-    fn redefinition_compares_declarations_by_what_they_refer_to() {
-        use crate::class_file::{Attribute, ConstantPoolEntry};
+    fn redefinition_may_change_attributes_a_body_adds() {
+        use crate::class_file::{Attribute, ConstantPoolEntry, InnerClassEntry};
         let mut vm = box_vm();
-        // The field's Signature and the type of its annotation, at new indices.
-        let moved = |entries: &mut Vec<ConstantPoolEntry>, class: &mut crate::class_file::ClassFile| {
-            let (signature, annotation) = (utf8_index(entries, "TT;"), utf8_index(entries, "Ljava/lang/Deprecated;"));
-            entries.push(ConstantPoolEntry::Utf8("TT;".to_owned()));
-            entries.push(ConstantPoolEntry::Utf8("Ljava/lang/Deprecated;".to_owned()));
-            let (new_signature, new_annotation) = (entries.len() as u16 - 2, entries.len() as u16 - 1);
-            for attribute in &mut class.fields[0].attributes {
-                match attribute {
-                    Attribute::Signature { signature_index } if *signature_index == signature => *signature_index = new_signature,
-                    Attribute::Unknown { name, data } if name == "RuntimeVisibleAnnotations" => {
-                        assert_eq!(data[2..4], annotation.to_be_bytes());
-                        data[2..4].copy_from_slice(&new_annotation.to_be_bytes());
-                    }
-                    _ => {}
-                }
-            }
-        };
-        vm.load_class(redefine_box(moved)).unwrap();
-
-        // An annotation of another type is another declaration.
-        let other_annotation = |entries: &mut Vec<ConstantPoolEntry>, class: &mut crate::class_file::ClassFile| {
-            entries.push(ConstantPoolEntry::Utf8("Ljava/lang/FunctionalInterface;".to_owned()));
-            let index = entries.len() as u16 - 1;
+        let referring = redefine_box(|entries, class| {
+            let mut utf8 = |entries: &mut Vec<ConstantPoolEntry>, s: &str| {
+                entries.push(ConstantPoolEntry::Utf8(s.to_owned()));
+                entries.len() as u16 - 1
+            };
+            let (entry, map, simple) = (utf8(entries, "java/util/Map$Entry"), utf8(entries, "java/util/Map"), utf8(entries, "Entry"));
+            entries.push(ConstantPoolEntry::Class { name_index: entry });
+            entries.push(ConstantPoolEntry::Class { name_index: map });
+            let n = entries.len() as u16;
+            class.attributes.push(Attribute::InnerClasses(vec![InnerClassEntry {
+                inner_class_info_index: n - 2,
+                outer_class_info_index: n - 1,
+                inner_name_index: simple,
+                inner_class_access_flags: 0x0609,
+            }]));
+            class.attributes.push(Attribute::BootstrapMethods(Vec::new()));
+            let other = utf8(entries, "Ljava/lang/FunctionalInterface;");
             for attribute in &mut class.fields[0].attributes {
                 if let Attribute::Unknown { name, data } = attribute {
                     if name == "RuntimeVisibleAnnotations" {
-                        data[2..4].copy_from_slice(&index.to_be_bytes());
+                        data[2..4].copy_from_slice(&other.to_be_bytes());
                     }
                 }
             }
-        };
-        let error = vm.load_class(redefine_box(other_annotation)).unwrap_err();
-        assert!(error.ends_with("class redefinition failed: attempted to change the attributes of a field"), "{error}");
-
-        // So is a class attribute added.
-        let signed = redefine_box(|entries, class| {
-            let index = utf8_index(entries, "TT;");
-            class.attributes.push(Attribute::Signature { signature_index: index });
         });
-        let error = vm.load_class(signed).unwrap_err();
-        assert!(error.ends_with("class redefinition failed: attempted to change the attributes of the class"), "{error}");
+        vm.load_class(referring).unwrap();
+        assert_eq!(generics(&mut vm), "T T");
+    }
+
+    /// The nest, the record components and the permitted subclasses may not
+    /// change (JVMTI), nor what may be added or removed.
+    #[test]
+    fn redefinition_keeps_the_nest_record_and_permitted_subclasses() {
+        use crate::class_file::Attribute;
+        let mut vm = box_vm();
+        let this_class = redefine_box(|_, _| {}).this_class;
+        let refused = "class redefinition failed: attempted to change the class NestHost, NestMembers, Record, or PermittedSubclasses attribute";
+        for attribute in [
+            Attribute::NestHost { host_class_index: this_class },
+            Attribute::NestMembers { classes: vec![this_class] },
+            Attribute::PermittedSubclasses { classes: vec![this_class] },
+            Attribute::Record { components: Vec::new() },
+        ] {
+            let changed = redefine_box(|_, class| class.attributes.push(attribute.clone()));
+            let error = vm.load_class(changed).unwrap_err();
+            assert!(error.ends_with(refused), "{attribute:?}: {error}");
+        }
     }
 }

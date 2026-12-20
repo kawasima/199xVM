@@ -676,7 +676,7 @@ impl Vm {
             monitors: FxHashMap::default(),
             jar_archives: Vec::new(),
             class_paths: FxHashMap::default(),
-            _cycles: crate::heap::CollectOnDrop,
+            _cycles: crate::heap::CollectOnDrop::new(),
         }
     }
 
@@ -1174,14 +1174,15 @@ impl Vm {
 
     /// Register a pre-parsed class file with the system loader. A class of
     /// that name that is already parsed is redefined, as JVMTI
-    /// `RedefineClasses` redefines a class: only its method bodies may
-    /// change (see `redefinition`), so it keeps its identity, its place in
-    /// the hierarchy, its fields, its static state and everything else it
-    /// declares, and every Method object of every other class (with the
-    /// call sites it has linked) stays as it is.
+    /// `RedefineClasses` redefines a class: its method bodies and the
+    /// attributes JVMTI allows may change (see `redefinition`), so it keeps
+    /// its identity, its place in the hierarchy, its fields and its static
+    /// state, and every Method object of every other class (with the call
+    /// sites it has linked) stays as it is.
     pub fn load_class(&mut self, class_file: ClassFile) -> Result<(), String> {
         let name = class_file.constant_pool.class_name(class_file.this_class).to_owned();
         let class_id = self.register_defined_class(LoaderId::SYSTEM, name);
+        let redefined = matches!(self.classes_by_id.get(&class_id), Some(LazyClass::Ready(_)));
         if let Some(LazyClass::Ready(old)) = self.classes_by_id.get(&class_id) {
             if let Some(change) = redefinition::unsupported_redefinition(old, &class_file) {
                 let detail = format!("class redefinition failed: attempted to {change}");
@@ -1190,7 +1191,30 @@ impl Vm {
             self.forget_resolutions_against(class_id);
         }
         self.classes_by_id.insert(class_id, LazyClass::Ready(Rc::new(class_file)));
+        if redefined {
+            self.count_redefinition(class_id);
+        }
         Ok(())
+    }
+
+    /// Increment `Class.classRedefinedCount` of `class_id` and of its
+    /// subclasses (HotSpot `VM_RedefineClasses::increment_class_counter`):
+    /// what Java code caches of a class it made at another count, such as
+    /// its generic information, it makes again. A class without a mirror
+    /// yet has cached nothing.
+    fn count_redefinition(&mut self, class_id: ClassId) {
+        let mirrors: Vec<(ClassId, JRef)> = self.class_pool.iter().map(|(&id, mirror)| (id, Rc::clone(mirror))).collect();
+        for (id, mirror) in mirrors {
+            let is_class = self.class_record(id).is_some_and(|r| r.kind == ClassKind::Class);
+            if is_class && self.is_subtype_of(id, class_id) {
+                let mut mirror = mirror.borrow_mut();
+                let count = match mirror.fields.get("classRedefinedCount") {
+                    Some(JValue::Int(count)) => *count,
+                    _ => 0,
+                };
+                mirror.fields.insert("classRedefinedCount".to_owned(), JValue::Int(count.wrapping_add(1)));
+            }
+        }
     }
 
     /// Drop what was derived from the bytes of `class_id`, which is being
