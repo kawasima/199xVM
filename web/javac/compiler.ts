@@ -61,7 +61,7 @@ import type { Bindings, GenericClass, GenericMethod } from "./generics.js";
 import { capture, classesCastable, hasDistinctParameterizations, illFormedArgument, isSubtype, isUncheckedConvertible, lub, mentions, sameType, typeKey, typeText, upward, upwardSynthetic } from "./types.js";
 import { BoundSet } from "./infer.js";
 import type { InferenceEnv } from "./infer.js";
-import { bindCreatedBody, bindUnit, capturesOf, createdMemberClass, createdOuterOf, genericClassOfDecl, closeBinding, fieldOf, importedMethodsOf, pendingCreations, qualifiedBodies, symOf, typeNameOf, typeVarNameOf, writtenTypesOf } from "./bind.js";
+import { type BoundUnit, bindCreatedBody, bindUnit, capturesOf, createdMemberClass, createdOuterOf, genericClassOfDecl, closeBinding, fieldOf, importedMethodsOf, pendingCreations, qualifiedBodies, symOf, typeNameOf, typeVarNameOf, writtenTypesOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
 import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences, syntheticName } from "./lower.js";
 import { accessOf, importable, isInherited, mayOverride, membersNamed, packageOf } from "./access.js";
@@ -450,9 +450,8 @@ interface LambdaBootstrap {
 /** What is shared by every class of one compilation, and by every method of one class. */
 interface CompilationUnitState {
   cp: ConstantPoolBuilder;
-  allMethods: MethodDecl[];
-  classSupers: Map<string, string>;
-  classDecls: Map<string, ClassDecl>;
+  /** The classes of the unit, the binder's own (BoundUnit), which have their superclasses. */
+  classDecls: ReadonlyMap<string, ClassDecl>;
   lambdaCounter: { value: number };
   generatedMethods: MethodDecl[];
   lambdaBootstraps: LambdaBootstrap[];
@@ -484,7 +483,7 @@ const CLASS_INIT: MethodDecl = { name: "<clinit>", returnType: "void", params: [
 /** The scope of `decl`'s body, with no method in it yet. */
 function classContext(decl: ClassDecl, unit: CompilationUnitState): CompileContext {
   return {
-    cp: unit.cp, allMethods: unit.allMethods, classSupers: unit.classSupers, classDecls: unit.classDecls,
+    cp: unit.cp, classDecls: unit.classDecls,
     lambdaCounter: unit.lambdaCounter, generatedMethods: unit.generatedMethods, lambdaBootstraps: unit.lambdaBootstraps,
     accessors: unit.accessors,
     className: decl.name,
@@ -543,7 +542,7 @@ function isCheckedCast(ctx: CompileContext, target: Type, type: Type): boolean {
 }
 
 function isKnownClass(ctx: CompileContext, cls: string): boolean {
-  return cls === "java/lang/Object" || ctx.classSupers.has(cls) || !!getKnownClassInfo(cls);
+  return cls === "java/lang/Object" || ctx.classDecls.has(cls) || !!getKnownClassInfo(cls);
 }
 
 /** Map from primitive type to its wrapper class and unbox method. */
@@ -1590,7 +1589,7 @@ function accessError(ctx: CompileContext, owner: string, access: number, isStati
     case 0:
       return site.via === owner && outermostClass(ctx, site.from) === outermostClass(ctx, owner) ? undefined : inaccessible(owner, access);
     case 1:
-      return packageOf(site.from) === packageOf(owner) && isInherited(owner, access, site.via, c => superClassOf(ctx.classSupers, c))
+      return packageOf(site.from) === packageOf(owner) && isInherited(owner, access, site.via, c => superClassOf(ctx, c))
         ? undefined : inaccessible(owner, access);
     default:
       for (let s: string | undefined = site.from; s; s = enclosingClass(ctx, s)) {
@@ -1668,7 +1667,7 @@ function inheritedMethods(ctx: CompileContext, self: ClassType, supers: string[]
  * it. Every lookup of a member in a type asks this, for methods and fields.
  */
 function isMemberOf(ctx: CompileContext, owner: string, access: number, self: ClassType): boolean {
-  const superclassOf = (c: string) => superClassOf(ctx.classSupers, c);
+  const superclassOf = (c: string) => superClassOf(ctx, c);
   if (!self.bounds && !self.typeVar) return isInherited(owner, access, self.className, superclassOf);
   if (access !== 1) return access !== 0;
   const cls = memberTypes(self).find(b => !isInterfaceType(ctx, b.className))?.className ?? "java/lang/Object";
@@ -2278,7 +2277,7 @@ function ownerSearchOrder(ctx: CompileContext, startOwner: string): string[] {
     classChain.push(cur);
     const decl = ctx.classDecls.get(cur);
     if (decl) cur = decl.superClass ? decl.superClass : undefined;
-    else cur = superClassOf(ctx.classSupers, cur);
+    else cur = superClassOf(ctx, cur);
   }
 
   const interfaces: string[] = [];
@@ -2594,6 +2593,8 @@ function contextTarget(ctx: CompileContext, n: Node, child: Node, target: Type |
     case "ternary": return child === n.cond ? "boolean" : resultTarget(ctx, n, target, child as Expr);
     case "switchExpr": return n.cases.some(c => c.expr === child) ? resultTarget(ctx, n, target, child as Expr) : undefined;
     case "arrayInit": return n.type.array;
+    // A lambda or method reference takes the cast's type as its target; any other operand is standalone (JLS 15.16).
+    case "cast": return isFunctionalArg(n.expr) ? n.type : undefined;
     case "arrayAccess": return child === n.index ? "int" : undefined;
     case "newArray": return "int";
     case "if":
@@ -2717,7 +2718,7 @@ function directSupertypes(ctx: CompileContext, cls: string): string[] {
  * (isMemberOf, JLS 4.4, 4.9), each once. More than one is ambiguous.
  */
 function memberFields(ctx: CompileContext, self: ClassType, name: string): ResolvedField[] {
-  const of = (cls: string) => membersNamed(cls, c => declaredField(ctx, c, name), c => directSupertypes(ctx, c), c => superClassOf(ctx.classSupers, c));
+  const of = (cls: string) => membersNamed(cls, c => declaredField(ctx, c, name), c => directSupertypes(ctx, c), c => superClassOf(ctx, c));
   if (!self.bounds && !self.typeVar) return of(self.className);
   const byOwner = new Map<string, ResolvedField>();
   for (const t of memberTypes(self)) for (const f of of(t.className)) if (isMemberOf(ctx, f.owner, f.access, self)) byOwner.set(f.owner, f);
@@ -2812,7 +2813,6 @@ function newExprType(ctx: CompileContext, expr: Expr & { kind: "newExpr" }): Cla
       throw new Error(`enclosing class type: ${typeText(created.outer)} is non-denotable, try casting to a denotable type`);
     }
     bindCreatedBody(expr, created);
-    ctx.classSupers.set(expr.body.name, expr.body.superClass);
   }
   return created;
 }
@@ -4197,9 +4197,9 @@ function emitValue(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, ex
       compileFieldAccess(ctx, emitter, expr);
       break;
     case "cast": {
-      // A lambda or method reference takes the cast's type as its target; any other operand is standalone (JLS 15.16).
-      if (isFunctionalArg(expr.expr)) {
-        compileExpr(ctx, emitter, expr.expr, expr.type);
+      const functional = contextTarget(ctx, expr, expr.expr, expectedType, {});
+      if (functional !== undefined) {
+        compileExpr(ctx, emitter, expr.expr, functional);
         break;
       }
       const srcType = inferType(ctx, expr.expr);
@@ -4254,6 +4254,10 @@ function emitValue(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, ex
       return compileSwitch(ctx, emitter, expr.selector, expr.cases, undefined, expectedType ?? inferType(ctx, expr), expectedType === undefined);
     case "lambda": {
       if (!expectedType) throw new Error("Lambda expression requires target type context");
+      const typed = typedLambdaTargets.get(expr);
+      if (typed && !identicalTypes(typed, expectedType)) {
+        throw new Error(`internal error: a lambda typed for ${typeText(typed)} is compiled for ${typeText(expectedType)}`);
+      }
       const { sig, fn } = functionalSigForType(ctx, expectedType);
       // A lambda cannot implement a generic method (JLS 15.27.3).
       if (fn.sam.typeParams?.length) throw new Error(`invalid functional descriptor for lambda expression: method ${fn.sam.name} is generic`);
@@ -5127,8 +5131,9 @@ function functionalSigForType(ctx: CompileContext, t: Type): { ifaceName: string
 }
 
 /** Direct superclass of `cls`: from the source being compiled, else from loaded class files. */
-function superClassOf(classSupers: Map<string, string>, cls: string): string | undefined {
-  return classSupers.get(cls) ?? getKnownClassInfo(cls)?.superClass;
+function superClassOf(ctx: CompileContext, cls: string): string | undefined {
+  const decl = ctx.classDecls.get(cls);
+  return decl ? decl.superClass : getKnownClassInfo(cls)?.superClass;
 }
 
 
@@ -6214,7 +6219,7 @@ function classFlags(decl: ClassDecl, nested: boolean): number {
 /** What every class of a compilation shares. */
 interface UnitClasses {
   decls: ClassDecl[];
-  byName: Map<string, ClassDecl>;
+  byName: ReadonlyMap<string, ClassDecl>;
   /** The method whose body declares a local or anonymous class; null for an initializer (JVMS 4.7.7). */
   enclosingMethods: Map<ClassDecl, MethodDecl | null>;
   accessors: Map<string, Accessor[]>;
@@ -6238,30 +6243,41 @@ function enclosingMethods(decls: ClassDecl[]): Map<ClassDecl, MethodDecl | null>
 }
 
 /**
- * Type the code of class `decl` on the way to each of its qualified class
- * instance creations `o.new C()` not bound yet (pendingCreations): typing
- * `o` finds the member class C of its type, and binds the body of an
- * anonymous class that extends it (JLS 15.9.1, bindCreatedBody). Each
- * expression on the way is typed with the target type code generation
- * gives it (contextTarget), and a lambda body with the parameter types its
- * function type gives it (JLS 15.27.3), as javac attributes a class before
- * it generates its code; nothing else is typed, and nothing is generated.
+ * The target type typeCreations gave each lambda expression it typed: code
+ * generation gives it the same (contextTarget), which it checks, so that
+ * the two do not come to differ unseen.
  */
-function typeCreations(decl: ClassDecl, unit: CompilationUnitState): void {
-  const pending = new Set<Node>([...pendingCreations].filter(([, creator]) => creator === decl).map(([e]) => e));
+const typedLambdaTargets = new WeakMap<Expr, Type>();
+
+/**
+ * Type the code of class `decl` on the way to `targets` (JLS 15.9.1): its
+ * qualified class instance creations `o.new C()` not bound yet
+ * (pendingCreations), as typing `o` finds the member class C of its type
+ * and binds the body of an anonymous class that extends it
+ * (bindCreatedBody); and the declarations of the classes in its code whose
+ * code is typed next, so that the lambda parameters their code uses have
+ * the types their lambdas give them (JLS 15.27.3). Each expression on the
+ * way is typed with the target type code generation gives it
+ * (contextTarget), as javac attributes a class before it generates its
+ * code; nothing else is typed, and nothing is generated.
+ */
+function typeCreations(decl: ClassDecl, unit: CompilationUnitState, declared: ReadonlySet<ClassDecl>): void {
+  const isTarget = (n: Node) => n.kind === "newExpr" && pendingCreations.get(n) === decl
+    || n.kind === "localClass" && declared.has(n.decl) || n.kind === "newExpr" && !!n.body && declared.has(n.body);
   const onPath = new Set<Node>();
   const stack: Node[] = [];
   const mark = (n: Node): void => {
     stack.push(n);
-    if (pending.has(n)) for (const a of stack) onPath.add(a);
+    if (isTarget(n)) for (const a of stack) onPath.add(a);
     for (const c of childrenOf(n)) mark(c);
     stack.pop();
   };
   const visit = (ctx: CompileContext, n: Node, target: Type | undefined, where: BodyPlace): void => {
     switch (n.kind) {
       case "lambda": {
-        // Without a function type as its target, the lambda is an error code generation reports.
-        if (target === undefined) return;
+        // A lambda has the type of its target, as code generation compiles it, and none without one.
+        if (target === undefined) throw new Error("Lambda expression requires target type context");
+        typedLambdaTargets.set(n, target);
         const { fn } = functionalSigForType(ctx, target);
         const lctx = lambdaBodyContext(ctx, n, fn.params);
         const inner: BodyPlace = { result: fn.returnType };
@@ -6269,7 +6285,7 @@ function typeCreations(decl: ClassDecl, unit: CompilationUnitState): void {
         else for (const st of n.bodyStmts ?? []) if (onPath.has(st)) visit(lctx, st, undefined, inner);
         return;
       }
-      case "newExpr": if (n.outer && pending.has(n)) newExprType(ctx, n); break;
+      case "newExpr": if (n.outer && pendingCreations.get(n) === decl) newExprType(ctx, n); break;
       case "switchExpr": where = { ...where, yields: { result: target ?? inferType(ctx, n), standalone: target === undefined } }; break;
     }
     for (const child of childrenOf(n)) if (onPath.has(child)) visit(ctx, child, contextTarget(ctx, n, child, target, where), where);
@@ -6294,18 +6310,33 @@ function typeCreations(decl: ClassDecl, unit: CompilationUnitState): void {
  * is generated (typeCreations), then end binding (closeBinding): the class
  * a creation creates decides the variables the code that has it captures,
  * and a body it binds declares classes and uses variables, which may have
- * qualified creations of their own. A creation no typing reaches is in code
- * that does not compile, which code generation reports.
+ * qualified creations of their own. The code of a class that has one is
+ * typed after the code of each class around it on the way to its
+ * declaration, outer classes first. The classes are the binder's, which
+ * binding a body adds to.
  */
-function bindQualifiedCreations(decls: ClassDecl[]): void {
+function bindQualifiedCreations(bound: BoundUnit): void {
   const unit: CompilationUnitState = {
-    cp: new ConstantPoolBuilder(), allMethods: decls.flatMap(d => d.methods), classSupers: new Map(decls.map(d => [d.name, d.superClass])),
-    classDecls: new Map(decls.map(d => [d.name, d])), lambdaCounter: { value: 0 }, generatedMethods: [], lambdaBootstraps: [], accessors: new Map(),
+    cp: new ConstantPoolBuilder(), classDecls: bound.classes, lambdaCounter: { value: 0 }, generatedMethods: [], lambdaBootstraps: [], accessors: new Map(),
   };
-  for (;;) {
+  while (pendingCreations.size > 0) {
     const before = new Set(pendingCreations.keys());
-    if (before.size === 0) break;
-    for (const decl of decls) if ([...pendingCreations.values()].includes(decl)) typeCreations(decl, unit);
+    // Of each class to type, the classes declared in its code, whose code is typed after it.
+    const declared = new Map<ClassDecl, Set<ClassDecl>>();
+    for (const creator of new Set(pendingCreations.values())) {
+      declared.set(creator, declared.get(creator) ?? new Set());
+      for (let c = creator; c.outer; ) {
+        const outer = bound.classes.get(c.outer)!;
+        const inner = declared.get(outer) ?? new Set();
+        declared.set(outer, inner);
+        if (c.isLocal || c.simpleName === "") inner.add(c);
+        c = outer;
+      }
+    }
+    for (const decl of bound.decls) {
+      const inner = declared.get(decl);
+      if (inner) typeCreations(decl, unit, inner);
+    }
     if ([...before].every(e => pendingCreations.has(e))) break;
   }
   closeBinding();
@@ -6315,10 +6346,11 @@ function bindQualifiedCreations(decls: ClassDecl[]): void {
 export function compileToClassFiles(source: string, implicitClassName?: string): { name: string; bytes: Uint8Array }[] {
   const tops = parseAll(lex(source), implicitClassName);
   lowerUnit(tops);
-  const decls = bindUnit(tops);
-  bindQualifiedCreations(decls);
+  const bound = bindUnit(tops);
+  bindQualifiedCreations(bound);
+  const decls = [...bound.decls];
   checkFlow(decls);
-  const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls), accessors: new Map() };
+  const unit: UnitClasses = { decls, byName: bound.classes, enclosingMethods: enclosingMethods(decls), accessors: new Map() };
   // A class's methods may ask the classes enclosing it for accessors (see emitMemberInsn): every class's are compiled first.
   const finish = decls.map(decl => generateClassFile(decl, unit));
   return decls.map((decl, i) => ({ name: decl.name, bytes: finish[i]() }));
@@ -6347,9 +6379,8 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
   const cp = new ConstantPoolBuilder();
   const generatedMethods: MethodDecl[] = [];
   const lambdaBootstraps: LambdaBootstrap[] = [];
-  const classSupers = new Map(unit.decls.map(d => [d.name, d.superClass]));
   const ctx = classContext(decl, {
-    cp, allMethods: unit.decls.flatMap(d => d.methods), classSupers, classDecls: unit.byName,
+    cp, classDecls: unit.byName,
     lambdaCounter: { value: 0 }, generatedMethods, lambdaBootstraps, accessors: unit.accessors,
   });
   const thisClass = cp.addClass(decl.name);
@@ -6434,7 +6465,7 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
     }
     attributes.push(...methodParameters(m, parameters));
     method(flags, m.name, descriptor, attributes);
-    queue.push(...generatedMethods.splice(0).map(g => (ctx.allMethods.push(g), g)));
+    queue.push(...generatedMethods.splice(0));
   }
   for (const bridge of bridgeMethods(ctx, decl)) {
     const b = emitBridge(ctx, cp, bridge);

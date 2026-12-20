@@ -151,10 +151,12 @@ export const pendingCreations = new Map<Expr, ClassDecl>();
 let bindingOpen = true;
 /**
  * End the binding of the unit: what each class and lambda captures is final
- * from here on. A creation still pending is in code that does not compile,
- * which code generation reports before it reaches it.
+ * from here on, for code generation to read. Every qualified creation is
+ * bound by then; typing reports the code that does not compile on the way
+ * to one, so one not bound is an error of the compiler.
  */
 export function closeBinding(): void {
+  if (pendingCreations.size > 0) throw new Error("internal error: a qualified class instance creation was not typed before code generation");
   bindingOpen = false;
 }
 
@@ -193,8 +195,19 @@ interface Scope {
 
 const OBJECT = "java/lang/Object";
 
-/** Bind every name in the compilation unit `tops`; returns its classes, each before the classes it contains. */
-export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
+/**
+ * The classes of a compilation unit, as the binder registers them: `decls`
+ * each before the classes it contains, and `classes` by binary name. Both
+ * are the binder's own, which grow as it binds the bodies of qualified
+ * creations; every later phase reads them, and keeps no copy.
+ */
+export interface BoundUnit {
+  decls: readonly ClassDecl[];
+  classes: ReadonlyMap<string, ClassDecl>;
+}
+
+/** Bind every name in the compilation unit `tops`. */
+export function bindUnit(tops: ClassDecl[]): BoundUnit {
   mustBeEffectivelyFinal.length = 0;
   pendingCreations.clear();
   bindingOpen = true;
@@ -1499,5 +1512,5 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   } finally {
     prepare = undefined;
   }
-  return order;
+  return { decls: order, classes };
 }
