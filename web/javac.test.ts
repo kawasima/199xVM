@@ -656,7 +656,8 @@ describe("Parser", () => {
     const m = cls.methods[0];
     assert.equal(m.name, "run");
     assert.equal(m.isStatic, true);
-    assert.deepEqual(m.returnType, { className: "String" });
+    // A type is as written until the binder resolves it.
+    assert.deepEqual(m.returnType, { className: "", written: "String" });
     assert.equal(m.body.length, 1);
     assert.equal(m.body[0].kind, "return");
   });
@@ -785,7 +786,7 @@ describe("Parser", () => {
   test("extends clause", () => {
     const src = `public class Child extends Parent {}`;
     const cls = parse(lex(src));
-    assert.equal(cls.superClass, "Parent");
+    assert.equal(cls.superType?.written, "Parent");
   });
 
   test("extends clause resolves imported JDK type", () => {
@@ -999,9 +1000,9 @@ describe("Parser", () => {
 
   test("enum declaration parses", () => {
     const src = `public enum Color { RED, GREEN, BLUE; }`;
-    const cls = parse(lex(src));
+    const cls = parseBound(lex(src));
     assert.equal(cls.kind, "enum");
-    assert.equal(cls.fields.length, 3);
+    assert.equal(cls.fields.filter(f => f.isEnumConstant).length, 3);
     assert.equal(cls.fields[0].name, "RED");
     assert.equal(cls.superClass, "java/lang/Enum");
   });
@@ -1018,7 +1019,7 @@ describe("Parser", () => {
     const src = `public @interface Info {
       String value() default "x";
     }`;
-    const cls = parse(lex(src));
+    const cls = parseBound(lex(src));
     assert.equal(cls.kind, "annotation");
     assert.ok((cls.interfaces ?? []).includes("java/lang/annotation/Annotation"));
     assert.ok(cls.methods.some(m => m.name === "value" && m.isAbstract));
@@ -1074,6 +1075,7 @@ describe("Parser", () => {
   });
   test("compact source file: parses top-level methods into implicit class", () => {
     const classes = parseAll(lex(`String run() { return "ok"; }`), "Main");
+    bindUnit(classes);
     assert.equal(classes.length, 1);
     const cls = classes[0];
     assert.equal(cls.name, "Main");
@@ -1172,7 +1174,7 @@ describe("Parser", () => {
     }`;
     const cls = parse(lex(src));
     assert.equal(cls.isSealed, true);
-    assert.deepStrictEqual(cls.permittedSubclasses, ["Circle", "Square"]);
+    assert.deepStrictEqual(cls.permittedTypes?.map(t => t.written), ["Circle", "Square"]);
   });
 
   test("sealed interface with permits clause", () => {
@@ -1181,7 +1183,7 @@ describe("Parser", () => {
     const cls = classes[0];
     assert.equal(cls.kind, "interface");
     assert.equal(cls.isSealed, true);
-    assert.deepStrictEqual(cls.permittedSubclasses, ["Leaf", "Branch"]);
+    assert.deepStrictEqual(cls.permittedTypes?.map(t => t.written), ["Leaf", "Branch"]);
   });
 
   test("non-sealed class modifier is tracked", () => {
@@ -1232,7 +1234,7 @@ describe("Parser", () => {
     const shape = classes[0].nestedClasses.find(c => c.name.endsWith("$Shape"));
     assert.ok(shape);
     assert.equal(shape!.isSealed, true);
-    assert.ok(shape!.permittedSubclasses!.length > 0);
+    assert.ok(shape!.permittedTypes!.length > 0);
   });
 
   test("nested class in interface is not implicitly abstract", () => {
@@ -3521,7 +3523,7 @@ describe("Parser – new syntax", () => {
     assert.equal(body[0].kind, "tryCatch");
     const tc = body[0] as any;
     assert.equal(tc.catches.length, 1);
-    assert.deepEqual(tc.catches[0].types, ["Exception"]);
+    assert.deepEqual(tc.catches[0].types.map((t: { written: string }) => t.written), ["Exception"]);
     assert.equal(tc.catches[0].varName, "e");
   });
 
@@ -6558,12 +6560,12 @@ describe("Type variables of class file signatures in scope, and wildcard bounds 
   //     public static <T> T first(Supplier<T> s) { return s.get(); }
   // }
   const metas = [
-    {"name":"p/N","accessFlags":33,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"k","descriptor":"Ljava/lang/Object;","accessFlags":1,"signature":"TK;"}],"methods":[{"name":"<init>","descriptor":"(Ljava/lang/Object;)V","accessFlags":1,"signature":"(TK;)V"},{"name":"first","descriptor":"(Ljava/util/function/Supplier;)Ljava/lang/Object;","accessFlags":9,"signature":"<T:Ljava/lang/Object;>(Ljava/util/function/Supplier<TT;>;)TT;"}],"signature":"<K:Ljava/lang/Object;>Ljava/lang/Object;"},
-    {"name":"p/N$In","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Supplier"],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1},{"name":"get","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"Ljava/lang/Object;Ljava/util/function/Supplier<TK;>;","outer":"p/N"},
-    {"name":"p/N$G","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"x","descriptor":"Ljava/lang/Object;","accessFlags":1,"signature":"TX;"}],"methods":[{"name":"<init>","descriptor":"(Lp/N;Ljava/lang/Object;)V","accessFlags":1,"signature":"(TX;)V"},{"name":"up","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"<X:TK;>Ljava/lang/Object;","outer":"p/N"},
-    {"name":"p/N$Sh","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Supplier"],"fields":[{"name":"mine","descriptor":"Ljava/lang/Object;","accessFlags":0,"signature":"TK;"}],"methods":[{"name":"<init>","descriptor":"(Lp/N;Ljava/lang/Object;)V","accessFlags":1,"signature":"(TK;)V"},{"name":"get","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"<K:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/function/Supplier<TK;>;","outer":"p/N"},
-    {"name":"p/N$M","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1}],"signature":"<V:Ljava/lang/Object;>Ljava/lang/Object;","outer":"p/N"},
-    {"name":"p/N$M$Deep","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Function"],"fields":[{"name":"this$1","descriptor":"Lp/N$M;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N$M;)V","accessFlags":1},{"name":"apply","descriptor":"(Ljava/lang/Object;)Ljava/lang/Object;","accessFlags":1,"signature":"(TV;)TK;"}],"signature":"Ljava/lang/Object;Ljava/util/function/Function<TV;TK;>;","outer":"p/N$M"},
+    {"name":"p/N","accessFlags":33,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"k","descriptor":"Ljava/lang/Object;","accessFlags":1,"signature":"TK;"}],"methods":[{"name":"<init>","descriptor":"(Ljava/lang/Object;)V","accessFlags":1,"signature":"(TK;)V"},{"name":"first","descriptor":"(Ljava/util/function/Supplier;)Ljava/lang/Object;","accessFlags":9,"signature":"<T:Ljava/lang/Object;>(Ljava/util/function/Supplier<TT;>;)TT;"}],"signature":"<K:Ljava/lang/Object;>Ljava/lang/Object;","memberTypes":{"In":"p/N$In","G":"p/N$G","Sh":"p/N$Sh","M":"p/N$M"}},
+    {"name":"p/N$In","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Supplier"],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1},{"name":"get","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"Ljava/lang/Object;Ljava/util/function/Supplier<TK;>;","outer":"p/N","declaredIn":"p/N"},
+    {"name":"p/N$G","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"x","descriptor":"Ljava/lang/Object;","accessFlags":1,"signature":"TX;"}],"methods":[{"name":"<init>","descriptor":"(Lp/N;Ljava/lang/Object;)V","accessFlags":1,"signature":"(TX;)V"},{"name":"up","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"<X:TK;>Ljava/lang/Object;","outer":"p/N","declaredIn":"p/N"},
+    {"name":"p/N$Sh","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Supplier"],"fields":[{"name":"mine","descriptor":"Ljava/lang/Object;","accessFlags":0,"signature":"TK;"}],"methods":[{"name":"<init>","descriptor":"(Lp/N;Ljava/lang/Object;)V","accessFlags":1,"signature":"(TK;)V"},{"name":"get","descriptor":"()Ljava/lang/Object;","accessFlags":1,"signature":"()TK;"}],"signature":"<K:Ljava/lang/Object;>Ljava/lang/Object;Ljava/util/function/Supplier<TK;>;","outer":"p/N","declaredIn":"p/N"},
+    {"name":"p/N$M","accessFlags":1,"superClass":"java/lang/Object","interfaces":[],"fields":[{"name":"this$0","descriptor":"Lp/N;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N;)V","accessFlags":1}],"signature":"<V:Ljava/lang/Object;>Ljava/lang/Object;","outer":"p/N","declaredIn":"p/N","memberTypes":{"Deep":"p/N$M$Deep"}},
+    {"name":"p/N$M$Deep","accessFlags":1,"superClass":"java/lang/Object","interfaces":["java/util/function/Function"],"fields":[{"name":"this$1","descriptor":"Lp/N$M;","accessFlags":4112}],"methods":[{"name":"<init>","descriptor":"(Lp/N$M;)V","accessFlags":1},{"name":"apply","descriptor":"(Ljava/lang/Object;)Ljava/lang/Object;","accessFlags":1,"signature":"(TV;)TK;"}],"signature":"Ljava/lang/Object;Ljava/util/function/Function<TV;TK;>;","outer":"p/N$M","declaredIn":"p/N$M"},
   ] as ReturnType<typeof parseClassMeta>[];
   test("an inner class of a class file read while another class of its outer class's name was known reads its signatures again once that class is gone", () => {
     const restore = addKnownClasses(buildMethodRegistry(metas), buildClassInfo(metas), metas.map(m => m.name));
@@ -6752,6 +6754,42 @@ describe("Type declarations at top level, as members and in blocks (JLS 7.6, 8.1
     }
     assert.deepEqual([...seen].sort(), Object.keys(expected).sort());
   });
+});
+
+describe("Type names the source writes, and binary names (JLS 6.4.1, 6.5.5, 6.7, 7.5, 13.1)", () => {
+  // The class each program's T.f creates, as javac 25 compiles it: a name means the declaration in scope,
+  // in a package or not, and the classes the compiler names for its own code are those whatever the source declares.
+  const created: [string, string, string][] = [
+    ["a local class hides a top-level class of its name", "public class T { static Object f() { class A {} return new A(); } } class A {}", "T$1A"],
+    ["a member class hides a top-level class of its name", "public class T { static class A {} static Object f() { return new A(); } } class A {}", "T$A"],
+    ["a local class in a package hides a top-level class of its name", "package p; public class T { static Object f() { class A {} return new A(); } } class A {}", "p/T$1A"],
+    ["a single-type import of a member class of another class of the unit", "package p; import p.U.M; public class T { static Object f() { return new M(); } } class U { static class M {} }", "p/U$M"],
+  ];
+  for (const [name, source, cls] of created) {
+    test(name, () => {
+      const t = compileToClassFiles(source).find(c => c.name.endsWith("T"))!;
+      assert.deepEqual(disassemble(t.bytes).match(/new +#\d+ \/\/ class (\S+)/)?.[1], cls.replace(/\//g, "."));
+    });
+  }
+  // What javac 25 compiles though the source declares a class named java, which a qualified name java.lang.X in scope would mean.
+  const compiled: [string, string][] = [
+    ["an enum", "public class T { enum E { A } } class java {}"],
+    ["a record", "public class T { record R(int x, Object o) {} } class java {}"],
+    ["an assertion", "public class T { static void f(Object o) { assert o != null; } } class java {}"],
+    ["try-with-resources", "public class T { static void f(AutoCloseable c) throws Exception { try (c) {} } } class java {}"],
+  ];
+  for (const [name, source] of compiled) test(`${name}, with a class named java`, () => { compile(source); });
+  // A binary name is no name of the source, as javac 25 rejects it.
+  const rejected: [string, string][] = [
+    ["of a local class", "public class T { static void f() { class L {} } static Object g() { return new T$1L(); } }"],
+    ["of a member class", "public class T { static class M {} static Object g() { return new T$M(); } }"],
+    ["of a member class, qualified by its package", "package p; public class T { static class M {} static Object g() { return new p.T$M(); } }"],
+    ["of a member class of a class file", "public class T { static Object g(java.util.Map$Entry<String, String> e) { return e; } }"],
+    ["of a member class of a class file, imported", "import java.util.Map$Entry; public class T { }"],
+  ];
+  for (const [name, source] of rejected) {
+    test(`rejects the binary name ${name}`, () => { assert.throws(() => compile(source), /Cannot find symbol: class/); });
+  }
 });
 
 describe("Modifiers each declaration may have (JLS 8.1.1, 8.3.1, 8.4.3, 8.8.3, 8.9.2, 9.3, 9.4, 9.6.1, 14.4)", () => {

@@ -2,6 +2,7 @@ import { lex } from "./lexer.js";
 import { parseAll } from "./parser.js";
 import type {
   ArrayType,
+  CatchClause,
   ClassDecl,
   ClassType,
   Expr,
@@ -1564,7 +1565,11 @@ interface AccessSite {
 
 /** The top level class whose body `cls` is declared in. */
 function outermostClass(ctx: CompileContext, cls: string): string {
-  if (!ctx.classDecls.has(cls)) return cls.split("$")[0];
+  if (!ctx.classDecls.has(cls)) {
+    // A class file's class is nested as its InnerClasses attribute says, not as its name might.
+    for (let outer = getKnownClassInfo(cls)?.declaredIn; outer; outer = getKnownClassInfo(cls)?.declaredIn) cls = outer;
+    return cls;
+  }
   for (let outer = enclosingClass(ctx, cls); outer; outer = enclosingClass(ctx, outer)) cls = outer;
   return cls;
 }
@@ -2621,12 +2626,13 @@ function resultTarget(ctx: CompileContext, e: Expr & { kind: "ternary" | "switch
 /** What a try statement can throw; it notes what each rethrown catch parameter can (JLS 11.2.2). */
 function thrownByTry(ctx: CompileContext, s: Stmt & { kind: "tryCatch" }, place: BodyPlace = {}): Set<string> {
   const inTry = thrownBy(ctx, s.tryBody, place);
-  const caught = s.catches.flatMap(c => c.types);
+  const caughtTypes = (c: CatchClause) => c.types.map(t => t.className);
+  const caught = s.catches.flatMap(caughtTypes);
   const out = new Set([...inTry].filter(ex => !caught.some(t => isClassSupertype(ctx, t, ex))));
   s.catches.forEach((c, i) => {
     const sym = symOf.get(c)!;
     if (isEffectivelyFinal(sym)) {
-      preciseRethrows.set(sym, caughtBy(ctx, inTry, c.types, s.catches.slice(0, i).flatMap(e => e.types)));
+      preciseRethrows.set(sym, caughtBy(ctx, inTry, caughtTypes(c), s.catches.slice(0, i).flatMap(caughtTypes)));
     }
     for (const ex of thrownBy(ctx, c.body, place)) out.add(ex);
   });
@@ -5911,20 +5917,21 @@ function compileStmt(ctx: CompileContext, emitter: BytecodeEmitter, stmt: Stmt, 
       const catchGuards: Guard[] = [];
       for (const c of stmt.catches) {
         const handlerPc = emitter.startTarget(tryGuard.ranges.length > 0);
-        for (const t of c.types) {
+        const types = c.types.map(t => t.className);
+        for (const t of types) {
           const catchType = ctx.cp.addClass(t);
           for (const r of tryGuard.ranges) exceptionTable.push({ ...r, handlerPc, catchType });
         }
         const catchGuard = new Guard(emitter.pc);
         catchGuards.push(catchGuard);
         exit.guards = [catchGuard];
-        for (const t of c.types) {
+        for (const t of types) {
           if (isCheckedException(ctx, t) && !isClassSupertype(ctx, t, "java/lang/Exception") && ![...tryThrown].some(ex => isClassSupertype(ctx, t, ex) || isClassSupertype(ctx, ex, t))) {
             throw new Error(`exception ${t.replace(/\//g, ".")} is never thrown in body of corresponding try statement`);
           }
         }
         withScopedLocals(ctx, () => {
-          const type = catchParameterType(ctx, c.types);
+          const type = catchParameterType(ctx, types);
           emitter.emitAstore(declareLocal(ctx, symOf.get(c)!, type).slot);
           for (const s of c.body) compileStmt(ctx, emitter, s);
         });

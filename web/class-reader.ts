@@ -24,6 +24,12 @@ export interface ClassMeta {
   permittedSubclasses?: string[];
   /** For an inner member class, the class whose object encloses its objects, as its InnerClasses entry gives it (JVMS 4.7.6). */
   outer?: string;
+  /** For a member class, the class that declares it, as its InnerClasses entry gives it (JVMS 4.7.6). */
+  declaredIn?: string;
+  /** A local or anonymous class, which its InnerClasses entry gives no class that declares it (JVMS 4.7.6). */
+  isLocal?: true;
+  /** The member classes the class declares, by simple name, as the InnerClasses entries naming it their outer class give them. */
+  memberTypes?: Record<string, string>;
 }
 
 export interface FieldMeta {
@@ -123,8 +129,12 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
   }
 
   /** Read an attribute table, keeping the Signature, ConstantValue, Exceptions, PermittedSubclasses and InnerClasses attributes. */
-  function readAttributes(): { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[]; memberFlags?: number; outer?: string } {
-    const attrs: { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[]; memberFlags?: number; outer?: string } = {};
+  type Attributes = {
+    signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[];
+    memberFlags?: number; outer?: string; declaredIn?: string; isLocal?: true; memberTypes?: Record<string, string>;
+  };
+  function readAttributes(): Attributes {
+    const attrs: Attributes = {};
     const attrCount = u16();
     for (let a = 0; a < attrCount; a++) {
       const attrName = cp[u16()];
@@ -139,14 +149,22 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
       } else if (attrName === "PermittedSubclasses") {
         attrs.permitted = Array.from({ length: u16() }, () => resolveClass(u16()));
       } else if (attrName === "InnerClasses") {
-        // The entry for this class, if it is a member class, has the access it is declared with.
+        // The entry for this class tells what declares it: for a member class the class whose member it is,
+        // with the access it is declared with, and none for a local or anonymous class. The entries whose
+        // outer class is this one are its member classes. A class is nested only as these entries say:
+        // `$` is a letter of a name, which a top-level class may have too (JLS 3.8, 13.1).
         for (let n = u16(); n > 0; n--) {
-          const [inner, outer] = [u16(), u16()];
-          u16();
+          const [inner, outer, innerName] = [resolveClass(u16()), u16(), u16()];
           const flags = u16();
-          if (outer !== 0 && resolveClass(inner) === thisClassName) {
-            attrs.memberFlags = flags;
-            if (!(flags & 0x0008)) attrs.outer = resolveClass(outer);
+          if (inner === thisClassName) {
+            if (outer === 0) attrs.isLocal = true;
+            else {
+              attrs.memberFlags = flags;
+              attrs.declaredIn = resolveClass(outer);
+              if (!(flags & 0x0008)) attrs.outer = attrs.declaredIn;
+            }
+          } else if (outer !== 0 && innerName !== 0 && resolveClass(outer) === thisClassName) {
+            (attrs.memberTypes ??= {})[cp[innerName] ?? ""] = inner;
           }
         }
       } else skip(len);
@@ -178,7 +196,7 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     const { signature: mSignature, exceptions } = readAttributes();
     methods.push({ name: mName, descriptor: mDesc, accessFlags: mFlags, ...(mSignature ? { signature: mSignature } : {}), ...(exceptions?.length ? { exceptions } : {}) });
   }
-  const { signature: classSignature, permitted, memberFlags, outer: outerClass } = readAttributes();
+  const { signature: classSignature, permitted, memberFlags, outer: outerClass, declaredIn, isLocal, memberTypes } = readAttributes();
 
   return {
     name: thisClassName,
@@ -189,6 +207,9 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     methods,
     ...(classSignature ? { signature: classSignature } : {}),
     ...(outerClass ? { outer: outerClass } : {}),
+    ...(declaredIn ? { declaredIn } : {}),
+    ...(isLocal ? { isLocal } : {}),
+    ...(memberTypes ? { memberTypes } : {}),
     ...(permitted ? { permittedSubclasses: permitted } : {}),
   };
 }
@@ -318,6 +339,9 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
       ...(cls.signature ? { signature: cls.signature } : {}),
       ...(cls.permittedSubclasses ? { permittedSubclasses: cls.permittedSubclasses } : {}),
       ...(cls.outer ? { outer: cls.outer } : {}),
+      ...(cls.declaredIn ? { declaredIn: cls.declaredIn } : {}),
+      ...(cls.isLocal ? { isLocal: true } : {}),
+      ...(cls.memberTypes ? { memberTypes: cls.memberTypes } : {}),
     };
   }
   return result;

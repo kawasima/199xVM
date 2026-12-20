@@ -10,10 +10,20 @@ export type NonEmptyArray<T> = [T, ...T[]];
 /**
  * A class or interface type. `className` is always the erasure (JLS 4.6), so
  * descriptors can be built from it without looking at the generic parts.
+ *
+ * A type the parser reads names its class as the source writes it, in
+ * `written`, and means the class that name has in the scope it is written in
+ * (JLS 6.5.5); the binder resolves it into a type without `written`. Any
+ * other type, one the binder gives or one the compiler makes, names its
+ * class by `className` alone, which no declaration of the source can hide.
+ * So a name is resolved once, and a binary name is never taken for one the
+ * source wrote, nor a written one for a binary name.
  */
 export interface ClassType {
-  /** Internal class name, or a simple name that is resolved later. */
+  /** The binary name of the class (JLS 13.1) in internal form, as `java/util/Map$Entry`; empty in a type as written. */
   className: string;
+  /** The name as written, simple or qualified (`Map.Entry`), in a type the binder has not resolved. */
+  written?: string;
   /** Type arguments of a parameterized type (JLS 4.5); empty for a diamond `<>`. */
   typeArgs?: TypeArg[];
   /** A type variable: the type parameter that declares it (JLS 4.4); `className` is then the erasure of its bound. */
@@ -95,7 +105,13 @@ export interface ClassDecl {
   /** Declared in a block, or by a class instance creation (JLS 14.3, 15.9.5). */
   isLocal?: boolean;
   access?: "public" | "protected" | "private";
+  /**
+   * The binary name of the direct superclass, which the binder gives: the
+   * class `superType` names, or the one the kind of class has without an
+   * `extends` clause (JLS 8.1.4, 8.9, 8.10, 9.1.3); empty until then.
+   */
   superClass: string;
+  /** The binary names of the direct superinterfaces, which the binder gives from `interfaceTypes` and the kind (JLS 8.1.5, 9.6). */
   interfaces?: string[];
   recordComponents?: ParamDecl[];
   /** A record class whose last component is of variable arity (JLS 8.10.1). */
@@ -104,11 +120,14 @@ export interface ClassDecl {
   isAbstract?: boolean;
   isSealed?: boolean;
   isNonSealed?: boolean;
-  permittedSubclasses?: string[]; // internal JVM names from permits clause
+  /** The binary names of the permitted direct subclasses (JLS 8.1.6, 9.1.4), which the binder gives. */
+  permittedSubclasses?: string[];
+  /** The permits clause as written. */
+  permittedTypes?: ClassType[];
   typeParams?: TypeParam[];
-  /** The superclass as written, with its type arguments. */
+  /** The superclass the extends clause names, with its type arguments: as written until the binder resolves it. */
   superType?: ClassType;
-  /** The superinterfaces as written, with their type arguments. */
+  /** The superinterfaces the extends or implements clause names, with their type arguments: as written until the binder resolves them. */
   interfaceTypes?: ClassType[];
   fields: FieldDecl[];
   methods: MethodDecl[];
@@ -117,13 +136,24 @@ export interface ClassDecl {
   nestedClasses: ClassDecl[];
   /** The package the compilation unit declares, as "java/lang"; empty for the unnamed package (JLS 7.4). */
   packageName: string;
-  importMap: Map<string, string>; // simpleName -> internal JVM name
-  packageImports: string[]; // package names for import-on-demand (e.g. "java/util")
+  /** The import declarations of the compilation unit as written (JLS 7.5), which the binder resolves into the three below. */
+  imports: ImportDecl[];
+  /** Simple name → binary name, of the types single-type-imported (JLS 7.5.1). */
+  importMap: Map<string, string>;
+  /** The packages, as "java/util", and types, by binary name, whose members are imported on demand (JLS 7.5.2). */
+  packageImports: string[];
   staticImports: StaticImport[];
   isImplicit?: boolean; // true for implicitly declared classes (compact source files)
 }
 
-/** `import static owner.name;`, or without a name `import static owner.*;` (JLS 7.5.3–4). */
+/** An import declaration as written: the canonical name it imports, or with `onDemand` imports the members of (JLS 7.5). */
+export interface ImportDecl {
+  name: string;
+  isStatic: boolean;
+  onDemand: boolean;
+}
+
+/** `import static owner.name;`, or without a name `import static owner.*;` (JLS 7.5.3–4); `owner` is a binary name. */
 export interface StaticImport {
   owner: string;
   name?: string;
@@ -210,8 +240,8 @@ export interface SwitchCase {
 }
 
 export interface CatchClause {
-  /** The alternatives of a multi-catch (JLS 14.20). */
-  types: string[];
+  /** The alternatives of a multi-catch (JLS 14.20), each a class type. */
+  types: ClassType[];
   varName: string;
   body: Stmt[];
 }
@@ -257,9 +287,9 @@ export type Expr =
   | { kind: "boolLit"; value: boolean }
   | { kind: "nullLit" }
   | { kind: "ident"; name: string }
-  /** `this`, or `Outer.this` (JLS 15.8.4). */
+  /** `this`, or `Outer.this` (JLS 15.8.4); the qualifier names a class as written until the binder gives its binary name. */
   | { kind: "this"; qualifier?: string }
-  /** `super` or `T.super` before `.` or `::` (JLS 15.11.2, 15.12.1, 15.13). */
+  /** `super` or `T.super` before `.` or `::` (JLS 15.11.2, 15.12.1, 15.13); the qualifier as that of `this`. */
   | { kind: "super"; qualifier?: string }
   /** A type as the qualifier of `::` (JLS 15.13). */
   | { kind: "typeRef"; type: Type }
@@ -274,8 +304,13 @@ export type Expr =
   /** `this(...)`, `super(...)` or `outer.super(...)` (JLS 8.8.7.1). */
   | { kind: "ctorCall"; isSuper: boolean; outer?: Expr; args: Expr[] }
   | { kind: "fieldAccess"; object: Expr; field: string }
-  /** `new C(...)`, `outer.new C(...)`, or with `body` an anonymous class (JLS 15.9). */
-  | { kind: "newExpr"; className: string; args: Expr[]; typeArgs?: TypeArg[]; outer?: Expr; body?: ClassDecl }
+  /**
+   * `new C(...)`, `outer.new C(...)`, or with `body` an anonymous class (JLS
+   * 15.9). `className` is the binary name of the class created, and
+   * `typeArgs` its type arguments; a creation the parser reads has the type
+   * as written in `written` instead, until the binder resolves it.
+   */
+  | { kind: "newExpr"; className: string; written?: ClassType; args: Expr[]; typeArgs?: TypeArg[]; outer?: Expr; body?: ClassDecl }
   | { kind: "cast"; type: Type; expr: Expr }
   | { kind: "instanceof"; expr: Expr; pattern: Pattern }
   | { kind: "arrayAccess"; array: Expr; index: Expr }

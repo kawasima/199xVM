@@ -1,12 +1,10 @@
 import { TokenKind, type Token } from "./lexer.js";
 import type {
-  ArrayType, CatchClause, ClassDecl, ClassType, Expr, FieldDecl, InitializerBlock, LambdaParam, MethodDecl,
+  ArrayType, CatchClause, ClassDecl, ClassType, Expr, FieldDecl, ImportDecl, InitializerBlock, LambdaParam, MethodDecl,
   NonEmptyArray, ParamDecl, Pattern, StaticImport, Stmt, SwitchCase, SwitchLabel, Type, TypeArg, TypeParam, VarDecl,
 } from "./ast.js";
 import { roundToBinary } from "./constants.js";
 import { typeVariable } from "./generics.js";
-import { hasKnownMethodOwnerPrefix } from "./method-registry.js";
-import { importedTypeName } from "./type-names.js";
 import { checkModifiers, type Modifier, type ModifierSite } from "./modifiers.js";
 
 type DeclKind = ClassDecl["kind"];
@@ -344,21 +342,27 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     let outer: ClassType | undefined;
     while (at(TokenKind.Dot) && peek(1).kind === TokenKind.Ident) {
       advance();
-      if (typeArgs || outer) outer = typeArgs ? (outer ? { className: name, typeArgs, outer } : { className: name, typeArgs }) : { className: name, outer: outer! };
+      if (typeArgs || outer) outer = written(name, typeArgs, outer);
       name += "." + ident();
       typeArgs = parseTypeArgs();
     }
     const param = name.includes(".") || typeArgs ? undefined : lookupTypeVar(name);
     if (param) return typeVariable(param);
-    if (outer) return typeArgs ? { className: name, typeArgs, outer } : { className: name, outer };
-    return typeArgs ? { className: name, typeArgs } : { className: name };
+    return written(name, typeArgs, outer);
+  }
+  /** A class type as written, which the binder resolves (see ClassType). */
+  function written(name: string, typeArgs?: TypeArg[], outer?: ClassType): ClassType {
+    const t: ClassType = { className: "", written: name };
+    if (typeArgs) t.typeArgs = typeArgs;
+    if (outer) t.outer = outer;
+    return t;
   }
   function intersection(types: Type[]): ClassType {
     const bounds = types.map(t => {
       if (typeof t !== "object" || !("className" in t)) fail("An intersection type is of class and interface types");
       return t as ClassType;
     });
-    return { className: bounds[0].className, bounds };
+    return { className: "", written: bounds.map(b => b.written ?? b.typeVar?.name).join(" & "), bounds };
   }
   function parseNonArrayType(): Type {
     while (at(TokenKind.At)) skipAnnotation();
@@ -399,10 +403,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     });
   }
 
-  // Imports (JLS 7.5): simple name → binary name, packages and types imported on demand.
-  const importMap = new Map<string, string>();
-  const packageImports: string[] = ["java/lang"];
-  const staticImports: StaticImport[] = [];
+  // Imports (JLS 7.5), as written: the binder resolves them into importMap, packageImports and staticImports.
+  const imports: ImportDecl[] = [];
   // The package declaration puts the classes of the compilation unit in that package (JLS 7.4.1).
   let packageName = "";
   if (match(TokenKind.KwPackage)) {
@@ -412,22 +414,15 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   while (at(TokenKind.KwImport)) {
     advance();
     const isStatic = match(TokenKind.KwStatic);
-    const base = parseQualifiedName();
+    const name = parseQualifiedName();
     const onDemand = match(TokenKind.Dot) && !!expect(TokenKind.Star);
-    if (isStatic) {
-      // `import static T.m;` imports T's static members named m, `import static T.*;` all of them (JLS 7.5.3–4).
-      const owner = onDemand ? base : base.slice(0, Math.max(0, base.lastIndexOf(".")));
-      if (!owner) fail(`Invalid static import near "${base}"`);
-      staticImports.push({ owner: importedTypeName(owner, hasKnownMethodOwnerPrefix), ...(onDemand ? {} : { name: base.slice(owner.length + 1) }) });
-    } else if (onDemand) {
-      packageImports.push(importedTypeName(base, hasKnownMethodOwnerPrefix));
-    } else {
-      importMap.set(base.split(".").pop()!, importedTypeName(base, hasKnownMethodOwnerPrefix));
-    }
+    // `import static T.m;` imports T's static members named m (JLS 7.5.3).
+    if (isStatic && !onDemand && !name.includes(".")) fail(`Invalid static import near "${name}"`);
+    imports.push({ name, isStatic, onDemand });
     expect(TokenKind.Semi);
   }
 
-  const unit = { packageName, importMap, packageImports, staticImports };
+  const unit = { packageName, imports, importMap: new Map<string, string>(), packageImports: [] as string[], staticImports: [] as StaticImport[] };
   const enclosing: Enclosing[] = [];
   const current = (): Enclosing => enclosing[enclosing.length - 1];
 
@@ -435,8 +430,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   function newClassDecl(simpleName: string, kind: DeclKind, extra: Partial<ClassDecl> = {}): ClassDecl {
     return {
       name: "", simpleName, kind,
-      superClass: kind === "enum" ? "java/lang/Enum" : kind === "record" ? "java/lang/Record" : "java/lang/Object",
-      interfaces: kind === "annotation" ? ["java/lang/annotation/Annotation"] : [],
+      superClass: "", interfaces: [],
       fields: [], methods: [], initializers: [], nestedClasses: [],
       ...unit,
       ...extra,
@@ -620,18 +614,14 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       if (match(TokenKind.KwExtends)) {
         if (kind === "class") {
           decl.superType = parseClassType();
-          decl.superClass = decl.superType.className;
         } else {
           decl.interfaceTypes = parseClassTypeList();
         }
       }
       if (kind !== "interface" && kind !== "annotation" && match(TokenKind.KwImplements)) decl.interfaceTypes = parseClassTypeList();
-      if (decl.interfaceTypes) {
-        decl.interfaces = [...decl.interfaces!, ...decl.interfaceTypes.map(t => t.className)];
-      }
       if (matchWord("permits")) {
         if (!decl.isSealed) throw new Error("'permits' clause requires 'sealed' modifier");
-        decl.permittedSubclasses = parseClassTypeList().map(t => t.className);
+        decl.permittedTypes = parseClassTypeList();
       }
       outer?.decl.nestedClasses.push(decl);
       expect(TokenKind.LBrace);
@@ -648,14 +638,14 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   }
 
   /**
-   * The body of an anonymous class `new superName(...) { ... }` (JLS
-   * 15.9.5), which is inner and never static, or of an enum constant (JLS
-   * 8.9.1), whose superclass `nameClasses` gives it.
+   * The body of an anonymous class `new C(...) { ... }` (JLS 15.9.5), which
+   * is inner and never static, or of an enum constant (JLS 8.9.1). Its
+   * superclass is the class the binder finds the creation to create.
    */
-  function parseAnonymousBody(superName: string): ClassDecl {
+  function parseAnonymousBody(): ClassDecl {
     const outer = current();
     const decl = newClassDecl("", "class", {
-      hasEnclosingInstance: !outer.staticContext || undefined, isLocal: true, superClass: superName,
+      hasEnclosingInstance: !outer.staticContext || undefined, isLocal: true,
     });
     outer.decl.nestedClasses.push(decl);
     expect(TokenKind.LBrace);
@@ -685,10 +675,10 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       current().staticContext = true;
       const [args, body] = withinDeclaration({ kind: "member", isStatic: true }, () => [
         at(TokenKind.LParen) ? parseArgs() : [],
-        at(TokenKind.LBrace) ? parseAnonymousBody("") : undefined,
+        at(TokenKind.LBrace) ? parseAnonymousBody() : undefined,
       ] as const);
       current().staticContext = false;
-      // Of the enum's type, which `nameClasses` gives once the enum has its binary name.
+      // Of the enum's type, creating an object of it (JLS 8.9.1), which lowerEnum gives once the enum has its binary name.
       const field: FieldDecl = {
         name, type: { className: "" }, isStatic: true, isPublic: true, isFinal: true, isEnumConstant: true,
         initializer: { kind: "newExpr", className: "", args, ...(body ? { body } : {}) },
@@ -1125,8 +1115,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     while (match(TokenKind.KwCatch)) {
       expect(TokenKind.LParen);
       parseVariableModifiers();
-      const types = [parseClassType().className];
-      while (match(TokenKind.BitOr)) types.push(parseClassType().className);
+      const types = [parseClassType()];
+      while (match(TokenKind.BitOr)) types.push(parseClassType());
       const varName = ident();
       expect(TokenKind.RParen);
       catches.push({ types, varName, body: parseBlock() });
@@ -1387,7 +1377,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
           if (at(TokenKind.LParen)) fail("A qualified superclass constructor call needs an expression");
           expr = { kind: "super", qualifier };
         } else if (match(TokenKind.KwClass)) {
-          expr = { kind: "classLit", type: { className: requireName(expr, "A class literal") } };
+          expr = { kind: "classLit", type: written(requireName(expr, "A class literal")) };
         } else {
           const typeArgs = parseTypeArgs();
           const name = ident();
@@ -1430,11 +1420,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       fail(`Cannot instantiate ${typeof type === "string" ? type : "typeVar" in type ? type.typeVar!.name : "an array"}`, newTok);
     }
     const args = parseArgs();
-    const body = at(TokenKind.LBrace) ? parseAnonymousBody(type.className) : undefined;
-    return {
-      kind: "newExpr", className: type.className, args,
-      ...(type.typeArgs ? { typeArgs: type.typeArgs } : {}), ...(outer ? { outer } : {}), ...(body ? { body } : {}),
-    };
+    const body = at(TokenKind.LBrace) ? parseAnonymousBody() : undefined;
+    return { kind: "newExpr", className: "", written: type, args, ...(outer ? { outer } : {}), ...(body ? { body } : {}) };
   }
 
   function parsePrimary(): Expr {
@@ -1512,14 +1499,6 @@ function nameClasses(tops: ClassDecl[]): ClassDecl[] {
     decl.name = binaryName;
     if (outer) decl.outer = outer.name;
     taken.add(binaryName);
-    // An enum constant is a field of the enum's type, created by it, with a body that extends it (JLS 8.9.1).
-    if (decl.kind !== "enum") return;
-    for (const f of decl.fields) {
-      if (!f.isEnumConstant || f.initializer?.kind !== "newExpr") continue;
-      f.type = { className: binaryName };
-      f.initializer.className = binaryName;
-      if (f.initializer.body) f.initializer.body.superClass = binaryName;
-    }
   };
   const members = (decl: ClassDecl): void => {
     for (const n of decl.nestedClasses) {

@@ -30,6 +30,12 @@ export interface KnownClassInfo {
   permittedSubclasses?: string[];
   /** For an inner member class, the class whose object encloses its objects (JLS 8.1.3), which its constructors take first. */
   outer?: string;
+  /** For a member class, the class that declares it (JLS 8.5). */
+  declaredIn?: string;
+  /** A local or anonymous class (JLS 14.3, 15.9.5), which no name of the source names. */
+  isLocal?: boolean;
+  /** The member classes the class declares, by simple name (JLS 8.5). */
+  memberTypes?: Record<string, string>;
 }
 
 export interface MethodSig {
