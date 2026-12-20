@@ -25,6 +25,18 @@ public class VerifyClassesTest {
             void one(String s) {}
             K(List<String> l) {}
             class In { In(T t) {} }
+            private class Priv { Priv(List<T> l) {} }
+            static class Nested { Nested(List<String> l) {} }
+            enum E { A(List.of()); E(List<String> l) {} }
+            record R(List<String> l) { R {} }
+            <X> void local(X x, List<String> captured) {
+                class Local { Local(List<X> l) { captured.size(); } }
+                new Local(null);
+            }
+            static void inStatic(List<String> captured) {
+                class StaticLocal<Y> { StaticLocal(Y y) { captured.size(); } }
+                new StaticLocal<>(null);
+            }
         }
         class Ext<E> {}
         """;
@@ -33,7 +45,7 @@ public class VerifyClassesTest {
 
     public static void main(String[] args) throws Exception {
         Map<String, byte[]> javac = compile(SOURCE);
-        expect("what javac writes", javac, Map.of(), "K", "OK");
+        for (String name : javac.keySet()) expect("what javac writes", javac, Map.of(), name, "OK");
 
         expect("a parameterized type with more type arguments than its class has type parameters, which toGenericString turns into text",
             javac, Map.of("K", signature("m", "()Ljava/util/List<Ljava/lang/String;Ljava/lang/String;>;")), "K", "FAIL K.m()Ljava/util/List;");
@@ -44,10 +56,21 @@ public class VerifyClassesTest {
             javac, Map.of("K", signature("none", "(TT;)V")), "K", "FAIL K.none()V");
         expect("two parameters in the signature of a method that has one",
             javac, Map.of("K", signature("one", "(TT;TT;)V")), "K", "FAIL K.one(Ljava/lang/String;)V");
-        expect("a constructor's signature that is no run of its descriptor's parameters",
+        expect("a constructor's signature that is not of the parameters it declares",
             javac, Map.of("K$In", signature("<init>", "(Ljava/lang/String;)V")), "K$In", "FAIL K$In.<init>");
-        expect("a constructor's signature that has a parameter MethodParameters marks synthetic",
-            javac, Map.of("K$In", methodParameters("<init>", 0x1010, 0x1000)), "K$In", "FAIL K$In.<init>");
+        expect("a constructor's signature without the parameters a top level class's constructor declares",
+            javac, Map.of("K", signature("<init>", "()V")), "K", "FAIL K.<init>");
+        expect("an enum constructor's signature with the name and ordinal the compiler adds",
+            javac, Map.of("K$E", signature("<init>", "(Ljava/lang/String;ILjava/util/List<Ljava/lang/String;>;)V")), "K$E", "FAIL K$E.<init>");
+        expect("a local class's constructor's signature with the variable it captures",
+            javac, Map.of("K$1Local", signature("<init>", "(Ljava/util/List<TX;>;Ljava/util/List<Ljava/lang/String;>;)V")), "K$1Local", "FAIL K$1Local.<init>");
+        expect("a constructor's declared parameter MethodParameters marks synthetic",
+            javac, Map.of("K$In", methodParameters("<init>", 0x8010, 0x1000)), "K$In", "FAIL K$In.<init>");
+        expect("an enclosing instance MethodParameters does not mark",
+            javac, Map.of("K$In", methodParameters("<init>", 0x0010, 0)), "K$In", "FAIL K$In.<init>");
+        expect("a captured variable MethodParameters does not mark",
+            javac, Map.of("K$1StaticLocal", methodParameters("<init>", 0, 0x0010)), "K$1StaticLocal", "FAIL K$1StaticLocal.<init>");
+        expect("a field signature of a primitive type", javac, Map.of("K", signature("t", "I")), "K", "FAIL K.t");
         expect("a MethodParameters attribute with fewer parameters than the descriptor",
             javac, Map.of("K$In", methodParameters("<init>", 0x8010)), "K$In", "FAIL K$In.<init>");
 
@@ -58,6 +81,11 @@ public class VerifyClassesTest {
             withoutExt, Map.of("K", signature("m", "()Ljava/util/List<Ljava/lang/String;Ljava/lang/String;>;")), "K", "FAIL K.m()Ljava/util/List;");
         expect("a signature naming a class missing from the JDK as a type argument only",
             javac, Map.of("K", signature("<init>", "(Ljava/util/List<Lno/Such;>;)V")), "K", "OK");
+
+        Map<String, byte[]> withMalformed = new TreeMap<>(javac);
+        withMalformed.put("Bad", new byte[] {(byte) 0xCA, (byte) 0xFE});
+        expect("a class file that does not parse", withMalformed, Map.of(), "Bad", "FAIL");
+        expect("a class beside a class file that does not parse", withMalformed, Map.of(), "K", "OK");
 
         Map<String, byte[]> withoutIn = new TreeMap<>(javac);
         withoutIn.remove("K$In");

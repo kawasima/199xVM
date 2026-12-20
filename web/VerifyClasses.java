@@ -1,5 +1,6 @@
 import java.lang.classfile.*;
 import java.lang.classfile.attribute.CodeAttribute;
+import java.lang.classfile.attribute.MethodParameterInfo;
 import java.io.ByteArrayInputStream;
 import java.nio.file.*;
 import java.util.*;
@@ -142,29 +143,40 @@ public class VerifyClasses {
      *     as reflection resolves it ({@code sun.reflect.generics.scope});
      * <li>each parameterized class type has as many type arguments as its
      *     class has type parameters;
+     * <li>that of a field or a record component is of a reference type;
      * <li>it erases (JLS 4.6) to the types the class file gives without it:
      *     the superclass and superinterfaces, the field type, the return
      *     type, the thrown types where it gives them, and the parameter types
-     *     of a method, or for a constructor, of a run of the descriptor's
-     *     parameters, which may have an enclosing instance and an enum's name
-     *     and ordinal before it and captured variables after it, but none the
-     *     MethodParameters attribute marks synthetic;
+     *     of a method, or for a constructor, of the parameters it declares
+     *     (see {@code declaredParameters});
      * <li>its MethodParameters attribute has a parameter for each of the
      *     descriptor's, with flags and names JVMS 4.7.24 allows.
      * </ul>
-     * A declaration that names a class missing from the JDK is skipped, the
-     * others still checked (see {@code missing}).
+     * A class is looked up only to count its type parameters, so a missing
+     * class named elsewhere is no error, as it is none in a descriptor. A
+     * declaration whose check needs a class missing from the JDK is
+     * skipped, the others still checked (see {@code missing}). A class file
+     * that does not parse fails its own class, and the declarations of
+     * others whose checks need it.
      */
     static final class Signatures {
         private final Map<String, byte[]> classes;
         private final ClassLoader loader;
+        /** The class files of the compilation, by internal name. */
+        private final Map<String, byte[]> files = new HashMap<>();
         private final Map<String, ClassModel> models = new HashMap<>();
         private final Map<String, Scope> classScopes = new HashMap<>();
 
         Signatures(Map<String, byte[]> classes, ClassLoader loader) {
             this.classes = classes;
             this.loader = loader;
-            classes.forEach((name, bytes) -> models.put(name.replace('.', '/'), ClassFile.of().parse(bytes)));
+            classes.forEach((name, bytes) -> files.put(name.replace('.', '/'), bytes));
+        }
+
+        /** The class file of class `c` of the compilation, parsed; null for a class not in it. */
+        private ClassModel model(String c) {
+            if (!files.containsKey(c)) return null;
+            return models.computeIfAbsent(c, n -> ClassFile.of().parse(files.get(n)));
         }
 
         /** A class a declaration names that is not in the compilation nor on the JDK. */
@@ -184,7 +196,12 @@ public class VerifyClasses {
         }
 
         String check(String className) {
-            ClassModel model = models.get(className.replace('.', '/'));
+            ClassModel model;
+            try {
+                model = model(className.replace('.', '/'));
+            } catch (Throwable e) {
+                return "FAIL " + className + ": " + e;
+            }
             String c = model.thisClass().asInternalName();
             List<Map.Entry<String, Runnable>> declarations = new ArrayList<>();
             declarations.add(Map.entry(c, () -> model.findAttribute(Attributes.signature()).ifPresent(a -> {
@@ -204,12 +221,12 @@ public class VerifyClasses {
                     declarations.add(Map.entry(c + "." + rc.name() + " (component)", () -> field(c, rc, rc.descriptor().stringValue())));
             });
             for (MethodModel m : model.methods())
-                declarations.add(Map.entry(c + "." + m.methodName() + m.methodType(), () -> method(c, m)));
+                declarations.add(Map.entry(c + "." + m.methodName() + m.methodType(), () -> method(model, m)));
             // A nested class of the compilation, which the InnerClasses attribute names, is in it (JLS 13.1).
             declarations.add(Map.entry(c + " InnerClasses", () -> model.findAttribute(Attributes.innerClasses()).ifPresent(a -> {
                 for (var i : a.classes()) {
                     String inner = i.innerClass().asInternalName();
-                    if (!models.containsKey(inner) && missing(classes, inner, null).startsWith("FAIL")) throw new Missing(inner, null);
+                    if (!files.containsKey(inner) && missing(classes, inner, null).startsWith("FAIL")) throw new Missing(inner, null);
                 }
             })));
             String skip = null;
@@ -231,13 +248,15 @@ public class VerifyClasses {
         private void field(String c, AttributedElement e, String descriptor) {
             e.findAttribute(Attributes.signature()).ifPresent(a -> {
                 Signature sig = Signature.parseFrom(a.signature().stringValue());
+                if (!(sig instanceof Signature.RefTypeSig)) throw new AssertionError("type " + sig.signatureString() + " is no reference type");
                 Scope scope = classScope(c);
                 walk(sig, scope);
                 same("type", erase(sig, scope), descriptor);
             });
         }
 
-        private void method(String c, MethodModel m) {
+        private void method(ClassModel model, MethodModel m) {
+            String c = model.thisClass().asInternalName();
             var type = java.lang.constant.MethodTypeDesc.ofDescriptor(m.methodType().stringValue());
             List<String> params = type.parameterList().stream().map(java.lang.constant.ClassDesc::descriptorString).toList();
             var parameters = m.findAttribute(Attributes.methodParameters()).map(a -> a.parameters()).orElse(null);
@@ -258,20 +277,51 @@ public class VerifyClasses {
                 ms.throwableSignatures().forEach(x -> walk(x, scope));
                 same("return type", erase(ms.result(), scope), type.returnType().descriptorString());
                 List<String> args = ms.arguments().stream().map(x -> erase(x, scope)).toList();
-                if (!m.methodName().equalsString("<init>")) {
-                    same("parameters", args, params);
-                } else {
-                    var runs = java.util.stream.IntStream.rangeClosed(0, params.size() - args.size())
-                        .filter(at -> params.subList(at, at + args.size()).equals(args)).boxed().toList();
-                    if (runs.isEmpty()) throw new AssertionError("parameters " + args + " are no run of " + params);
-                    if (parameters != null && runs.stream().allMatch(at -> parameters.subList(at, at + args.size()).stream().anyMatch(p -> (p.flagsMask() & 0x1000) != 0)))
-                        throw new AssertionError("parameters " + args + " are a run of " + params + " only with one MethodParameters marks synthetic");
-                }
+                same("parameters", args, m.methodName().equalsString("<init>") ? declaredParameters(model, params, parameters, args.size()) : params);
                 if (!ms.throwableSignatures().isEmpty()) {
                     same("thrown types", ms.throwableSignatures().stream().map(x -> erase(x, scope)).toList(),
                         m.findAttribute(Attributes.exceptions()).map(e -> e.exceptions().stream().map(x -> "L" + x.asInternalName() + ";").toList()).orElse(List.of()));
                 }
             });
+        }
+
+        /**
+         * The parameters of `params`, those of a constructor of class `model`,
+         * that the constructor declares, and so its Signature attribute gives
+         * when it has one, as javac writes it: without those the compiler adds
+         * (JLS 13.1). Before them come an enum's name and ordinal, or the
+         * enclosing instance of an inner class: of a member class that is not
+         * static, or of a local or anonymous class whose MethodParameters
+         * attribute marks its first parameter, as a compiler marks an
+         * enclosing instance and a local class in a static context has none.
+         * After them, a local or anonymous class has the variables it
+         * captures, all of which MethodParameters marks synthetic when there
+         * is one; without one, those are not checked. A record has none of
+         * these. MethodParameters, when there is one, must mark those added
+         * before too, and none declared synthetic. `count` is how many the
+         * signature gives.
+         */
+        private static List<String> declaredParameters(ClassModel model, List<String> params, List<MethodParameterInfo> flags, int count) {
+            String c = model.thisClass().asInternalName();
+            boolean local = model.findAttribute(Attributes.enclosingMethod()).isPresent();
+            boolean marked = flags != null && !flags.isEmpty() && (flags.getFirst().flagsMask() & (0x1000 | 0x8000)) != 0;
+            boolean member = model.findAttribute(Attributes.innerClasses()).stream().flatMap(a -> a.classes().stream())
+                .anyMatch(i -> i.innerClass().asInternalName().equals(c) && i.outerClass().isPresent() && (i.flagsMask() & 0x0008) == 0);
+            int before = (model.flags().flagsMask() & 0x4000) != 0 ? 2
+                : model.findAttribute(Attributes.record()).isPresent() ? 0
+                : (local ? marked : member) ? 1 : 0;
+            int after = params.size() - before - count;
+            if (after < 0 || after > 0 && !local)
+                throw new AssertionError(count + " parameters are not those declared of " + params + ", " + before + " added before them");
+            if (flags != null) {
+                for (int i = 0; i < params.size(); i++) {
+                    int mask = flags.get(i).flagsMask();
+                    boolean marks = i < before ? (mask & (0x1000 | 0x8000)) != 0 : i >= before + count ? (mask & 0x1000) != 0 : (mask & 0x1000) == 0;
+                    if (!marks) throw new AssertionError("parameter " + i + " of " + params + " is marked 0x" + Integer.toHexString(mask)
+                        + (i < before ? ", which the compiler adds before those declared" : i >= before + count ? ", which the compiler adds after those declared" : ", which is declared"));
+                }
+            }
+            return params.subList(before, before + count);
         }
 
         /**
@@ -281,7 +331,7 @@ public class VerifyClasses {
          */
         private Scope classScope(String c) {
             if (classScopes.containsKey(c)) return classScopes.get(c);
-            ClassModel model = models.get(c);
+            ClassModel model = model(c);
             if (model == null) throw new Missing(c, null);
             Scope enclosing = null;
             var em = model.findAttribute(Attributes.enclosingMethod());
@@ -291,7 +341,7 @@ public class VerifyClasses {
                 var name = em.get().enclosingMethodName();
                 var desc = em.get().enclosingMethodType();
                 if (name.isPresent() && desc.isPresent()) {
-                    MethodModel around = models.get(outer).methods().stream()
+                    MethodModel around = model(outer).methods().stream()
                         .filter(x -> x.methodName().equals(name.get()) && x.methodType().equals(desc.get())).findFirst()
                         .orElseThrow(() -> new AssertionError("EnclosingMethod names no method of " + outer));
                     var sig = around.findAttribute(Attributes.signature());
@@ -350,7 +400,7 @@ public class VerifyClasses {
 
         /** How many type parameters class `c` has, from its class file in the compilation or as the JDK has it. */
         private int typeParameterCount(String c) {
-            ClassModel model = models.get(c);
+            ClassModel model = model(c);
             if (model != null)
                 return model.findAttribute(Attributes.signature()).map(a -> ClassSignature.parseFrom(a.signature().stringValue()).typeParameters().size()).orElse(0);
             try {
