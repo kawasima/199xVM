@@ -10,6 +10,9 @@
 import { test, describe, before } from "node:test";
 import * as assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import initJvm, { run_static } from "../jvm-core/pkg/jvm_core.js";
@@ -6851,10 +6854,25 @@ public class Refl {
 
 describe("Class files", () => {
   // VerifyClasses.java uses the Class-File API, final since JDK 24.
-  const java = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", "java") : "java";
+  const bin = (tool: string) => process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", tool) : tool;
+  const java = bin("java");
   const javaVersion = Number(/version "(\d+)/.exec(spawnSync(java, ["-version"], { encoding: "utf8" }).stderr ?? "")?.[1] ?? 0);
 
   const skip = javaVersion < 24 && "needs JDK 24 or later";
+  // VerifyClasses.java and VerifyClassesTest.java compiled once for their contents and the JDK, where the source
+  // launcher compiles them at each run; each compilation goes to a directory of its own, renamed into place.
+  const verifierClasses = (): string => {
+    const sources = ["VerifyClasses.java", "VerifyClassesTest.java"].map(f => new URL(`./${f}`, import.meta.url).pathname);
+    const hash = createHash("sha256").update(`${javaVersion}\n`);
+    for (const source of sources) hash.update(readFileSync(source));
+    const dir = join(tmpdir(), `199xvm-verify-${hash.digest("hex").slice(0, 16)}`);
+    if (!existsSync(dir)) {
+      const made = mkdtempSync(`${dir}-`);
+      execFileSync(bin("javac"), ["-d", made, ...sources]);
+      try { renameSync(made, dir); } catch { rmSync(made, { recursive: true, force: true }); }
+    }
+    return dir;
+  };
   // One JVM checks the class files of every compilation above, sent as VerifyClasses reads them, and runs VerifyClassesTest.
   let report: string[] = [];
   before(() => {
@@ -6870,7 +6888,7 @@ describe("Class files", () => {
       const run = runs.get(i);
       if (run) text(`${run.className}\n${run.result}`); else int(-1);
     }
-    report = execFileSync(java, [new URL("./VerifyClassesTest.java", import.meta.url).pathname], { input: Buffer.concat(parts), encoding: "utf8", maxBuffer: 1 << 30 }).split("\n");
+    report = execFileSync(java, ["-XX:TieredStopAtLevel=1", "-cp", verifierClasses(), "VerifyClassesTest"], { input: Buffer.concat(parts), encoding: "utf8", maxBuffer: 1 << 30 }).split("\n");
   });
   test("classes compiled by the tests above have frames large enough and load through the HotSpot verifier", { skip }, () => {
     assert.deepEqual(report.filter(line => !line.startsWith("VerifyClassesTest") && line.includes(" FAIL ")), []);

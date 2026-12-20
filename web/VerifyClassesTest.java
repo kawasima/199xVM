@@ -3,6 +3,7 @@ import java.lang.classfile.attribute.*;
 import java.lang.classfile.constantpool.ConstantPoolBuilder;
 import java.net.URI;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Function;
 import javax.tools.*;
 
@@ -11,9 +12,10 @@ import javax.tools.*;
  * in one place each: what it is to find wrong fails, and what it cannot check
  * without a class missing from the JDK does not hide what it can. Run by
  * web/javac.test.ts, it prints "VerifyClassesTest: ok", or a line
- * "VerifyClassesTest: " and the case for each case that went otherwise. Then
- * it checks the compilations on standard input as VerifyClasses does, so that
- * one JVM compiles and runs both.
+ * "VerifyClassesTest: " and the case for each case that went otherwise.
+ * Before them, it checks the compilations on standard input as VerifyClasses
+ * does, while javac compiles the source of the cases, so that one JVM runs
+ * both.
  */
 public class VerifyClassesTest {
     static final String SOURCE = """
@@ -47,7 +49,9 @@ public class VerifyClassesTest {
     static int failures = 0;
 
     public static void main(String[] args) throws Exception {
-        Map<String, byte[]> javac = compile(SOURCE);
+        CompletableFuture<Map<String, byte[]>> compiled = CompletableFuture.supplyAsync(() -> compile(SOURCE));
+        VerifyClasses.main(args);
+        Map<String, byte[]> javac = compiled.join();
         for (String name : javac.keySet()) expect("what javac writes", javac, Map.of(), name, "OK");
 
         expect("a parameterized type with more type arguments than its class has type parameters, which toGenericString turns into text",
@@ -95,7 +99,6 @@ public class VerifyClassesTest {
         expect("a nested class of the compilation missing", withoutIn, Map.of(), "K", "FAIL K InnerClasses: missing class K$In");
 
         if (failures == 0) System.out.println("VerifyClassesTest: ok");
-        VerifyClasses.main(args);
     }
 
     /** Check that VerifyClasses reports for class `name` of `classes`, each of `changes` changed, a result starting with `expected`. */
