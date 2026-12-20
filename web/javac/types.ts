@@ -19,7 +19,10 @@ import {
   boundTypes,
   classTypeOf,
   identicalTypes,
+  isParameterized,
   isWildcard,
+  outerBindings,
+  sameOuter,
   substitute,
   typeVariable,
   wildcardOf,
@@ -73,7 +76,8 @@ export function mentions(t: TypeArg, test: (p: TypeParam) => boolean): boolean {
   if (isWildcard(t)) return t.bound !== undefined && mentions(t.bound, test);
   if (isArray(t)) return mentions(t.array, test);
   if (t.typeVar) return test(t.typeVar);
-  return (t.typeArgs ?? []).some(a => mentions(a, test)) || (t.bounds ?? []).some(b => mentions(b, test));
+  return (t.typeArgs ?? []).some(a => mentions(a, test)) || (t.bounds ?? []).some(b => mentions(b, test))
+    || t.outer !== undefined && mentions(t.outer, test);
 }
 
 // ----------------------------------------------------------------------------
@@ -97,7 +101,8 @@ export function typeKey(t: TypeArg): string {
   if (isArray(t)) return `${typeKey(t.array)}[]`;
   if (t.typeVar) return `#${idOf(t.typeVar)}`;
   if (t.bounds) return `(${t.bounds.map(typeKey).sort().join("&")})`;
-  return t.typeArgs?.length ? `${t.className}<${t.typeArgs.map(typeKey).join(",")}>` : t.className;
+  const own = t.typeArgs?.length ? `${t.className}<${t.typeArgs.map(typeKey).join(",")}>` : t.className;
+  return t.outer ? `${typeKey(t.outer)}.${own}` : own;
 }
 
 // ----------------------------------------------------------------------------
@@ -140,10 +145,14 @@ export function isSubtype(env: TypeEnv, sup: Type, sub: Type): boolean {
   }
   if (isArray(sup) || !t || !s) return false;
   if (!env.supertypesOf(s.className).includes(t.className)) return false;
-  if (!t.typeArgs?.length) return true;
+  if (!t.typeArgs?.length && !t.outer) return true;
   const view = asSuper(env, capture(env, s) as ClassType, t.className);
-  if (!view?.typeArgs || view.typeArgs.length !== t.typeArgs.length) return false;
-  return t.typeArgs.every((a, i) => contains(env, a, view.typeArgs![i]));
+  if (!view) return false;
+  // The outer type of the supertype is a subtype of the other's (javac's `isSubtype` of class types); a raw one is not.
+  if (t.outer && isParameterized(t.outer) && !(view.outer && isSubtype(env, t.outer, view.outer))) return false;
+  if (!t.typeArgs?.length) return true;
+  if (!view.typeArgs || view.typeArgs.length !== t.typeArgs.length) return false;
+  return t.typeArgs.every((a, i) => contains(env, a, view.typeArgs![i], { type: view, index: i }));
 }
 
 /** `? extends Object` is `?` (JLS 4.5.1). */
@@ -172,40 +181,50 @@ export function sameType(env: TypeEnv, a: TypeArg, b: TypeArg): boolean {
   if (typeof a !== "object" || typeof b !== "object") return a === b;
   if (isArray(a) || isArray(b)) return isArray(a) && isArray(b) && sameType(env, a.array, b.array);
   if (a.typeVar || b.typeVar || a.bounds || b.bounds) return identicalTypes(a, b);
-  if (a.className !== b.className) return false;
+  if (a.className !== b.className || !sameOuter(a, b, (x, y) => sameType(env, x, y))) return false;
   const [xs, ys] = [a.typeArgs ?? [], b.typeArgs ?? []];
   if (xs.length !== ys.length) return false;
   if (xs.length === 0) return true;
-  let params: TypeParam[] | undefined;
-  const declared = (i: number): Type => {
-    params ??= env.genericClass(env.resolve(a.className))?.typeParams ?? [];
-    const bounds = params[i]?.bounds ?? [];
-    return bounds.length === 0 ? OBJECT : bounds.length === 1 ? bounds[0] : { className: classTypeOf(bounds[0])!.className, bounds: bounds as ClassType[] };
-  };
-  // javac's `containsType` of two wildcards: `?` and `? extends` have no lower bound to compare, `?` and `? super` no upper bound.
-  const containsWildcard = (i: number, t: Wildcard, s: Wildcard): boolean => {
-    const upper = (w: Wildcard) => w.wildcard === "extends" ? w.bound! : declared(i);
-    return (t.wildcard !== "super" || s.wildcard === "super" && isSubtype(env, s.bound!, t.bound!))
-      && (t.wildcard !== "extends" || isSubtype(env, t.bound!, upper(s)));
-  };
+  // javac's `containsTypeEquivalent`: the same wildcards, or wildcards that contain each other.
   return xs.every((s, i) => {
     const t = ys[i];
     if (!isWildcard(s) || !isWildcard(t)) return !isWildcard(s) && !isWildcard(t) && sameType(env, s, t);
-    return identicalTypes(s, t) || containsWildcard(i, s, t) && containsWildcard(i, t, s);
+    return identicalTypes(s, t) || contains(env, s, t, { type: b, index: i }) && contains(env, t, s, { type: a, index: i });
   });
 }
 
-/** Type argument `inner` is contained by `outer`, `inner <= outer` (JLS 4.5.1). */
-export function contains(env: TypeEnv, outer: TypeArg, inner: TypeArg): boolean {
+/** Where a type argument is: the parameterized type it is argument `index` of. */
+export interface ArgumentSite {
+  type: ClassType;
+  index: number;
+}
+
+/**
+ * The upper bound of a type argument as javac's `wildUpperBound` reads it:
+ * a type's own; a wildcard `? extends B`'s B; and of `?` and `? super`, the
+ * bound its type parameter is declared with, in terms of the capture of the
+ * type it is an argument of (`site`), as javac's `Check` gives each wildcard
+ * that variable, so that `?` of `P<Number, ?>` for `P<X, Y extends X>` has
+ * the bound Number (JLS 4.5, 5.1.10). Object where `site` is not known.
+ */
+function argumentUpper(env: TypeEnv, w: TypeArg, site?: ArgumentSite): Type {
+  if (!isWildcard(w)) return w;
+  if (w.wildcard === "extends" && w.bound) return w.bound;
+  const c = site && captureOf(env, site.type);
+  const v = typeof c === "object" ? classTypeOf(c)?.typeArgs?.[site!.index] : undefined;
+  const bounds = v && !isWildcard(v) ? classTypeOf(v)?.typeVar?.bounds ?? [] : [];
+  return bounds.length === 0 ? OBJECT : bounds.length === 1 ? bounds[0] : { className: classTypeOf(bounds[0])!.className, bounds: bounds as ClassType[] };
+}
+
+/**
+ * Type argument `inner` is contained by `outer`, `inner <= outer` (JLS
+ * 4.5.1), as javac's `containsType` takes it: the upper bound of a wildcard
+ * `inner` is the one argumentUpper reads at `site`, where it is.
+ */
+export function contains(env: TypeEnv, outer: TypeArg, inner: TypeArg, site?: ArgumentSite): boolean {
   if (!isWildcard(outer)) return !isWildcard(inner) && sameType(env, inner, outer);
   if (isUnbounded(outer)) return true;
-  if (outer.wildcard === "extends") {
-    const u = outer.bound!;
-    if (!isWildcard(inner)) return isSubtype(env, u, inner);
-    if (isUnbounded(inner)) return isSubtype(env, u, OBJECT);
-    if (inner.wildcard === "extends") return isSubtype(env, u, inner.bound!);
-    return isSubtype(env, u, OBJECT);
-  }
+  if (outer.wildcard === "extends") return isSubtype(env, outer.bound!, argumentUpper(env, inner, site));
   const l = outer.bound!;
   if (!isWildcard(inner)) return isSubtype(env, inner, l);
   return inner.wildcard === "super" && isSubtype(env, inner.bound!, l);
@@ -220,9 +239,9 @@ export function isUncheckedConvertible(env: TypeEnv, sup: Type, sub: Type): bool
   [sup, sub] = [norm(sup), norm(sub)];
   if (isArray(sup) && isArray(sub)) return isUncheckedConvertible(env, sup.array, sub.array);
   const t = classTypeOf(sup);
-  if (!t?.typeArgs?.length || t.typeVar || t.bounds || isArray(sub) || !isReference(sub) || sub === "null") return false;
+  if (!t || !isParameterized(t) || t.typeVar || t.bounds || isArray(sub) || !isReference(sub) || sub === "null") return false;
   const view = classTypeOf(sub) && asSuper(env, classTypeOf(sub)!, t.className);
-  return !!view && !view.typeArgs?.length;
+  return !!view && !isParameterized(view);
 }
 
 // ----------------------------------------------------------------------------
@@ -243,7 +262,8 @@ export function typeText(t: TypeArg): string {
   if (isArray(t)) return `${typeText(t.array)}[]`;
   if (t.typeVar) return t.typeVar.name;
   if (t.bounds) return t.bounds.map(typeText).join("&");
-  const name = t.className.replace(/^.*\//, "").replace(/\$/g, ".");
+  // An inner class's type is written as a member of its outer type, as javac writes it: `N<String>.In`.
+  const name = t.outer ? `${typeText(t.outer)}.${t.className.slice(t.outer.className.length + 1)}` : t.className.replace(/^.*\//, "").replace(/\$/g, ".");
   return t.typeArgs?.length ? `${name}<${t.typeArgs.map(typeText).join(",")}>` : name;
 }
 
@@ -271,16 +291,25 @@ export function illFormedArgument(env: TypeEnv, t: ClassType): number | undefine
   return typeof c === "number" ? c : undefined;
 }
 
-/** The capture of `t`, or the index of the type argument whose capture variable has no upper bound. */
+/**
+ * The capture of `t`, or the index of the type argument whose capture
+ * variable has no upper bound. An inner class's outer type is captured
+ * first, and its type parameters' bounds read through it, as javac's
+ * `capture` takes the enclosing type.
+ */
 function captureOf(env: TypeEnv, t: Type): Type | number {
   const c = classTypeOf(t);
-  if (!c?.typeArgs?.some(isWildcard) || c.typeVar || c.bounds) return t;
+  if (!c || c.typeVar || c.bounds) return t;
+  const outer = c.outer && captureOf(env, c.outer);
+  if (typeof outer === "number") return outer;
+  if (!c.typeArgs?.some(isWildcard)) return outer === c.outer ? t : { ...c, outer: outer as ClassType };
   const params = env.genericClass(env.resolve(c.className))?.typeParams;
   if (!params || params.length !== c.typeArgs.length) return t;
   const fresh = c.typeArgs.map(a => isWildcard(a)
     ? { name: `capture#${++captures} of ${wildcardText(a)}`, bounds: [] as Type[], synthetic: true } as TypeParam
     : undefined);
-  const theta: Bindings = new Map(params.map((p, i) => [p, fresh[i] ? typeVariable(fresh[i]!) : c.typeArgs![i]]));
+  const theta: Bindings = outer ? outerBindings(env, { className: c.className, outer: outer as ClassType }, env.resolve(c.className)) : new Map();
+  params.forEach((p, i) => theta.set(p, fresh[i] ? typeVariable(fresh[i]!) : c.typeArgs![i]));
   for (let i = 0; i < fresh.length; i++) {
     const v = fresh[i];
     if (!v) continue;
@@ -291,7 +320,8 @@ function captureOf(env: TypeEnv, t: Type): Type | number {
     v.bounds = bounds;
     if (a.wildcard === "super" && a.bound) v.lower = a.bound;
   }
-  return { className: c.className, typeArgs: c.typeArgs.map((a, i) => fresh[i] ? typeVariable(fresh[i]!) : a) };
+  const typeArgs = c.typeArgs.map((a, i) => fresh[i] ? typeVariable(fresh[i]!) : a);
+  return outer ? { className: c.className, typeArgs, outer: outer as ClassType } : { className: c.className, typeArgs };
 }
 
 // ----------------------------------------------------------------------------
@@ -442,11 +472,14 @@ function lubOf(env: TypeEnv, types: Type[], pairs: Set<string>): Type {
 
 /** The parameterization of `g` that contains those the types `refs` have of it (JLS 4.10.4, Candidate(G)); raw when one of them has it raw. */
 function candidate(env: TypeEnv, g: string, refs: Type[], pairs: Set<string>): ClassType {
-  const params = env.genericClass(g)?.typeParams ?? [];
-  if (params.length === 0) return { className: g };
+  const generic = env.genericClass(g);
+  const params = generic?.typeParams ?? [];
   const views = refs.map(t => isArray(t) ? undefined : asSuper(env, classTypeOf(t)!, g));
-  if (views.some(v => !v?.typeArgs || v.typeArgs.length !== params.length)) return { className: g };
-  return views.reduce((x, y) => lcp(env, x!, y!, pairs))!;
+  // An inner class's outer type is the first type's, as javac's `merge` keeps it; JLS 4.10.4 does not say.
+  const outer = generic?.outer ? views[0]?.outer : undefined;
+  if (params.length === 0 || views.some(v => !v?.typeArgs || v.typeArgs.length !== params.length)) return outer ? { className: g, outer } : { className: g };
+  const c = views.reduce((x, y) => lcp(env, x!, y!, pairs))!;
+  return outer ? { className: c.className, typeArgs: c.typeArgs, outer } : { className: c.className, typeArgs: c.typeArgs };
 }
 
 /** The least containing parameterization of two parameterizations of one class (JLS 4.10.4). */
@@ -456,7 +489,7 @@ function lcp(env: TypeEnv, x: ClassType, y: ClassType, pairs: Set<string>): Clas
   const again = pairs.has(key);
   pairs.add(key);
   try {
-    return { className: x.className, typeArgs: x.typeArgs!.map((a, i) => lcta(env, a, y.typeArgs![i], again, pairs)) };
+    return { className: x.className, typeArgs: x.typeArgs!.map((a, i) => lcta(env, { type: x, index: i }, { type: y, index: i }, again, pairs)) };
   } finally {
     if (!again) pairs.delete(key);
   }
@@ -465,9 +498,10 @@ function lcp(env: TypeEnv, x: ClassType, y: ClassType, pairs: Set<string>): Clas
 const ANY: Wildcard = { wildcard: "any" };
 
 /** The least containing type argument of two type arguments (JLS 4.10.4); `?` where the lub it takes would recur. */
-function lcta(env: TypeEnv, a: TypeArg, b: TypeArg, again: boolean, pairs: Set<string>): TypeArg {
-  if (contains(env, a, b)) return a;
-  if (contains(env, b, a)) return b;
+function lcta(env: TypeEnv, x: ArgumentSite, y: ArgumentSite, again: boolean, pairs: Set<string>): TypeArg {
+  const [a, b] = [x.type.typeArgs![x.index], y.type.typeArgs![y.index]];
+  if (contains(env, a, b, y)) return a;
+  if (contains(env, b, a, x)) return b;
   const upperOf = (w: TypeArg) => isWildcard(w) ? (w.wildcard === "extends" ? w.bound! : OBJECT) : w;
   const lowerOf = (w: TypeArg) => isWildcard(w) ? (w.wildcard === "super" ? w.bound : undefined) : w;
   const [la, lb] = [lowerOf(a), lowerOf(b)];
@@ -504,9 +538,11 @@ export function upward(env: TypeEnv, t: Type, restricted: (p: TypeParam) => bool
   // Each type's projection is a supertype of it, so where they meet in no type their intersection's supertype Object stands.
   if (c.bounds) return glb(env, c.bounds.map(b => upward(env, b, restricted, seen))) ?? OBJECT;
   const params = env.genericClass(env.resolve(c.className))?.typeParams ?? [];
-  return {
+  const outer = c.outer && upward(env, c.outer, restricted, seen) as ClassType;
+  if (!c.typeArgs) return { className: c.className, outer: outer! };
+  const projected: ClassType = {
     className: c.className,
-    typeArgs: c.typeArgs!.map((a, i): TypeArg => {
+    typeArgs: c.typeArgs.map((a, i): TypeArg => {
       if (!mentions(a, restricted)) return a;
       if (isWildcard(a)) {
         if (a.wildcard === "extends") return wildcardOf("extends", upward(env, a.bound!, restricted, seen));
@@ -524,6 +560,7 @@ export function upward(env: TypeEnv, t: Type, restricted: (p: TypeParam) => bool
       return l === undefined ? ANY : wildcardOf("super", l);
     }),
   };
+  return outer ? { ...projected, outer } : projected;
 }
 
 /** The downward projection of `t` (JLS 4.10.5): a close subtype that does not mention the restricted variables, when there is one. */
@@ -539,8 +576,10 @@ export function downward(env: TypeEnv, t: Type, restricted: (p: TypeParam) => bo
     const parts = c.bounds.map(b => downward(env, b, restricted));
     return parts.every(p => p !== undefined) ? glb(env, parts as Type[]) : undefined;
   }
+  const outer = c.outer && downward(env, c.outer, restricted) as ClassType | undefined;
+  if (c.outer && !outer) return undefined;
   const args: TypeArg[] = [];
-  for (const a of c.typeArgs!) {
+  for (const a of c.typeArgs ?? []) {
     if (!mentions(a, restricted)) args.push(a);
     else if (!isWildcard(a)) return undefined;
     else if (a.wildcard === "extends") {
@@ -551,7 +590,8 @@ export function downward(env: TypeEnv, t: Type, restricted: (p: TypeParam) => bo
       args.push(wildcardOf("super", upward(env, a.bound!, restricted)));
     }
   }
-  return { className: c.className, typeArgs: args };
+  if (!c.typeArgs) return { className: c.className, outer: outer! };
+  return outer ? { className: c.className, typeArgs: args, outer } : { className: c.className, typeArgs: args };
 }
 
 /** The upward projection of `t` with respect to the synthetic type variables it mentions (JLS 4.10.5, 14.4.1). */
@@ -650,8 +690,10 @@ export function hasDistinctParameterizations(env: TypeEnv, s: ClassType, t: Clas
   const [ss, ts] = [env.supertypesOf(s.className), env.supertypesOf(t.className)];
   const related = ss.includes(t.className) || ts.includes(s.className);
   for (const g of ss) {
-    if (!ts.includes(g) || !env.genericClass(g)?.typeParams.length) continue;
+    const generic = ts.includes(g) ? env.genericClass(g) : undefined;
+    if (!generic?.typeParams.length && !generic?.outer) continue;
     const [x, y] = [asSuper(env, s, g), asSuper(env, t, g)];
+    if (x?.outer && y?.outer && hasDistinctParameterizations(env, x.outer, y.outer)) return true;
     if (!x?.typeArgs?.length || !y?.typeArgs?.length || x.typeArgs.length !== y.typeArgs.length) continue;
     if (x.typeArgs.some((a, i) => provablyDistinct(env, a, y.typeArgs![i], related))) return true;
   }

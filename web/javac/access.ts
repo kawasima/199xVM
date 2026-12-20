@@ -30,6 +30,39 @@ export function isInherited(owner: string, access: number, cls: string, supercla
 }
 
 /**
+ * The members named `name` of class or interface `cls` of one kind, fields
+ * or member types (JLS 8.3, 8.5, 9.3, 9.5): the one `cls` declares, which
+ * hides those of its supertypes, else those it inherits from its direct
+ * supertypes (isInherited), each once however many paths it is inherited
+ * on. More than one is an ambiguous name; none, where a supertype declares
+ * one, a member that is not inherited. `declared` gives the member a class
+ * declares, `supertypes` a class's direct supertypes.
+ */
+export function membersNamed<M extends { owner: string; access: number }>(
+  cls: string,
+  declared: (c: string) => M | undefined,
+  supertypes: (c: string) => string[],
+  superclassOf: (c: string) => string | undefined,
+): M[] {
+  const known = new Map<string, M[]>();
+  const of = (c: string): M[] => {
+    let ms = known.get(c);
+    if (ms) return ms;
+    known.set(c, []);
+    const own = declared(c);
+    if (own) ms = [own];
+    else {
+      const byOwner = new Map<string, M>();
+      for (const s of supertypes(c)) for (const m of of(s)) if (isInherited(m.owner, m.access, c, superclassOf)) byOwner.set(m.owner, m);
+      ms = [...byOwner.values()];
+    }
+    known.set(c, ms);
+    return ms;
+  };
+  return of(cls);
+}
+
+/**
  * Whether a method of class `cls` may override one that class `owner`
  * declares with access `access` (JLS 8.4.8.1): one that is not private, and
  * with package access only from `owner`'s package. Unlike membership, this

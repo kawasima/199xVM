@@ -1,4 +1,5 @@
 import type { Type } from "./ast.js";
+import { parseClassSignature, type GenericClass } from "./generics.js";
 
 /** Class shape the compiler needs to emit valid member references. */
 export interface KnownClassInfo {
@@ -27,6 +28,8 @@ export interface KnownClassInfo {
   signature?: string;
   /** A sealed class's PermittedSubclasses attribute (JVMS 4.7.31). */
   permittedSubclasses?: string[];
+  /** For an inner member class, the class whose object encloses its objects (JLS 8.1.3), which its constructors take first. */
+  outer?: string;
 }
 
 export interface MethodSig {
@@ -190,4 +193,42 @@ export function getMethodsForClass(owner: string): { name: string; sig: MethodSi
     }
   }
   return results;
+}
+
+// The generic form of a loaded class, one for each declaration, since a type variable is the type parameter that
+// declares it (JLS 4.4): two classes with one Signature attribute declare type parameters of their own.
+const parsedClassSignatures = new WeakMap<KnownClassInfo, GenericClass | null>();
+
+/** The generic form of a loaded class from its Signature attribute; none without one or when it does not parse. */
+export function knownClassGeneric(info: KnownClassInfo): GenericClass | undefined {
+  if (!info.signature) return undefined;
+  let g = parsedClassSignatures.get(info);
+  if (g === undefined) {
+    try {
+      g = parseClassSignature(info.signature);
+    } catch {
+      g = null;
+    }
+    parsedClassSignatures.set(info, g);
+  }
+  return g ?? undefined;
+}
+
+const loadedGenericClasses = new WeakMap<KnownClassInfo, GenericClass>();
+
+/**
+ * The generic form of a class of a class file: from its Signature attribute,
+ * or its erased supertypes without one; an inner class of a generic class has
+ * the class it is declared in as `outer`, as one of the source has.
+ */
+export function loadedGenericClass(cls: string): GenericClass | undefined {
+  const info = getKnownClassInfo(cls);
+  if (!info) return undefined;
+  let g = loadedGenericClasses.get(info);
+  if (g) return g;
+  const parsed = knownClassGeneric(info) ?? { typeParams: [], superType: info.superClass ? { className: info.superClass } : undefined, interfaces: info.interfaces.map(className => ({ className })) };
+  const enclosing = info.outer ? loadedGenericClass(info.outer) : undefined;
+  g = enclosing && (enclosing.typeParams.length || enclosing.outer) ? { ...parsed, outer: info.outer! } : parsed;
+  loadedGenericClasses.set(info, g);
+  return g;
 }

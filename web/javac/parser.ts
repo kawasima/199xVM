@@ -328,11 +328,12 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   function parseClassType(): ClassType {
     let name = ident();
     let typeArgs = parseTypeArgs();
-    // `O<A>.I` is the member class I of O<A> (JLS 4.5): a segment with type arguments is the type the rest is a member of.
+    // `O<A>.I` is the member class I of O<A> (JLS 4.5), and `O<A>.M.I` the member class I of O<A>.M: from a segment
+    // with type arguments on, each segment is the type the rest is a member of.
     let outer: ClassType | undefined;
     while (at(TokenKind.Dot) && peek(1).kind === TokenKind.Ident) {
       advance();
-      if (typeArgs) outer = { className: name, typeArgs, ...outer ? { outer } : {} };
+      if (typeArgs || outer) outer = typeArgs ? (outer ? { className: name, typeArgs, outer } : { className: name, typeArgs }) : { className: name, outer: outer! };
       name += "." + ident();
       typeArgs = parseTypeArgs();
     }

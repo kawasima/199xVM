@@ -19,11 +19,13 @@ import type {
 } from "./ast.js";
 import {
   getKnownClassInfo,
+  knownClassGeneric,
   knownMethodsDeclaredBy,
+  loadedGenericClass,
   knownMethodsOf,
   setMethodRegistry,
 } from "./method-registry.js";
-import type { KnownClassInfo, MethodSig } from "./method-registry.js";
+import type { MethodSig } from "./method-registry.js";
 import {
   asSuper,
   classBindings,
@@ -40,9 +42,10 @@ import {
   typeVariable,
   eraseVars,
   functionTypeArg,
+  isParameterized,
+  isReifiable,
   isWildcard,
   memberTypes,
-  parseClassSignature,
   parseFieldSignature,
   parseMethodSignature,
   substitute,
@@ -53,10 +56,10 @@ import type { Bindings, GenericClass, GenericMethod } from "./generics.js";
 import { capture, classesCastable, hasDistinctParameterizations, illFormedArgument, isSubtype, isUncheckedConvertible, lub, mentions, sameType, typeKey, typeText, upward, upwardSynthetic } from "./types.js";
 import { BoundSet } from "./infer.js";
 import type { InferenceEnv } from "./infer.js";
-import { bindUnit, capturesOf, createdOuterOf, genericOuterOf, symOf, typeNameOf, writtenTypesOf } from "./bind.js";
+import { bindUnit, capturesOf, createdOuterOf, genericClassOfDecl, symOf, typeNameOf, writtenTypesOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
 import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences, syntheticName } from "./lower.js";
-import { accessOf, isInherited, mayOverride, packageOf } from "./access.js";
+import { accessOf, isInherited, mayOverride, membersNamed, packageOf } from "./access.js";
 import { childrenOf, containsNode, forEachNode, type Node } from "./tree.js";
 import { computeCodeLimits, methodDescriptorSlots } from "./code-limits.js";
 import { canCompleteNormally, checkFlow, isEffectivelyFinal } from "./flow.js";
@@ -518,18 +521,22 @@ function isCheckedCast(ctx: CompileContext, target: Type, type: Type): boolean {
   if ("array" in target) return isCheckedCast(ctx, target.array, arrayView(type)?.array ?? { className: "java/lang/Object" });
   if (isSubtypeOf(ctx, target, type)) return true;
   if (target.typeVar) return false;
-  const args = target.typeArgs ?? [];
-  const unbounded = (a: TypeArg) => isWildcard(a) && a.wildcard === "any";
-  if (args.every(unbounded)) return true;
+  if (isReifiable(target)) return true;
+  // The type arguments of the target, and of its outer types, must be those the source's determine (JLS 5.1.6.2).
+  const env = genericEnv(ctx);
   const source = classTypeOf(type);
-  const params = genericClassOf(ctx, target.className)?.typeParams ?? [];
-  const view = source?.typeArgs && asSuper(genericEnv(ctx), { className: target.className, typeArgs: params.map(typeVariable) }, source.className);
+  const view = source && isParameterized(source) ? asSuper(env, thisTypeOf(ctx, target.className), source.className) : undefined;
   const determined = new Map<TypeParam, TypeArg>();
-  view?.typeArgs?.forEach((a, i) => {
-    const s = source!.typeArgs![i];
-    if (typeof a === "object" && "typeVar" in a && a.typeVar && !isWildcard(s)) determined.set(a.typeVar, s);
-  });
-  return params.every((p, i) => unbounded(args[i]) || (determined.has(p) && identicalTypes(determined.get(p)!, args[i])));
+  const match = (v: ClassType | undefined, s: ClassType | undefined): void => {
+    v?.typeArgs?.forEach((a, i) => {
+      const x = s?.typeArgs?.[i];
+      if (typeof a === "object" && "typeVar" in a && a.typeVar && x && !isWildcard(x)) determined.set(a.typeVar, x);
+    });
+    if (v?.outer && s?.outer) match(v.outer, s.outer);
+  };
+  match(view, source);
+  const unbounded = (a: TypeArg) => isWildcard(a) && a.wildcard === "any";
+  return [...classBindings(env, target, target.className)].every(([p, a]) => unbounded(a) || determined.has(p) && identicalTypes(determined.get(p)!, a));
 }
 
 function isKnownClass(ctx: CompileContext, cls: string): boolean {
@@ -599,32 +606,27 @@ function mergeTernaryType(ctx: CompileContext, a: Type, b: Type, aExpr?: Expr, b
 // their generic types (JLS 4.5.2), and code casts where javac would.
 // ---------------------------------------------------------------------------
 
-// The generic forms of a loaded class and of its methods and fields, one for each declaration, since a
-// type variable is the type parameter that declares it (JLS 4.4): two classes or methods with one
-// Signature attribute declare type parameters of their own.
-const parsedClassSignatures = new WeakMap<KnownClassInfo, GenericClass | null>();
+// The generic forms of a loaded method and field, one for each declaration, since a type variable is the
+// type parameter that declares it (JLS 4.4): two methods with one Signature attribute declare type
+// parameters of their own. Those of a loaded class are the class registry's (loadedGenericClass).
 const parsedMethodSignatures = new WeakMap<MethodSig, GenericMethod | null>();
 const parsedFieldSignatures = new WeakMap<object, Type | null>();
 
-/** The generic form of a loaded class from its Signature attribute; none without one or when it does not parse. */
-function knownClassGeneric(info: KnownClassInfo): GenericClass | undefined {
-  if (!info.signature) return undefined;
-  let g = parsedClassSignatures.get(info);
-  if (g === undefined) {
-    try {
-      g = parseClassSignature(info.signature);
-    } catch {
-      g = null;
-    }
-    parsedClassSignatures.set(info, g);
-  }
-  return g ?? undefined;
-}
-
-/** The type parameters of a loaded class, for parsing its member signatures. */
+/** The type parameters in scope in a loaded class, for parsing its member signatures: its own, and those of the classes an inner class is in (JLS 6.3). */
 function knownClassVars(owner: string): Map<string, TypeParam> {
   const info = getKnownClassInfo(owner);
-  return typeParamsByName(info ? knownClassGeneric(info)?.typeParams ?? [] : []);
+  const own = typeParamsByName(info ? knownClassGeneric(info)?.typeParams ?? [] : []);
+  return info?.outer ? new Map([...knownClassVars(info.outer), ...own]) : own;
+}
+
+/**
+ * The parameter types of a loaded method, as its descriptor gives them, but
+ * for the object that encloses an inner class's, which a constructor of one
+ * takes first and its Signature attribute leaves out, as the constructor
+ * call passes it (constructorExtras), as javac's `ClassReader` drops it.
+ */
+function knownParamTypes(sig: MethodSig, name: string): Type[] {
+  return name === "<init>" && getKnownClassInfo(sig.owner)?.outer ? sig.paramTypes.slice(1) : sig.paramTypes;
 }
 
 function sameErasure(a: Type[], b: Type[]): boolean {
@@ -636,14 +638,14 @@ function sameErasure(a: Type[], b: Type[]): boolean {
  * when it erases to the method's descriptor (a constructor of an inner class,
  * for one, has parameters its signature leaves out).
  */
-function knownMethodGeneric(sig: MethodSig): GenericMethod | undefined {
+function knownMethodGeneric(sig: MethodSig, name: string): GenericMethod | undefined {
   if (!sig.signature) return undefined;
   let g = parsedMethodSignatures.get(sig);
   if (g === undefined) {
     g = null;
     try {
       const parsed = parseMethodSignature(sig.signature, knownClassVars(sig.owner));
-      if (sameErasure(parsed.params, sig.paramTypes) && sameErasure([parsed.returnType], [sig.returnType])) g = parsed;
+      if (sameErasure(parsed.params, knownParamTypes(sig, name)) && sameErasure([parsed.returnType], [sig.returnType])) g = parsed;
     } catch {
       g = null;
     }
@@ -672,23 +674,7 @@ function knownFieldGeneric(owner: string, field: { descriptor: string; signature
 /** Type parameters and generic supertypes of `cls`, from the source or a loaded class file. */
 function genericClassOf(ctx: CompileContext, cls: string): GenericClass | undefined {
   const decl = ctx.classDecls.get(cls);
-  if (decl) {
-    const typeParams = decl.typeParams ?? [];
-    const superType = decl.superType ?? { className: decl.superClass };
-    const interfaces = decl.interfaceTypes ?? (decl.interfaces ?? []).map(className => ({ className }));
-    // Only an inner class has `outer`, so that the classes of the source have the shape those of class files have.
-    const outer = decl.outer && !decl.isStatic ? genericOuterOf(decl, c => ctx.classDecls.get(c)) : undefined;
-    return outer ? { typeParams, superType, interfaces, outer } : { typeParams, superType, interfaces };
-  }
-  const info = getKnownClassInfo(cls);
-  if (!info) return undefined;
-  const parsed = knownClassGeneric(info);
-  if (parsed) return parsed;
-  return {
-    typeParams: [],
-    ...(info.superClass ? { superType: { className: info.superClass } } : {}),
-    interfaces: info.interfaces.map(className => ({ className })),
-  };
+  return decl ? genericClassOfDecl(decl, c => ctx.classDecls.get(c)) : loadedGenericClass(cls);
 }
 
 /** The type of `this` in class `cls`: the class, parameterized by its own type variables. */
@@ -2193,7 +2179,7 @@ function methodRefCandidate(ctx: CompileContext, ref: Expr & { kind: "methodRef"
   if (!ct) return undefined;
   if (form === "new") {
     // A raw generic class is created as with a diamond (JLS 15.13.1).
-    const created = ct.typeArgs || !genericClassOf(ctx, ct.className)?.typeParams.length ? ct : { className: ct.className, typeArgs: [] };
+    const created = ct.typeArgs || !genericClassOf(ctx, ct.className)?.typeParams.length ? ct : { ...ct, typeArgs: [] };
     return resolveMethodCandidateByTypes(ctx, ct.className, "<init>", typedArgs(params), false, created);
   }
   if (form === "type") {
@@ -2703,12 +2689,61 @@ interface ResolvedField {
   access: number;
 }
 
+/** The field `name` that class `cls` declares, if it declares one. */
+function declaredField(ctx: CompileContext, cls: string, name: string): ResolvedField | undefined {
+  const decl = ctx.classDecls.get(cls);
+  if (decl) {
+    const f = decl.fields.find(f => f.name === name);
+    return f && { type: f.type, isStatic: f.isStatic, owner: cls, access: accessOf(f, decl.kind === "interface" || decl.kind === "annotation") };
+  }
+  const info = getKnownClassInfo(cls);
+  const f = info?.fields[name];
+  return f && { type: knownFieldGeneric(cls, f) ?? descriptorToType(f.descriptor), isStatic: f.isStatic, owner: cls, access: accessOf(f, info!.isInterface) };
+}
+
+/** The direct superclass and superinterfaces of class or interface `cls`. */
+function directSupertypes(ctx: CompileContext, cls: string): string[] {
+  const decl = ctx.classDecls.get(cls);
+  if (decl) return [...decl.superClass && decl.superClass !== cls ? [decl.superClass] : [], ...decl.interfaces ?? []];
+  const info = getKnownClassInfo(cls);
+  return info ? [...info.superClass ? [info.superClass] : [], ...info.interfaces] : [];
+}
+
 /**
- * Find the field `name` as seen from `owner` (JVMS 5.4.3.2 order: the class,
- * its superinterfaces, then its superclass), using declarations in the source
- * and in loaded class files.
+ * The fields named `name` that are members of type `self` (JLS 8.3, 9.3):
+ * of a class or interface those membersNamed gives; of a type variable or
+ * intersection those of its types that are members of its notional class
+ * (isMemberOf, JLS 4.4, 4.9), each once. More than one is ambiguous.
  */
-function lookupField(ctx: CompileContext, owner: string, name: string): ResolvedField | undefined {
+function memberFields(ctx: CompileContext, self: ClassType, name: string): ResolvedField[] {
+  const of = (cls: string) => membersNamed(cls, c => declaredField(ctx, c, name), c => directSupertypes(ctx, c), c => superClassOf(ctx.classSupers, c));
+  if (!self.bounds && !self.typeVar) return of(self.className);
+  const byOwner = new Map<string, ResolvedField>();
+  for (const t of memberTypes(self)) for (const f of of(t.className)) if (isMemberOf(ctx, f.owner, f.access, self)) byOwner.set(f.owner, f);
+  return [...byOwner.values()];
+}
+
+/**
+ * The field `name` of type `owner` (memberFields), an error where it is
+ * ambiguous. Where none is a member, the field a supertype declares, found
+ * in JVMS 5.4.3.2 order (the class, its superinterfaces, then its
+ * superclass), for the access check to report, as javac reports a private
+ * field of a superclass as private rather than as not found.
+ */
+function lookupField(ctx: CompileContext, owner: string | ClassType, name: string): ResolvedField | undefined {
+  const members = memberFields(ctx, typeof owner === "string" ? { className: owner } : owner, name);
+  if (members.length > 1) throw new Error(`reference to ${name} is ambiguous`);
+  if (members.length === 1) return members[0];
+  const start = typeof owner === "string" ? [owner] : memberTypes(owner).map(t => t.className);
+  for (const s of start) {
+    const declared = declaredFieldIn(ctx, s, name);
+    if (declared) return declared;
+  }
+  return undefined;
+}
+
+/** The field `name` declared in `owner` or a supertype, in JVMS 5.4.3.2 order. */
+function declaredFieldIn(ctx: CompileContext, owner: string, name: string): ResolvedField | undefined {
   const seen = new Set<string>();
   const visit = (cls: string | undefined): ResolvedField | undefined => {
     if (!cls || seen.has(cls)) return undefined;
@@ -2753,8 +2788,11 @@ function iterationElementType(ctx: CompileContext, iterable: Type): Type {
 /** The class type `expr` creates (JLS 15.9.1): of an inner member class, a member of the type of its qualifying expression or of the type it is named in (`ClassType.outer`). */
 function newExprType(ctx: CompileContext, expr: Expr & { kind: "newExpr" }): ClassType {
   const className = expr.outer ? innerClassOf(ctx, expr.outer, expr.className) : expr.className;
-  const outer = !genericClassOf(ctx, className)?.outer ? undefined
-    : expr.outer ? classTypeOf(inferType(ctx, expr.outer)) : createdOuterOf.get(expr);
+  const declaredIn = genericClassOf(ctx, className)?.outer;
+  // The outer type is the parameterization of the class that declares the created class (javac's `asOuterSuper`).
+  const qualifier = declaredIn && expr.outer ? classTypeOf(captured(ctx, inferType(ctx, expr.outer))) : undefined;
+  const outer = !declaredIn ? undefined
+    : qualifier ? asSuper(genericEnv(ctx), qualifier, declaredIn) ?? { className: declaredIn } : createdOuterOf.get(expr);
   return { className, ...expr.typeArgs ? { typeArgs: expr.typeArgs } : {}, ...outer ? { outer } : {} };
 }
 
@@ -2766,7 +2804,7 @@ function innerClassOf(ctx: CompileContext, outer: Expr, name: string): string {
     const decl = ctx.classDecls.get(cls);
     const member = decl
       ? decl.nestedClasses.find(n => !n.isLocal && n.simpleName === name)
-      : getKnownClassInfo(binary) && { name: binary, isStatic: false };
+      : getKnownClassInfo(binary) && { name: binary, isStatic: !getKnownClassInfo(binary)!.outer };
     if (!member) continue;
     if (member.isStatic) throw new Error(`Qualified new of static class ${member.name.split("/").join(".")}`);
     return member.name;
@@ -2812,11 +2850,13 @@ function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: stri
   }
   const objType = inferType(ctx, object);
   const ct = classTypeOf(objType);
-  // A type variable's or intersection's fields are its notional class's, found in one of its types (JLS 4.4, 4.9).
+  // A type variable's or intersection's fields are its notional class's (JLS 4.4, 4.9).
   const self = ct && (ct.bounds || ct.typeVar) ? ct : undefined;
-  const owner = self ? fieldOwnerIn(ctx, self, field) : toInternalClassName(ctx, objType) ?? ctx.className;
-  const resolved = requireField(ctx, owner, field, owner, self);
-  // The field is a member of the captured type of the expression (JLS 15.11.1).
+  const erased = toInternalClassName(ctx, objType) ?? ctx.className;
+  const resolved = requireField(ctx, self ?? erased, field, erased, self);
+  // The field is a member of the captured type of the expression (JLS 15.11.1), and referred to through the type of
+  // the notional class's that has it (JLS 13.1), as an invocation is (qualifyingType).
+  const owner = self ? memberTypes(self).map(t => t.className).find(c => memberFields(ctx, { className: c }, field).some(f => f.owner === resolved.owner)) ?? erased : erased;
   const valueType = resolved.isStatic ? resolved.type : memberType(ctx, resolved.type, resolved.owner, captured(ctx, objType));
   return { owner, name: field, field: resolved, valueType, receiver: object };
 }
@@ -3109,23 +3149,15 @@ function cannotResolveMethod(ctx: CompileContext, owner: string, method: string,
  * an intersection, `owner` is the one of its types the field is found in,
  * and the field must be a member of `self` (isMemberOf).
  */
-function requireField(ctx: CompileContext, owner: string, name: string, qualifier?: string, self?: ClassType): ResolvedField {
+function requireField(ctx: CompileContext, owner: string | ClassType, name: string, qualifier?: string, self?: ClassType): ResolvedField {
   const field = lookupField(ctx, owner, name);
-  if (!field) throw new Error(`Cannot find symbol: field ${owner.replace(/\//g, ".")}.${name}`);
+  const via = typeof owner === "string" ? owner : owner.className;
+  if (!field) throw new Error(`Cannot find symbol: field ${via.replace(/\//g, ".")}.${name}`);
   const error = self && !isMemberOf(ctx, field.owner, field.access, self)
     ? inaccessible(field.owner, field.access)
-    : accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via: owner, qualifier });
+    : accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via, qualifier });
   if (error) throw new Error(`${name} ${error}`);
   return field;
-}
-
-/** The one of the types of type variable or intersection `self` that field `name` is found in, as the field of its notional class (JLS 4.4, 4.9, 8.3). */
-function fieldOwnerIn(ctx: CompileContext, self: ClassType, name: string): string {
-  const types = memberTypes(self).map(b => b.className);
-  const found = types.filter(t => lookupField(ctx, t, name));
-  const owners = new Set(found.map(t => lookupField(ctx, t, name)!.owner));
-  if (owners.size > 1) throw new Error(`reference to ${name} is ambiguous`);
-  return found[0] ?? types[0];
 }
 
 /**
@@ -3340,11 +3372,11 @@ function declaredMethods(ctx: CompileContext, owner: string, name?: string): Met
     ? knownMethodsDeclaredBy(owner)
     : knownMethodsOf(owner, name).map(sig => ({ name, sig }));
   return sigs.map(({ name: methodName, sig }) => {
-    const generic = knownMethodGeneric(sig);
+    const generic = knownMethodGeneric(sig, methodName);
     return {
       owner,
       name: methodName,
-      paramTypes: generic?.params ?? sig.paramTypes,
+      paramTypes: generic?.params ?? knownParamTypes(sig, methodName),
       returnType: generic?.returnType ?? sig.returnType,
       typeParams: generic?.typeParams,
       isStatic: !!sig.isStatic,
@@ -4245,7 +4277,10 @@ function emitLoadLocal(ctx: CompileContext, emitter: BytecodeEmitter, sym: Local
  */
 function constructorExtras(ctx: CompileContext, cls: string): { outer?: string; captures: LocalSym[] } {
   const decl = ctx.classDecls.get(cls);
-  if (!decl) return { captures: [] };
+  if (!decl) {
+    const outer = getKnownClassInfo(cls)?.outer;
+    return outer ? { outer, captures: [] } : { captures: [] };
+  }
   return { ...(decl.outer && !decl.isStatic ? { outer: decl.outer } : {}), captures: capturesOf.get(decl) ?? [] };
 }
 

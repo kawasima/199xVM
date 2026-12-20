@@ -98,13 +98,12 @@ export function eraseVars(t: Type, keep: (p: TypeParam) => boolean = () => false
   if (typeof t !== "object") return t;
   if ("array" in t) return { array: eraseVars(t.array, keep) };
   if (t.typeVar && !keep(t.typeVar)) return { className: t.className };
-  if (!t.typeArgs) return t;
-  return {
-    className: t.className,
-    typeArgs: t.typeArgs.map(a => isWildcard(a)
-      ? wildcardOf(a.wildcard, a.bound && eraseVars(a.bound, keep))
-      : eraseVars(a, keep)),
-  };
+  const outer = t.outer && eraseVars(t.outer, keep) as ClassType;
+  if (!t.typeArgs) return outer ? { className: t.className, outer } : t;
+  const typeArgs = t.typeArgs.map(a => isWildcard(a)
+    ? wildcardOf(a.wildcard, a.bound && eraseVars(a.bound, keep))
+    : eraseVars(a, keep));
+  return outer ? { className: t.className, typeArgs, outer } : { className: t.className, typeArgs };
 }
 
 /** Replace type variables by their bindings; a variable bound to a wildcard reads as its upper bound. */
@@ -254,7 +253,28 @@ export function identicalTypes(a: TypeArg, b: TypeArg): boolean {
   }
   const aArgs = a.typeArgs ?? [];
   const bArgs = b.typeArgs ?? [];
-  return a.className === b.className && aArgs.length === bArgs.length && aArgs.every((x, i) => identicalTypes(x, bArgs[i]));
+  return a.className === b.className && aArgs.length === bArgs.length && aArgs.every((x, i) => identicalTypes(x, bArgs[i]))
+    && sameOuter(a, b, identicalTypes);
+}
+
+/**
+ * Whether two types of one class have the same outer type (JLS 4.5, 8.1.3)
+ * as `same` compares them. A type without one, as erasure and a class
+ * file's descriptor make it, has a raw outer type (JLS 4.8).
+ */
+export function sameOuter(a: ClassType, b: ClassType, same: (x: ClassType, y: ClassType) => boolean): boolean {
+  if (a.outer && b.outer) return same(a.outer, b.outer);
+  const one = a.outer ?? b.outer;
+  return !one || !isParameterized(one);
+}
+
+/**
+ * Whether class type `t` is parameterized: it or its outer type has type
+ * arguments (JLS 4.5). A type of a generic class, or of an inner class of
+ * one, that is not is raw (JLS 4.8), as javac's `allparams` tells.
+ */
+export function isParameterized(t: ClassType): boolean {
+  return !!t.typeArgs?.length || !!t.outer && isParameterized(t.outer);
 }
 
 /** A type that is fully available at run time (JLS 4.7), as an array creation needs for its component (JLS 15.10.1). */
@@ -262,7 +282,8 @@ export function isReifiable(t: Type): boolean {
   if (typeof t !== "object") return true;
   if ("array" in t) return isReifiable(t.array);
   if (t.typeVar || t.bounds) return false;
-  return !t.typeArgs || (t.typeArgs.length > 0 && t.typeArgs.every(a => isWildcard(a) && a.wildcard === "any"));
+  return (!t.typeArgs || (t.typeArgs.length > 0 && t.typeArgs.every(a => isWildcard(a) && a.wildcard === "any")))
+    && (!t.outer || isReifiable(t.outer));
 }
 
 /** The erasure of a type (JLS 4.6): a type variable's is its bound's, which `className` holds unless it is an array type. */
@@ -317,7 +338,8 @@ export function asSuper(env: GenericEnv, t: ClassType, target: string, seen = ne
   seen.add(cls);
   const g = env.genericClass(cls);
   if (!g) return undefined;
-  const raw = g.typeParams.length > 0 && (!t.typeArgs || t.typeArgs.length !== g.typeParams.length);
+  // A raw type's supertypes are erased (JLS 4.8): that of an inner class of a generic class too, named through a raw type.
+  const raw = g.typeParams.length > 0 ? !t.typeArgs || t.typeArgs.length !== g.typeParams.length : !!g.outer && !!t.outer && !isParameterized(t.outer);
   const bindings: Bindings = raw ? new Map() : classBindings(env, t, cls);
   for (const sup of [g.superType, ...g.interfaces]) {
     if (!sup) continue;
@@ -444,14 +466,17 @@ class SignatureReader {
     this.expect("L");
     let name = "";
     let typeArgs: TypeArg[] | undefined;
+    // `LO<TK;>.I;` is the member class I of O<K> (JVMS 4.7.9.1, JLS 4.5): from a segment with type arguments on, each
+    // segment is the outer type of the rest, as the parser keeps it.
+    let outer: ClassType | undefined;
     for (;;) {
       const start = this.pos;
       while (!"<;.".includes(this.s[this.pos])) this.pos++;
       name += this.s.slice(start, this.pos);
       if (this.peek() === "<") typeArgs = this.typeArgs();
       if (this.peek() === ".") {
-        // Inner class of a parameterized outer class: the outer arguments are dropped.
         this.pos++;
+        if (typeArgs || outer) outer = typeArgs ? (outer ? { className: name, typeArgs, outer } : { className: name, typeArgs }) : { className: name, outer: outer! };
         name += "$";
         typeArgs = undefined;
         continue;
@@ -459,7 +484,8 @@ class SignatureReader {
       this.expect(";");
       break;
     }
-    if (name === "java/lang/String" && !typeArgs) return "String";
+    if (name === "java/lang/String" && !typeArgs && !outer) return "String";
+    if (outer) return typeArgs ? { className: name, typeArgs, outer } : { className: name, outer };
     return typeArgs ? { className: name, typeArgs } : { className: name };
   }
 

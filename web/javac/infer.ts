@@ -11,7 +11,7 @@
 // ============================================================================
 
 import type { ClassType, Type, TypeArg, TypeParam, Wildcard } from "./ast.js";
-import { ARRAY_SUPERTYPES, arrayView, asSuper, boxed, classTypeOf, identicalTypes, isWildcard, substitute, typeVariable } from "./generics.js";
+import { ARRAY_SUPERTYPES, arrayView, asSuper, boxed, classTypeOf, identicalTypes, isParameterized, isWildcard, sameOuter, substitute, typeVariable } from "./generics.js";
 import type { Bindings } from "./generics.js";
 import {
   OBJECT,
@@ -159,7 +159,8 @@ export class BoundSet {
       else if (!params[i].bounds.length) this.subtype(typeVariable(v), OBJECT);
     });
     this.own = false;
-    return { className: t.className, typeArgs: args.map((a, i) => fresh[i] ? typeVariable(fresh[i]!) : a) };
+    const typeArgs = args.map((a, i) => fresh[i] ? typeVariable(fresh[i]!) : a);
+    return t.outer ? { className: t.className, typeArgs, outer: t.outer } : { className: t.className, typeArgs };
   }
 
   /** The bound `throws α` (JLS 18.1.3): resolution prefers an unchecked exception for α. */
@@ -249,12 +250,15 @@ export class BoundSet {
     if (!sc) return this.fail();
     const view = asSuper(this.env, this.isProper(sc) ? capture(this.env, sc) as ClassType : sc, t.className);
     if (!view) return this.lenient(s, t) || this.fail();
-    if (!t.typeArgs?.length) return true;
-    if (!view.typeArgs?.length) {
+    if (!isParameterized(t)) return true;
+    if (!isParameterized(view)) {
       this.uncheckedConversions++;
       return true;
     }
-    if (view.typeArgs.length !== t.typeArgs.length) return this.fail();
+    // An inner class's outer type takes part as javac's `isSubtype` of class types takes it.
+    if (view.outer && t.outer && !this.subtype(view.outer, t.outer)) return false;
+    if (!t.typeArgs?.length) return true;
+    if (view.typeArgs?.length !== t.typeArgs.length) return this.fail();
     return t.typeArgs.every((a, i) => this.contained(view.typeArgs![i], a));
   }
 
@@ -307,7 +311,7 @@ export class BoundSet {
     if (s.typeVar || t.typeVar || s.className !== t.className) return this.fail();
     const [sa, ta] = [s.typeArgs ?? [], t.typeArgs ?? []];
     if (sa.length !== ta.length) return this.fail();
-    return sa.every((a, i) => this.equal(a, ta[i]));
+    return sa.every((a, i) => this.equal(a, ta[i])) && sameOuter(s, t, (x, y) => this.equal(x, y));
   }
 
   private step(): boolean {

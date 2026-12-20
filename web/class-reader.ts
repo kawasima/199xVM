@@ -22,6 +22,8 @@ export interface ClassMeta {
   signature?: string;
   /** PermittedSubclasses attribute (JVMS 4.7.31): the class is sealed. */
   permittedSubclasses?: string[];
+  /** For an inner member class, the class whose object encloses its objects, as its InnerClasses entry gives it (JVMS 4.7.6). */
+  outer?: string;
 }
 
 export interface FieldMeta {
@@ -121,8 +123,8 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
   }
 
   /** Read an attribute table, keeping the Signature, ConstantValue, Exceptions, PermittedSubclasses and InnerClasses attributes. */
-  function readAttributes(): { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[]; memberFlags?: number } {
-    const attrs: { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[]; memberFlags?: number } = {};
+  function readAttributes(): { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[]; memberFlags?: number; outer?: string } {
+    const attrs: { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[]; memberFlags?: number; outer?: string } = {};
     const attrCount = u16();
     for (let a = 0; a < attrCount; a++) {
       const attrName = cp[u16()];
@@ -142,7 +144,10 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
           const [inner, outer] = [u16(), u16()];
           u16();
           const flags = u16();
-          if (outer !== 0 && resolveClass(inner) === thisClassName) attrs.memberFlags = flags;
+          if (outer !== 0 && resolveClass(inner) === thisClassName) {
+            attrs.memberFlags = flags;
+            if (!(flags & 0x0008)) attrs.outer = resolveClass(outer);
+          }
         }
       } else skip(len);
     }
@@ -173,7 +178,7 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     const { signature: mSignature, exceptions } = readAttributes();
     methods.push({ name: mName, descriptor: mDesc, accessFlags: mFlags, ...(mSignature ? { signature: mSignature } : {}), ...(exceptions?.length ? { exceptions } : {}) });
   }
-  const { signature: classSignature, permitted, memberFlags } = readAttributes();
+  const { signature: classSignature, permitted, memberFlags, outer: outerClass } = readAttributes();
 
   return {
     name: thisClassName,
@@ -183,6 +188,7 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     fields,
     methods,
     ...(classSignature ? { signature: classSignature } : {}),
+    ...(outerClass ? { outer: outerClass } : {}),
     ...(permitted ? { permittedSubclasses: permitted } : {}),
   };
 }
@@ -311,6 +317,7 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
       fields,
       ...(cls.signature ? { signature: cls.signature } : {}),
       ...(cls.permittedSubclasses ? { permittedSubclasses: cls.permittedSubclasses } : {}),
+      ...(cls.outer ? { outer: cls.outer } : {}),
     };
   }
   return result;
