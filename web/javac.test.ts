@@ -291,6 +291,16 @@ async function runSnippet(source: string, className: string): Promise<string> {
 }
 
 /**
+ * Compile `source` and expect `className.run()` to return `result` on
+ * HotSpot, which the class-file checks run it on (see "Class files"), without
+ * running it on this VM: for what the compiler decides, not what the VM does.
+ */
+function expectOnHotSpot(source: string, className: string, result: string): void {
+  compile(source);
+  runs.set(compilations.length - 1, { className, result });
+}
+
+/**
  * Run `fn` with the classes the compilation units `library` compile to known
  * to the compiler, as classes of other compilations are: each unit is
  * compiled against the ones before it. `fn` gets their class files.
@@ -994,8 +1004,8 @@ describe("Parser", () => {
     const cls = parseBound(lex(src));
     assert.equal(cls.kind, "interface");
     assert.ok((cls.interfaces ?? []).includes("java/io/Serializable"));
-    assert.ok(cls.methods.some(m => m.name === "name" && m.isAbstract));
-    assert.ok(cls.methods.some(m => m.name === "label" && !m.isAbstract));
+    assert.ok(cls.methods.some(m => m.name === "name" && m.implementation === "abstract"));
+    assert.ok(cls.methods.some(m => m.name === "label" && !m.implementation));
   });
 
   test("enum declaration parses", () => {
@@ -1022,7 +1032,7 @@ describe("Parser", () => {
     const cls = parseBound(lex(src));
     assert.equal(cls.kind, "annotation");
     assert.ok((cls.interfaces ?? []).includes("java/lang/annotation/Annotation"));
-    assert.ok(cls.methods.some(m => m.name === "value" && m.isAbstract));
+    assert.ok(cls.methods.some(m => m.name === "value" && m.implementation === "abstract"));
   });
 
   test("generic class declaration with implements parses", () => {
@@ -6792,6 +6802,20 @@ describe("Type names the source writes, and binary names (JLS 6.4.1, 6.5.5, 6.7,
   }
 });
 
+describe("Variables a member class of a local or anonymous class uses (JLS 8.1.3, 15.9.2)", () => {
+  // What T.run() returns on HotSpot, as javac 25 compiles it: the variable reaches the member class through each class it is declared in.
+  const used: [string, string, string][] = [
+    ["a member class of a local class", "public class T { public static String run() { int v = 7; class L { class M { int g() { return v; } } int h() { return new M().g(); } } return \"\" + new L().h(); } }", "7"],
+    ["a member class of an anonymous class", "public class T { public static String run() { int v = 6; Object o = new Object() { class M { int g() { return v; } } public String toString() { return \"\" + new M().g(); } }; return \"\" + o; } }", "6"],
+    ["a member class of a member class of a local class", "public class T { public static String run() { int v = 4; class L { class M { class N { int g() { return v; } } } } return \"\" + new L().new M().new N().g(); } }", "4"],
+    ["a member class of a local class created outside it", "public class T { public static String run() { int v = 3; String w = \"w\"; class L { class M { String g() { return w + v; } } } return new L().new M().g(); } }", "w3"],
+  ];
+  for (const [name, source, result] of used) test(name, () => { expectOnHotSpot(source, "T", result); });
+  test("rejects a variable a static member class of a local class uses", () => {
+    assert.throws(() => compile("public class T { static void f() { int v = 4; class L { record R() { int g() { return v; } } } } }"), /Non-static variable 'v' cannot be referenced from a static context/);
+  });
+});
+
 describe("Modifiers each declaration may have (JLS 8.1.1, 8.3.1, 8.4.3, 8.8.3, 8.9.2, 9.3, 9.4, 9.6.1, 14.4)", () => {
   // Each program javac 25 rejects for its modifiers, one for each kind of declaration and each pair no declaration may have both of.
   const rejected: [string, string, RegExp][] = [
@@ -6815,10 +6839,33 @@ describe("Modifiers each declaration may have (JLS 8.1.1, 8.3.1, 8.4.3, 8.8.3, 8
     ["private and default on an interface method", "interface T { private default void m() {} }", /illegal combination of modifiers: private and default/],
     ["a native method with a body", "class T { native void m() {} }", /native methods cannot have a body/],
     ["a default method without a body", "interface T { default void m(); }", /missing method body, or declare abstract/],
+    // A pair is checked with the modifiers a declaration has without their being written.
+    ["strictfp on an interface method, which is abstract", "interface T { strictfp void m(); }", /modifier strictfp not allowed here/],
+    // Modifiers precede only what declares a variable.
+    ["final on a receiver parameter", "class T { void m(final T this) {} }", /modifier final not allowed here/],
+    ["final before the expressions of a for statement", "class T { void f() { int x; for (final x = 0; x < 1; x++) {} } }", /modifier final not allowed here/],
+    ["final on a record pattern of a case label", "class T { record R(int x) {} int f(Object o) { return switch (o) { case final R(int x) -> x; default -> 0; }; } }", /final/],
+    ["final on a record pattern of instanceof", "class T { record R(int x) {} boolean f(Object o) { return o instanceof final R(int x); } }", /final/],
   ];
   for (const [name, source, expected] of rejected) {
     test(`rejects ${name}`, () => { assert.throws(() => parse(lex(source)), expected); });
   }
+  // A variable declared final is final wherever it is declared (JLS 4.12.4), as javac 25 rejects assigning it.
+  const assigned: [string, string][] = [
+    ["an explicitly typed lambda parameter", "class T { java.util.function.IntUnaryOperator x = (final int a) -> a = 1; }"],
+    ["a lambda parameter declared var", "class T { java.util.function.IntUnaryOperator x = (final var a) -> a = 1; }"],
+    ["a catch parameter", "class T { void f() { try { } catch (final RuntimeException e) { e = null; } } }"],
+    ["a pattern variable declared var in a record pattern", "class T { record R(Object x) {} void f(Object o) { if (o instanceof R(final var x)) x = null; } }"],
+  ];
+  for (const [name, source] of assigned) {
+    test(`rejects assigning a final ${name}`, () => { assert.throws(() => compile(source), /Cannot assign a value to final variable/); });
+  }
+  test("a native method has ACC_NATIVE and no code, as javac 25 writes it (JLS 8.4.3.4, JVMS 4.7.3)", () => {
+    const cf = parseClassFile(compile("class T { native int f(); static native void g(long x); }"));
+    assert.equal(cf.methodFlags.get("f"), 0x0100);
+    assert.equal(cf.methodFlags.get("g"), 0x0108);
+    assert.deepEqual(cf.attributes.filter(a => a.kind === "method" && a.name === "Code" && !a.location.includes("<init>")), []);
+  });
   test("the modifiers each declaration may have are accepted", () => {
     parse(lex("public abstract strictfp class T { public static final transient int a = 1; protected static volatile int b; private static synchronized strictfp void m(final int p) { final int x = 1; }"
       + " protected abstract void n(); private T() {} enum E { A; private E() {} } interface I { public static final int X = 1; private static void s() {} public default void d() {} public abstract void a(); }"

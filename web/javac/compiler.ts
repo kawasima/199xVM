@@ -3373,7 +3373,7 @@ function declaredMethods(ctx: CompileContext, owner: string, name?: string): Met
         isPrivate: !!m.isPrivate,
         access: accessOf(m, isInterface),
         isFinal: m.isFinal,
-        isAbstract: !!m.isAbstract,
+        isAbstract: m.implementation === "abstract",
         isInterface,
         isVarargs: !!m.isVarargs,
         decl: m,
@@ -6185,7 +6185,7 @@ function classFlags(decl: ClassDecl, nested: boolean): number {
     if (decl.kind === "enum") flags |= 0x4000;
     if (isFinalDecl(decl)) flags |= 0x0010;
     // An enum with abstract methods is abstract; its constants have class bodies (JLS 8.9).
-    if (decl.isAbstract || decl.kind === "enum" && decl.methods.some(m => m.isAbstract)) flags |= 0x0400;
+    if (decl.isAbstract || decl.kind === "enum" && decl.methods.some(m => m.implementation === "abstract")) flags |= 0x0400;
   }
   return flags;
 }
@@ -6342,12 +6342,13 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
     const parameters = jvmParameters(ctx, decl.name, m.name, m.params);
     const returnType = m.name === "<init>" ? "void" : m.returnType;
     const descriptor = methodTypeDescriptor(parameters.map(p => p.type), returnType);
-    const isAbstract = !!m.isAbstract && m.name !== "<init>";
+    const isAbstract = m.implementation === "abstract";
     const flags = (m.name === "<clinit>" ? 0 : memberAccess(m)) | (m.isStatic ? 0x0008 : 0)
-      | (m.isFinal && !isAbstract ? 0x0010 : 0) | (m.isSynchronized && !isAbstract ? 0x0020 : 0)
+      | (m.isFinal ? 0x0010 : 0) | (m.isSynchronized ? 0x0020 : 0) | (m.implementation === "native" ? 0x0100 : 0)
       | (m.isVarargs ? 0x0080 : 0) | (isAbstract ? 0x0400 : 0) | (m.isSynthetic ? 0x1000 : 0);
     const attributes: number[][] = [];
-    if (!isAbstract) attributes.push(codeAttribute(descriptor, m.isStatic, compileMethod(ctx, m)));
+    // Only a method with a body has code (JVMS 4.7.3).
+    if (!m.implementation) attributes.push(codeAttribute(descriptor, m.isStatic, compileMethod(ctx, m)));
     if (m.throwsTypes?.length) attributes.push(attribute(cp, "Exceptions", counted(m.throwsTypes.map(t => u2(cp.addClass(t.className))))));
     if (!m.isSynthetic && m !== anonymous) {
       // The signature has the parameters of the method's type. What it is compared with is javac's erasure of the

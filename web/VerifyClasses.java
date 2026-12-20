@@ -331,7 +331,10 @@ public class VerifyClasses {
          * enclosing instance and a local class in a static context has none.
          * After them, a local or anonymous class has the variables it
          * captures, all of which MethodParameters marks synthetic when there
-         * is one; without one, those are not checked. A record has none of
+         * is one; without one, those are not checked. So has a member class
+         * of a local or anonymous class, which reads them from the body of a
+         * class around it; its MethodParameters, which it has for its
+         * enclosing instance, tells them. A record has none of
          * these. MethodParameters, when there is one, must mark those added
          * before too, and none declared synthetic. `count` is how many the
          * signature gives.
@@ -346,7 +349,9 @@ public class VerifyClasses {
                 : model.findAttribute(Attributes.record()).isPresent() ? 0
                 : (local ? marked : member) ? 1 : 0;
             int after = params.size() - before - count;
-            if (after < 0 || after > 0 && !local)
+            boolean capturedMarked = flags != null && after > 0
+                && flags.subList(params.size() - after, params.size()).stream().allMatch(f -> (f.flagsMask() & 0x1000) != 0);
+            if (after < 0 || after > 0 && !local && !capturedMarked)
                 throw broken("declared parameters", count + " parameters are not those declared of " + params + ", " + before + " added before them");
             if (flags != null) {
                 for (int i = 0; i < params.size(); i++) {

@@ -565,8 +565,18 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       const init = f.initializer;
       if (init) unboundInitializers.set(f, () => expr(init, f.isStatic ? statics : own, { cls: decl, parent: outerFrame }));
     }
-    for (const nested of decl.nestedClasses) if (!nested.isLocal) enterMembers(nested, own, undefined);
+    for (const nested of decl.nestedClasses) if (!nested.isLocal) enterMembers(nested, own, memberFrame(decl, outerFrame));
   };
+  /**
+   * The frame a member class of `decl` is declared in: none for a class
+   * outside any body, and for one inside a body, as a member of a local or
+   * anonymous class is, `decl`'s, whose objects create the member's and pass
+   * it the variables it captures from that body (JLS 8.1.3, 15.9.2). So a
+   * variable a member class uses from the body is captured by each class
+   * between, as it is by a class declared in a body.
+   */
+  const memberFrame = (decl: ClassDecl, outerFrame: Frame | undefined): Frame | undefined =>
+    outerFrame && { cls: decl, parent: outerFrame };
 
   // Bodies (JLS 6.3): locals are in scope from their declaration to the end of their block.
 
@@ -579,7 +589,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       else bindInitializer(init);
     }
     for (const m of decl.methods) method(m, own, frame());
-    for (const nested of decl.nestedClasses) if (!nested.isLocal) bodies(nested, own, undefined);
+    for (const nested of decl.nestedClasses) if (!nested.isLocal) bodies(nested, own, memberFrame(decl, outerFrame));
   };
 
   /** A local variable is not redeclared where another one of its name is in scope, up to the class around it (JLS 6.4). */
@@ -840,7 +850,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
 
   const lambdaParam = (p: LambdaParam, scope: Scope, frame: Frame): void => {
     if (p.type) p.type = resolveType(scope, p.type);
-    newSym(scope, frame, p, p.name, p.type, false);
+    newSym(scope, frame, p, p.name, p.type, !!p.isFinal);
   };
 
   const cases = (cs: SwitchCase[], scope: Scope, frame: Frame): void => {
@@ -866,7 +876,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   /** Bind local or anonymous class `decl`; `extended`, for an anonymous class, is the type it extends, resolved (JLS 15.9.5). */
   const localClass = (decl: ClassDecl, scope: Scope, frame: Frame, extended?: ClassType): void => {
     inPrologue(decl, frame);
-    register(decl);
+    registerMembers(decl);
     header(decl, scope, extended);
     enterMembers(decl, scope, frame);
     bodies(decl, scope, frame);
@@ -894,7 +904,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (body) {
       inPrologue(body, frame);
       qualifiedBodies.add(body);
-      register(body);
+      registerMembers(body);
       unboundBodies.set(body, frame.cls);
     }
     qualifiedCreations.set(e, {
@@ -1047,7 +1057,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     c.types = c.types.map(t => resolveClassType(scope, t));
     const inCatch: Scope = { parent: scope };
     // A multi-catch parameter is final (JLS 14.20).
-    newSym(inCatch, frame, c, c.varName, c.types.length === 1 ? c.types[0] : { className: "java/lang/Throwable" }, c.types.length > 1);
+    newSym(inCatch, frame, c, c.varName, c.types.length === 1 ? c.types[0] : { className: "java/lang/Throwable" }, c.types.length > 1 || !!c.isFinal);
     block(c.body, inCatch, frame);
   };
 

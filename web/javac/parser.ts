@@ -481,11 +481,20 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       || (atWord("record") && peek(1).kind === TokenKind.Ident && (peek(2).kind === TokenKind.LParen || peek(2).kind === TokenKind.Lt));
   }
 
-  /** The modifiers of a local variable or a parameter: `final` alone (JLS 8.4.1, 14.4). */
-  function parseVariableModifiers(): Set<Modifier> {
+  /**
+   * The modifiers of a local variable or a parameter: `final` alone (JLS
+   * 8.4.1, 14.4), which the variable they precede has. What follows them may
+   * turn out to declare no variable, as an expression, a record pattern or
+   * a receiver parameter does; `declaresNothing` rejects them there.
+   */
+  function parseVariableModifiers(): { isFinal: boolean; written: boolean } {
     const mods = parseModifiers();
     checkModifiers(mods, "variable");
-    return mods;
+    return { isFinal: mods.has("final"), written: mods.size > 0 };
+  }
+  /** Fail where modifiers precede what declares no variable (JLS 8.4, 14.14.1, 14.30.1). */
+  function declaresNothing(mods: { written: boolean }, at?: Token): void {
+    if (mods.written) fail("modifier final not allowed here", at);
   }
 
   function parseModifiers(): Set<Modifier> {
@@ -778,13 +787,13 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       if (decl.kind === "annotation" && match(TokenKind.KwDefault)) {
         parseElementValue();
         expect(TokenKind.Semi);
-        method.isAbstract = true;
+        method.implementation = "abstract";
       } else if (match(TokenKind.Semi)) {
         // Only an abstract or native method has no body; in an interface, one neither default, static nor private (JLS 8.4.7, 9.4).
         if (inInterface ? mods.has("default") || isStatic || mods.has("private") : !mods.has("abstract") && !mods.has("native")) {
           throw new Error("missing method body, or declare abstract");
         }
-        method.isAbstract = !mods.has("native");
+        method.implementation = mods.has("native") ? "native" : "abstract";
       } else {
         if (mods.has("abstract")) fail("An abstract method cannot have a body");
         if (mods.has("native")) fail("native methods cannot have a body");
@@ -840,6 +849,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     if (!at(TokenKind.RParen)) {
       do {
         if (isVarargs) fail("A variable arity parameter must be the last parameter");
+        const modsAt = peek();
         const mods = parseVariableModifiers();
         let type = parseType();
         if (match(TokenKind.Ellipsis)) {
@@ -847,11 +857,13 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
           isVarargs = true;
         }
         if (at(TokenKind.KwThis)) {
+          // A receiver parameter is no variable (JLS 8.4).
+          declaresNothing(mods, modsAt);
           advance();
           continue;
         }
         const name = ident();
-        params.push({ name, type: parseDims(type), ...(mods.has("final") ? { isFinal: true } : {}) });
+        params.push({ name, type: parseDims(type), ...(mods.isFinal ? { isFinal: true } : {}) });
       } while (match(TokenKind.Comma));
     }
     expect(TokenKind.RParen);
@@ -1062,15 +1074,18 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       const iterable = parseExpr();
       expect(TokenKind.RParen);
       return {
-        kind: "forEach", varName, ...(varType ? { varType } : {}), ...(mods.has("final") ? { isFinal: true } : {}),
+        kind: "forEach", varName, ...(varType ? { varType } : {}), ...(mods.isFinal ? { isFinal: true } : {}),
         iterable, body: parseBody(),
       };
     }
     pos = start;
     let init: Stmt[] = [];
     if (!at(TokenKind.Semi)) {
+      const modsAt = peek();
       const initMods = parseVariableModifiers();
-      init = parseLocalVarDecl(initMods.has("final")) ?? parseExprList().map(expr => ({ kind: "exprStmt", expr }));
+      const decls = parseLocalVarDecl(initMods.isFinal);
+      if (!decls) declaresNothing(initMods, modsAt);
+      init = decls ?? parseExprList().map(expr => ({ kind: "exprStmt", expr }));
     }
     expect(TokenKind.Semi);
     const cond = at(TokenKind.Semi) ? undefined : parseExpr();
@@ -1103,7 +1118,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
           if (decl.length !== 1 || !decl[0].init) fail("A resource declares one variable with an initializer");
           resources.push(decl[0]);
         } else {
-          if (mods.size > 0) fail("Expected a resource declaration");
+          if (mods.written) fail("Expected a resource declaration");
           resources.push(parsePostfix(parsePrimary()));
         }
       } while (match(TokenKind.Semi));
@@ -1114,12 +1129,12 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     const catches: CatchClause[] = [];
     while (match(TokenKind.KwCatch)) {
       expect(TokenKind.LParen);
-      parseVariableModifiers();
+      const { isFinal } = parseVariableModifiers();
       const types = [parseClassType()];
       while (match(TokenKind.BitOr)) types.push(parseClassType());
       const varName = ident();
       expect(TokenKind.RParen);
-      catches.push({ types, varName, body: parseBlock() });
+      catches.push({ types, varName, ...(isFinal ? { isFinal } : {}), body: parseBlock() });
     }
     const finallyBody = match(TokenKind.KwFinally) ? parseBlock() : undefined;
     if (resources.length === 0 && catches.length === 0 && !finallyBody) {
@@ -1178,13 +1193,17 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   /** A type pattern `[final] T x` or `var x`, or a record pattern `R(p, ...)` (JLS 14.30.1). */
   function parsePattern(): Pattern {
     if (at(TokenKind.LParen)) fail("Illegal start of type: (");
+    const modsAt = peek();
     const mods = parseVariableModifiers();
+    const isFinal = mods.isFinal ? { isFinal: true } : {};
     if (atWord("var") && peek(1).kind === TokenKind.Ident) {
       advance();
-      return { kind: "type", name: ident() };
+      return { kind: "type", name: ident(), ...isFinal };
     }
     const type = parseType();
     if (at(TokenKind.LParen)) {
+      // A record pattern declares no variable of its own (JLS 14.30.1).
+      declaresNothing(mods, modsAt);
       if (typeof type !== "object" || !("className" in type)) fail("A record pattern needs a record type");
       advance();
       const components: Pattern[] = [];
@@ -1194,7 +1213,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
       expect(TokenKind.RParen);
       return { kind: "record", type, components };
     }
-    return { kind: "type", type, name: ident(), ...(mods.has("final") ? { isFinal: true } : {}) };
+    return { kind: "type", type, name: ident(), ...isFinal };
   }
 
   // Expressions (JLS 15).
@@ -1245,16 +1264,16 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
             params.push({ name: advance().value });
             continue;
           }
-          parseVariableModifiers();
+          const isFinal = parseVariableModifiers().isFinal ? { isFinal: true } : {};
           if (atWord("var") && peek(1).kind === TokenKind.Ident) {
             advance();
-            params.push({ name: ident() });
+            params.push({ name: ident(), ...isFinal });
             continue;
           }
           let type = parseType();
           if (match(TokenKind.Ellipsis)) type = arrayOf(type, peek());
           const name = ident();
-          params.push({ name, type: parseDims(type) });
+          params.push({ name, type: parseDims(type), ...isFinal });
         } while (match(TokenKind.Comma));
       }
       expect(TokenKind.RParen);

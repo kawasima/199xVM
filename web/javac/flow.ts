@@ -587,7 +587,7 @@ function checkClass(decl: ClassDecl): void {
   const constructors = decl.methods.filter(m => m.name === "<init>");
   if (constructors.length === 0) requireAssigned(runInitializers(walk(instance), ALIVE, false), instance);
   for (const m of decl.methods) {
-    if (m.isAbstract && m.name !== "<init>") continue;
+    if (m.implementation) continue;
     if (m.name !== "<init>") {
       checkBody(walk([]), m, ALIVE);
       continue;

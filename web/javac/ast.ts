@@ -189,7 +189,13 @@ export interface MethodDecl {
   isPrivate?: boolean;
   isProtected?: boolean;
   isFinal?: boolean;
-  isAbstract?: boolean;
+  /**
+   * How the method is implemented without a body (JLS 8.4.3.1, 8.4.3.4):
+   * abstract, by no class file code; native, by code the class file does not
+   * hold. A method without it has `body`, which the class file has as its Code
+   * attribute (JVMS 4.7.3). The body of an abstract or native method is empty.
+   */
+  implementation?: "abstract" | "native";
   isSynchronized?: boolean;
   isSynthetic?: boolean;
   /** A lambda body from a constructor's prologue, an early construction context (JLS 8.8.7.1). */
@@ -243,6 +249,8 @@ export interface CatchClause {
   /** The alternatives of a multi-catch (JLS 14.20), each a class type. */
   types: ClassType[];
   varName: string;
+  /** Declared final; a multi-catch parameter is final besides (JLS 14.20). */
+  isFinal?: boolean;
   body: Stmt[];
 }
 
@@ -275,6 +283,7 @@ export interface LambdaParam {
   name: string;
   /** Absent for an implicitly typed parameter. */
   type?: Type;
+  isFinal?: boolean;
 }
 
 export type Expr =
