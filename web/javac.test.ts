@@ -7,45 +7,30 @@
 // 3. Code generator produces valid .class bytes (magic number, version, structure)
 // 4. End-to-end: compile → parse back using class_file structure inspection
 
-import { test, describe } from "node:test";
+import { test, describe, before } from "node:test";
 import * as assert from "node:assert/strict";
-import { readFile, mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { execFileSync, spawnSync } from "node:child_process";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import initJvm, { run_static } from "../jvm-core/pkg/jvm_core.js";
-import { lex, parseAll, bindUnit, compile as compileSource, compileToClassFiles, TokenKind, parseClassMeta, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, disassemble, setMethodRegistry, setKnownClassOwners, setClassInfo, resetMethodRegistry } from "./javac.js";
+import { lex, parseAll, bindUnit, compile as compileSource, compileToClassFiles, TokenKind, parseClassMeta, parseBundleMeta, parseJarMeta, buildMethodRegistry, buildClassInfo, disassemble, addKnownClasses } from "./javac.js";
 import type { KnownClassInfo, MethodSig } from "./javac/method-registry.js";
 
 // Pre-load shim method registry so compiler tests work without bundle.bin being
-// explicitly set up (mirrors index.html loadClassBundle).
-// Stored in module scope so reloadShimRegistry() can re-apply after resetMethodRegistry().
+// explicitly set up (mirrors index.html loadClassBundle). A test that needs
+// classes of its own adds them with addKnownClasses and takes them back.
 // Note: bundle.bin must exist before running tests — run `make shim` first.
 // If it is missing, all suites fail immediately with a clear message rather than
 // failing silently on individual "unknown method" errors later.
-let _shimRegistryCache: { reg: Record<string, MethodSig>; info: ReturnType<typeof buildClassInfo>; owners: string[] } | null = null;
 // Keep the raw bytes so ensureRuntimeReady() can reuse them for shimBundle without re-reading.
 let _shimBundleBytes: Uint8Array | null = null;
-
-function reloadShimRegistry(): void {
-  if (_shimRegistryCache) {
-    setKnownClassOwners(_shimRegistryCache.owners);
-    setMethodRegistry(_shimRegistryCache.reg);
-    setClassInfo(_shimRegistryCache.info);
-  }
-}
 
 {
   const shimPath = new URL("../jdk-shim/bundle.bin", import.meta.url);
   try {
     _shimBundleBytes = new Uint8Array(await readFile(shimPath));
     const metas = await parseJarMeta(_shimBundleBytes);
-    _shimRegistryCache = {
-      reg: buildMethodRegistry(metas),
-      info: buildClassInfo(metas),
-      owners: metas.map((meta) => meta.name),
-    };
-    reloadShimRegistry();
+    addKnownClasses(buildMethodRegistry(metas), buildClassInfo(metas), metas.map((meta) => meta.name));
   } catch (e: unknown) {
     throw new Error(
       `Failed to load jdk-shim/bundle.bin — run \`make shim\` before running tests.\n` +
@@ -309,18 +294,15 @@ async function runSnippet(source: string, className: string): Promise<string> {
  */
 async function withLibrary<T>(library: string[], fn: (files: Uint8Array[]) => T | Promise<T>): Promise<T> {
   const files: Uint8Array[] = [];
+  const restores: (() => void)[] = [];
   try {
     for (const unit of library) {
-      files.push(...compileToClassFiles(unit).map(c => c.bytes));
-      const metas = files.map(f => parseClassMeta(f));
-      setKnownClassOwners([..._shimRegistryCache!.owners, ...metas.map(m => m.name)]);
-      setMethodRegistry({ ..._shimRegistryCache!.reg, ...buildMethodRegistry(metas) });
-      setClassInfo({ ..._shimRegistryCache!.info, ...buildClassInfo(metas) });
+      const metas = compileToClassFiles(unit).map(c => (files.push(c.bytes), parseClassMeta(c.bytes)));
+      restores.push(addKnownClasses(buildMethodRegistry(metas), buildClassInfo(metas), metas.map(m => m.name)));
     }
     return await fn(files);
   } finally {
-    resetMethodRegistry();
-    reloadShimRegistry();
+    for (const restore of restores.reverse()) restore();
   }
 }
 
@@ -1593,8 +1575,7 @@ describe("Code generator", () => {
   });
 
   test("a type-import-on-demand does not import static methods (JLS 7.5.2)", () => {
-    setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInfo(RAOH_TEST_CLASS_INFO);
+    const restore = addKnownClasses(RAOH_TEST_REGISTRY, RAOH_TEST_CLASS_INFO, []);
     try {
       assert.throws(() => compile(`
         import net.unit8.raoh.ObjectDecoders.*;
@@ -1604,12 +1585,11 @@ describe("Code generator", () => {
           }
         }
       `), /Cannot find symbol: method Hello\.string\(\)/);
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 
   test("import static wildcard resolves same as import wildcard", () => {
-    setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInfo(RAOH_TEST_CLASS_INFO);
+    const restore = addKnownClasses(RAOH_TEST_REGISTRY, RAOH_TEST_CLASS_INFO, []);
     try {
       const bytes = compile(`
         import static net.unit8.raoh.ObjectDecoders.*;
@@ -1624,7 +1604,7 @@ describe("Code generator", () => {
       assert.ok(text.includes("ObjectDecoders"), "wildcard class in constant pool");
       // Must NOT contain 'staticnet' (the bug: static keyword prepended to class name)
       assert.ok(!text.includes("staticnet"), "no 'staticnet' corruption in constant pool");
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 
   test("unimported class does not fall back to java/lang/ package", () => {
@@ -4280,8 +4260,7 @@ public class CompactCtorTest {
   });
 
   test("RaohDomainMap compiles chain trim().toLowerCase().email().map() with invokevirtual", () => {
-    setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInfo(RAOH_TEST_CLASS_INFO);
+    const restore = addKnownClasses(RAOH_TEST_REGISTRY, RAOH_TEST_CLASS_INFO, []);
     try {
       const src = `import net.unit8.raoh.Result;
 import static net.unit8.raoh.ObjectDecoders.*;
@@ -4301,12 +4280,11 @@ public class RaohDomainMap {
       assert.ok(output.includes("invokevirtual") && output.includes("trim"), "trim must be invokevirtual");
       assert.ok(output.includes("toLowerCase"), "toLowerCase must appear in bytecode");
       assert.ok(output.includes("email"), "email must appear in bytecode");
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 
   test("decode uses the receiver's static type: invokevirtual on a class, invokeinterface on Decoder", () => {
-    setMethodRegistry(RAOH_TEST_REGISTRY);
-    setClassInfo(RAOH_TEST_CLASS_INFO);
+    const restore = addKnownClasses(RAOH_TEST_REGISTRY, RAOH_TEST_CLASS_INFO, []);
     try {
       const bytes = compile(`import net.unit8.raoh.*;
 import static net.unit8.raoh.ObjectDecoders.*;
@@ -4325,7 +4303,7 @@ public class DecoderInvokeTest {
       // Decoder-typed variable the same call is an interface call.
       assert.match(output, /invokevirtual\s+#\d+ \/\/ net\.unit8\.raoh\.builtin\.StringDecoder\.decode/);
       assert.match(output, /invokeinterface\s+#\d+ \/\/ InterfaceMethod net\.unit8\.raoh\.Decoder\.decode/);
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 
   // -----------------------------------------------------------------------
@@ -4403,7 +4381,7 @@ public class DecoderInvokeTest {
       "pkg/a/Dup.foo()": { owner: "pkg/a/Dup", returnType: { className: "java/lang/String" }, paramTypes: [], isStatic: true },
       "pkg/b/Dup.foo()": { owner: "pkg/b/Dup", returnType: { className: "java/lang/String" }, paramTypes: [], isStatic: true },
     };
-    setMethodRegistry(ambigRegistry);
+    const restore = addKnownClasses(ambigRegistry, {}, []);
     try {
       assert.throws(() => compile(`
         import pkg.a.*;
@@ -4414,7 +4392,7 @@ public class DecoderInvokeTest {
           }
         }
       `), /Ambiguous class name/);
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 });
 
@@ -6607,13 +6585,11 @@ describe("Type variables of class file signatures in scope, and wildcard bounds 
   ];
   for (const [name, source, rejected] of signatures) {
     test(rejected ? `rejects: ${name}` : name, () => {
-      setKnownClassOwners([..._shimRegistryCache!.owners, ...metas.map(m => m.name)]);
-      setMethodRegistry({ ..._shimRegistryCache!.reg, ...buildMethodRegistry(metas) });
-      setClassInfo({ ..._shimRegistryCache!.info, ...buildClassInfo(metas) });
+      const restore = addKnownClasses(buildMethodRegistry(metas), buildClassInfo(metas), metas.map(m => m.name));
       try {
         if (rejected) assert.throws(() => compileSource(source), rejected);
         else compileSource(source);
-      } finally { resetMethodRegistry(); reloadShimRegistry(); }
+      } finally { restore(); }
     });
   }
   // Each expected value is what javac 25 and HotSpot give; a RegExp marks a program javac rejects.
@@ -6867,24 +6843,42 @@ describe("Class files", () => {
   const java = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", "java") : "java";
   const javaVersion = Number(/version "(\d+)/.exec(spawnSync(java, ["-version"], { encoding: "utf8" }).stderr ?? "")?.[1] ?? 0);
 
-  test("classes compiled by the tests above have frames large enough and load through the HotSpot verifier", { skip: javaVersion < 24 && "needs JDK 24 or later" }, async () => {
-    const root = await mkdtemp(join(tmpdir(), "javac-verify-"));
-    const dirs: string[] = [];
+  const skip = javaVersion < 24 && "needs JDK 24 or later";
+  // One JVM checks the class files of every compilation above, sent as VerifyClasses reads them, and runs VerifyClassesTest.
+  let report: string[] = [];
+  before(() => {
+    if (skip) return;
+    const parts: Buffer[] = [];
+    const int = (n: number) => { const b = Buffer.alloc(4); b.writeInt32BE(n); parts.push(b); };
+    const bytes = (b: Uint8Array) => { int(b.length); parts.push(Buffer.from(b)); };
+    const text = (s: string) => bytes(Buffer.from(s, "utf8"));
     for (const [i, files] of compilations.entries()) {
-      const dir = join(root, String(i));
-      await mkdir(dir);
-      for (const f of files) await writeFile(join(dir, readClassName(f).replaceAll("/", ".") + ".class"), f);
+      text(String(i));
+      int(files.length);
+      for (const f of files) { text(readClassName(f).replaceAll("/", ".")); bytes(f); }
       const run = runs.get(i);
-      if (run) await writeFile(join(dir, "run.expected"), `${run.className}\n${run.result}`);
-      dirs.push(dir);
+      if (run) text(`${run.className}\n${run.result}`); else int(-1);
     }
-    const report = execFileSync(java, [new URL("./VerifyClasses.java", import.meta.url).pathname, ...dirs], { encoding: "utf8" });
-    const failures = report.split("\n").filter(line => line.includes(" FAIL "));
-    assert.deepEqual(failures, []);
+    report = execFileSync(java, [new URL("./VerifyClassesTest.java", import.meta.url).pathname], { input: Buffer.concat(parts), encoding: "utf8", maxBuffer: 1 << 30 }).split("\n");
   });
-  test("the checks above fail what they are to find wrong in class files javac writes", { skip: javaVersion < 24 && "needs JDK 24 or later" }, () => {
-    const report = execFileSync(java, [new URL("./VerifyClassesTest.java", import.meta.url).pathname], { encoding: "utf8" });
-    assert.equal(report.trim(), "ok");
+  test("classes compiled by the tests above have frames large enough and load through the HotSpot verifier", { skip }, () => {
+    assert.deepEqual(report.filter(line => !line.startsWith("VerifyClassesTest") && line.includes(" FAIL ")), []);
+  });
+  test("the checks above fail what they are to find wrong in class files javac writes", { skip }, () => {
+    assert.deepEqual(report.filter(line => line.startsWith("VerifyClassesTest")), ["VerifyClassesTest: ok"]);
+  });
+  test("classes known for a while are known no more once taken back, and what they replaced is again", () => {
+    const sig: MethodSig = { owner: "lib/Gone", paramTypes: [], returnType: "int", isStatic: true, isPublic: true };
+    const source = `public class U { static int x() { return lib.Gone.m() + Integer.valueOf(1).intValue(); } }`;
+    const restore = addKnownClasses(
+      { "lib/Gone.m()": sig, "java/lang/Integer.intValue()": { ...sig, owner: "java/lang/Integer", isStatic: false, returnType: { className: "java/lang/String" } } },
+      { "lib/Gone": { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: {} } }, ["lib/Gone"]);
+    try {
+      // lib.Gone.m() is known, and Integer.intValue() is the one added, which returns a String.
+      assert.throws(() => compileSource(source), /cannot assign Ljava\/lang\/String; to I/);
+    } finally { restore(); }
+    assert.throws(() => compileSource(source), /Cannot find symbol: variable lib/);
+    compileSource(`public class U { static int x() { return Integer.valueOf(1).intValue(); } }`);
   });
   test("a loaded method's type parameter bound may name a later one (JLS 6.3)", () => {
     // The Signature attribute javac writes for
@@ -6893,12 +6887,10 @@ describe("Class files", () => {
       owner: "lib/Forward", paramTypes: [{ className: "java/lang/Number" }], returnType: { className: "java/lang/Number" },
       isStatic: true, isPublic: true, signature: "<A:TB;B:Ljava/lang/Number;>(TA;)TA;",
     };
-    setKnownClassOwners([..._shimRegistryCache!.owners, "lib/Forward"]);
-    setMethodRegistry({ ..._shimRegistryCache!.reg, "lib/Forward.id(Ljava/lang/Number;)": id });
-    setClassInfo({ ..._shimRegistryCache!.info, "lib/Forward": { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: {} } });
+    const restore = addKnownClasses({ "lib/Forward.id(Ljava/lang/Number;)": id }, { "lib/Forward": { isInterface: false, isPublic: true, superClass: "java/lang/Object", interfaces: [], fields: {} } }, ["lib/Forward"]);
     try {
       compileSource(`public class UseForward { public static String run() { Integer x = lib.Forward.id(3); return "" + x; } }`);
       assert.throws(() => compileSource(`public class UseForward { public static String run() { String s = lib.Forward.id(3); return s; } }`));
-    } finally { resetMethodRegistry(); reloadShimRegistry(); }
+    } finally { restore(); }
   });
 });
