@@ -1,18 +1,35 @@
-import type { Type } from "./ast.js";
+import type { Type, TypeParam } from "./ast.js";
+import { parseClassSignature, typeParamsByName, type GenericClass } from "./generics.js";
 
 /** Class shape the compiler needs to emit valid member references. */
 export interface KnownClassInfo {
   isInterface: boolean;
+  /** The access the class is declared with: as a member class, any of the three (JLS 6.6.1). */
+  isPublic?: boolean;
+  isPrivate?: boolean;
+  isProtected?: boolean;
   isFinal?: boolean;
   isAbstract?: boolean;
   superClass?: string;
   interfaces: string[];
-  /** Field name → declared descriptor, static flag, generic signature, ConstantValue and ACC_ENUM. */
-  fields: Record<string, { descriptor: string; isStatic: boolean; isFinal?: boolean; signature?: string; constant?: number | bigint | string; isEnumConstant?: boolean }>;
+  /** Field name → declared descriptor, static flag, access, generic signature, ConstantValue and ACC_ENUM. */
+  fields: Record<string, {
+    descriptor: string;
+    isStatic: boolean;
+    isPublic?: boolean;
+    isPrivate?: boolean;
+    isProtected?: boolean;
+    isFinal?: boolean;
+    signature?: string;
+    constant?: number | bigint | string;
+    isEnumConstant?: boolean;
+  }>;
   /** Class Signature attribute: type parameters and generic supertypes (JVMS 4.7.9.1). */
   signature?: string;
   /** A sealed class's PermittedSubclasses attribute (JVMS 4.7.31). */
   permittedSubclasses?: string[];
+  /** For an inner member class, the class whose object encloses its objects (JLS 8.1.3), which its constructors take first. */
+  outer?: string;
 }
 
 export interface MethodSig {
@@ -176,4 +193,53 @@ export function getMethodsForClass(owner: string): { name: string; sig: MethodSi
     }
   }
   return results;
+}
+
+// The generic form of a loaded class, one for each declaration, since a type variable is the type parameter that
+// declares it (JLS 4.4): two classes with one Signature attribute declare type parameters of their own.
+const parsedClassSignatures = new WeakMap<KnownClassInfo, GenericClass | null>();
+
+/** The generic form of a loaded class from its Signature attribute; none without one or when it does not parse. */
+export function knownClassGeneric(info: KnownClassInfo): GenericClass | undefined {
+  if (!info.signature) return undefined;
+  let g = parsedClassSignatures.get(info);
+  if (g === undefined) {
+    try {
+      g = parseClassSignature(info.signature, info.outer ? knownClassVars(info.outer) : new Map());
+    } catch {
+      g = null;
+    }
+    parsedClassSignatures.set(info, g);
+  }
+  return g ?? undefined;
+}
+
+/**
+ * The type variables in scope in a loaded class, by name, for parsing its
+ * own and its members' signatures: its own type parameters, and those of the
+ * classes an inner class is in, which its own shadow (JLS 6.3).
+ */
+export function knownClassVars(cls: string): Map<string, TypeParam> {
+  const info = getKnownClassInfo(cls);
+  const own = typeParamsByName(info ? knownClassGeneric(info)?.typeParams ?? [] : []);
+  return info?.outer ? new Map([...knownClassVars(info.outer), ...own]) : own;
+}
+
+const loadedGenericClasses = new WeakMap<KnownClassInfo, GenericClass>();
+
+/**
+ * The generic form of a class of a class file: from its Signature attribute,
+ * or its erased supertypes without one; an inner class of a generic class has
+ * the class it is declared in as `outer`, as one of the source has.
+ */
+export function loadedGenericClass(cls: string): GenericClass | undefined {
+  const info = getKnownClassInfo(cls);
+  if (!info) return undefined;
+  let g = loadedGenericClasses.get(info);
+  if (g) return g;
+  const parsed = knownClassGeneric(info) ?? { typeParams: [], superType: info.superClass ? { className: info.superClass } : undefined, interfaces: info.interfaces.map(className => ({ className })) };
+  const enclosing = info.outer ? loadedGenericClass(info.outer) : undefined;
+  g = enclosing && (enclosing.typeParams.length || enclosing.outer) ? { ...parsed, outer: info.outer! } : parsed;
+  loadedGenericClasses.set(info, g);
+  return g;
 }

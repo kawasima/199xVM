@@ -20,6 +20,14 @@ export interface ClassType {
   typeVar?: TypeParam;
   /** The types of an intersection type (JLS 4.9); `className` is then the erasure of the first (JLS 4.6). */
   bounds?: ClassType[];
+  /**
+   * Of an inner member class whose enclosing classes declare type
+   * parameters, the type it is a member of (JLS 4.5, 8.1.3): the type it is
+   * qualified by, `O<String>` in `O<String>.I`, or else a class it is named
+   * in, as that class has it; the type arguments of the class declaring it
+   * are this type's as a subtype of that class. Raw where it is raw.
+   */
+  outer?: ClassType;
 }
 
 /** A type argument: a reference type or a wildcard (JLS 4.5.1). */
@@ -28,12 +36,31 @@ export type TypeArg = Type | Wildcard;
 export interface Wildcard {
   wildcard: "extends" | "super" | "any";
   bound?: Type;
+  /**
+   * The wildcard stands where javac's check of a parameterized type's type
+   * arguments put a written wildcard in place of a type variable within `?
+   * super` (`Check.checkExtends`). It contains what it is, `?` or `? super`
+   * its lower bound, but javac's casts find it distinct from any type and any
+   * `? extends` wildcard, since its subtyping takes a wildcard to be below no
+   * type (`Types.isSubtype`, JDK-7034495).
+   */
+  substituted?: true;
 }
 
-/** A declared type parameter `name extends bounds[0] & ...` (JLS 4.4). */
+/**
+ * A declared type parameter `name extends bounds[0] & ...` (JLS 4.4), or a
+ * type variable the compiler makes: by capture conversion, with a lower bound
+ * for `? super` (JLS 5.1.10), or by resolving an inference variable (JLS
+ * 18.4). An inference variable is one too, told apart by the bound set that
+ * holds it (JLS 18.1.1).
+ */
 export interface TypeParam {
   name: string;
   bounds: Type[];
+  /** The lower bound of a capture variable (JLS 4.10.2, 5.1.10). */
+  lower?: Type;
+  /** Made by the compiler, not declared: what upward projection removes (JLS 4.10.5). */
+  synthetic?: boolean;
 }
 
 export interface ClassDecl {
@@ -69,6 +96,8 @@ export interface ClassDecl {
   /** Field initializers and initializer blocks, static and instance, in source order (JLS 12.4.2, 12.5). */
   initializers: (FieldDecl | InitializerBlock)[];
   nestedClasses: ClassDecl[];
+  /** The package the compilation unit declares, as "java/lang"; empty for the unnamed package (JLS 7.4). */
+  packageName: string;
   importMap: Map<string, string>; // simpleName -> internal JVM name
   packageImports: string[]; // package names for import-on-demand (e.g. "java/util")
   staticImports: StaticImport[];

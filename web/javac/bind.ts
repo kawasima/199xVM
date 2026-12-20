@@ -6,12 +6,13 @@
 // binary name (JLS 13.1). Later passes look these up instead of names.
 
 import type {
-  CatchClause, ClassDecl, ClassType, Expr, FieldDecl, LambdaParam, MethodDecl, ParamDecl, Pattern, Stmt, SwitchCase, Type, TypeArg, TypeParam,
+  ArrayType, CatchClause, ClassDecl, ClassType, Expr, FieldDecl, LambdaParam, MethodDecl, ParamDecl, Pattern, Stmt, SwitchCase, Type, TypeArg, TypeParam,
 } from "./ast.js";
 import { completion } from "./flow.js";
 import { lowerRecord, resourceReferences } from "./lower.js";
-import { refreshTypeVars, typeVariable } from "./generics.js";
-import { getKnownClassInfo, hasKnownMethodOwnerPrefix } from "./method-registry.js";
+import { asSuper, isReifiable, typeVariable, wildcardOf, type GenericClass, type GenericEnv } from "./generics.js";
+import { getKnownClassInfo, hasKnownMethodOwnerPrefix, loadedGenericClass } from "./method-registry.js";
+import { accessOf, membersNamed, packageOf } from "./access.js";
 
 /** A local variable, parameter, exception parameter or pattern variable (JLS 4.12.3). */
 export interface LocalSym {
@@ -46,6 +47,31 @@ export const symOf = new WeakMap<object, LocalSym>();
 export const typeNameOf = new WeakMap<Expr, string>();
 /** The parameterized and intersection types written in each class, its members and their bodies (JLS 4.5, 4.9). */
 export const writtenTypesOf = new WeakMap<ClassDecl, ClassType[]>();
+/** Of a class instance creation `new I()` of an inner member class that names it unqualified, the type I is a member of there (see `ClassType.outer`). */
+export const createdOuterOf = new WeakMap<Expr, ClassType>();
+
+/**
+ * The class that declares inner member class `decl`, where it or a class
+ * enclosing it declares type parameters, which a type of `decl` then has
+ * as its `outer` type has them (JLS 4.5, 8.1.3). Not a local or anonymous
+ * class, which is named only where those type parameters stand for
+ * themselves.
+ */
+export function genericOuterOf(decl: ClassDecl, lookup: (cls: string) => ClassDecl | undefined): string | undefined {
+  if (!decl.outer || decl.isStatic || decl.isLocal || decl.kind !== "class") return undefined;
+  const o = lookup(decl.outer);
+  return o && (o.typeParams?.length || genericOuterOf(o, lookup)) ? decl.outer : undefined;
+}
+
+/** The generic form of class `decl` of the source (JLS 8.1.2, 8.1.4, 8.1.5); `lookup` finds the source's other classes. */
+export function genericClassOfDecl(decl: ClassDecl, lookup: (cls: string) => ClassDecl | undefined): GenericClass {
+  const typeParams = decl.typeParams ?? [];
+  const superType = decl.superType ?? { className: decl.superClass };
+  const interfaces = decl.interfaceTypes ?? (decl.interfaces ?? []).map(className => ({ className }));
+  // Only an inner class has `outer`, so that the classes of the source have the shape those of class files have.
+  const outer = genericOuterOf(decl, lookup);
+  return outer ? { typeParams, superType, interfaces, outer } : { typeParams, superType, interfaces };
+}
 /** The local variables a lambda body or a local class uses from around it, in the order of first use. */
 export const capturesOf = new WeakMap<object, LocalSym[]>();
 /** Variables that must be final or effectively final where they are used, with why (JLS 6.5.6.1, 14.11.1, 14.20.3). */
@@ -63,6 +89,39 @@ export const fieldOf = new WeakMap<Expr, FieldRef>();
 
 let prepare: ((f: FieldDecl) => void) | undefined;
 
+/**
+ * A qualified class instance creation `o.new C(...)` (JLS 15.9.1): C is a
+ * member class of the type of `o`, which is known only once `o` is typed.
+ * `memberClass` finds C in the class of that type, in the scope of the
+ * expression; `bindBody` binds the body of an anonymous class that extends
+ * it, which until then is not bound, as javac attributes it then.
+ */
+interface QualifiedCreation {
+  memberClass(owner: string): string;
+  bindBody(created: ClassType): void;
+}
+const qualifiedCreations = new WeakMap<Expr, QualifiedCreation>();
+
+/**
+ * The bodies of anonymous classes of qualified class instance creations not
+ * bound yet, each with the class whose code creates it: typing that code
+ * binds them (see bindCreatedBody).
+ */
+export const unboundBodies = new Map<ClassDecl, ClassDecl>();
+
+/** Anonymous classes of qualified class instance creations, whose constructor takes the qualifier for its superclass's (JLS 15.9.5.1). */
+export const qualifiedBodies = new WeakSet<ClassDecl>();
+
+/** The member class `outer.new C()` creates, C a member class of `owner`, the class of the type of `outer` (JLS 15.9.1). */
+export function createdMemberClass(e: Expr & { kind: "newExpr" }, owner: string): string {
+  return qualifiedCreations.get(e)!.memberClass(owner);
+}
+
+/** Bind the body of the anonymous class `outer.new C() {...}` creates, now that `created`, the type it extends, is known. */
+export function bindCreatedBody(e: Expr & { kind: "newExpr" }, created: ClassType): void {
+  qualifiedCreations.get(e)!.bindBody(created);
+}
+
 /** Bind the initializer of `field` now, if binding has not reached it, so that its value can be evaluated. */
 export function prepareInitializer(field: FieldDecl): void {
   prepare?.(field);
@@ -77,6 +136,8 @@ interface Scope {
   cls?: ClassDecl;
   /** The type parameters of a generic class or method. */
   typeParams?: TypeParam[];
+  /** A static method, field or initializer, whose code is in a static context (JLS 8.1.3). */
+  isStatic?: boolean;
 }
 
 const OBJECT = "java/lang/Object";
@@ -84,8 +145,21 @@ const OBJECT = "java/lang/Object";
 /** Bind every name in the compilation unit `tops`; returns its classes, each before the classes it contains. */
 export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   mustBeEffectivelyFinal.length = 0;
+  unboundBodies.clear();
   const classes = new Map<string, ClassDecl>();
   const order: ClassDecl[] = [];
+  const lookup = (c: string) => classes.get(c);
+  const generics: GenericEnv = {
+    resolve: name => name,
+    genericClass: cls => {
+      const decl = classes.get(cls);
+      return decl ? genericClassOfDecl(decl, lookup) : loadedGenericClass(cls);
+    },
+  };
+  // A type's outer type is a parameterization of the class that declares its class (asOuter), which the supertypes
+  // of the classes give; those written in the classes' headers wait until every header is resolved.
+  let headersResolved = false;
+  const outerPending: ClassType[] = [];
   const unitTypes = new Map(tops.map(c => [c.simpleName, c.name]));
 
   const isClass = (internal: string) => classes.has(internal) || hasKnownMethodOwnerPrefix(internal) || !!getKnownClassInfo(internal);
@@ -112,17 +186,21 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     }
     return undefined;
   };
-  /** The field `name` of `cls`, declared or inherited (JLS 8.3). */
+  /** The direct superclass of class `c`. */
+  const superclassOf = (c: string): string | undefined => classes.get(c)?.superClass ?? getKnownClassInfo(c)?.superClass;
+  const ofInterface = (c: string) => {
+    const decl = classes.get(c);
+    return decl ? decl.kind === "interface" || decl.kind === "annotation" : !!getKnownClassInfo(c)?.isInterface;
+  };
+  /** The field `name` that is a member of `cls`, declared or inherited (JLS 8.3, membersNamed); the compiler reports an ambiguous one. */
   const findField = (cls: string, name: string): FieldRef | undefined => {
-    let found: FieldRef | undefined;
-    inHierarchy(cls, c => {
+    const declared = (c: string) => {
       const decl = classes.get(c);
-      const f = decl?.fields.find(f => f.name === name);
-      if (decl ? !f : !getKnownClassInfo(c)?.fields[name]) return false;
-      found = { owner: c, name, ...(f ? { decl: f } : {}) };
-      return true;
-    });
-    return found;
+      const f = decl ? decl.fields.find(f => f.name === name) : getKnownClassInfo(c)?.fields[name];
+      return f && { owner: c, name, access: accessOf(f, ofInterface(c)), ...(decl ? { decl: f as FieldDecl } : {}) };
+    };
+    const found = membersNamed(cls, declared, supertypes, superclassOf)[0];
+    return found && { owner: found.owner, name, ...(found.decl ? { decl: found.decl } : {}) };
   };
   /** The static field `name` a static import brings in, a single-static-import before an on-demand one (JLS 7.5.3, 7.5.4). */
   const importedField = (name: string): FieldRef | undefined => {
@@ -135,40 +213,127 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     }
     return undefined;
   };
-  /** The member type `name` of `cls`, declared or inherited (JLS 8.5). */
+  /** The member type `name` of `cls`, declared or inherited (JLS 8.5, membersNamed); an error where it is ambiguous. */
   const memberType = (cls: string, name: string): string | undefined => {
-    let found: string | undefined;
-    inHierarchy(cls, c => {
-      const decl = classes.get(c);
-      const member = decl
-        ? decl.nestedClasses.find(n => !n.isLocal && n.simpleName === name)?.name
-        : isClass(`${c}$${name}`) ? `${c}$${name}` : undefined;
-      found = member;
-      return member !== undefined;
-    });
-    return found;
+    const declared = (c: string) => {
+      const member = declaredMemberType(c, name);
+      return member === undefined ? undefined : { owner: c, access: classAccess(member), member };
+    };
+    const found = membersNamed(cls, declared, supertypes, superclassOf);
+    if (found.length > 1) throw new Error(`reference to ${name} is ambiguous`);
+    return found[0]?.member;
+  };
+  /** The member type `name` that class `cls` declares (JLS 8.5): the one a canonical name names (JLS 6.7). */
+  const declaredMemberType = (cls: string, name: string): string | undefined => {
+    const decl = classes.get(cls);
+    if (decl) return decl.nestedClasses.find(n => !n.isLocal && n.simpleName === name)?.name;
+    return isClass(`${cls}$${name}`) ? `${cls}$${name}` : undefined;
+  };
+  /** The class whose body declares class `c`, if it is a member class (JLS 8.5). */
+  const outerOf = (c: string): string | undefined => {
+    const decl = classes.get(c);
+    if (decl) return decl.outer;
+    const i = c.lastIndexOf("$");
+    return i > c.lastIndexOf("/") && isClass(c.slice(0, i)) ? c.slice(0, i) : undefined;
+  };
+  /** The access class `c` is declared with (JLS 6.6.1), from 0 to 3; a member of an interface is public. */
+  const classAccess = (c: string): number => {
+    const decl = classes.get(c);
+    const outer = outerOf(c);
+    const inInterface = !!outer && ofInterface(outer);
+    if (!decl) return accessOf(getKnownClassInfo(c) ?? { isPublic: true }, inInterface);
+    return accessOf({ isPrivate: decl.access === "private", isProtected: decl.access === "protected", isPublic: decl.access === "public" }, inInterface);
+  };
+  const outermost = (c: string): string => {
+    for (let o = outerOf(c); o; o = outerOf(c)) c = o;
+    return c;
+  };
+  /**
+   * Why class `cls` is not accessible in the body of class `from` by its own
+   * access, as javac says it, or none where it is (JLS 6.6.1). A member class
+   * is accessible if, besides, the type it is named as a member of is, which
+   * need not be the class that declares it: a public member class of a class
+   * with package access is accessible as a member of a public subclass of
+   * that class. So a qualified name is checked a step at a time, each member
+   * as the member of the type before it (`memberAccess`), and a canonical name
+   * with each class that encloses it (`canonicalAccessError`).
+   */
+  const typeAccessError = (from: string, cls: string): string | undefined => {
+    const outer = outerOf(cls);
+    const name = cls.slice(Math.max(cls.lastIndexOf("/"), cls.lastIndexOf("$")) + 1);
+    const where = outer ? outer.slice(Math.max(outer.lastIndexOf("/"), outer.lastIndexOf("$")) + 1) : packageOf(cls).slice(0, -1).replace(/\//g, ".");
+    switch (classAccess(cls)) {
+      case 3:
+        return undefined;
+      case 0:
+        return outermost(from) === outermost(cls) ? undefined : `${name} has private access in ${where}`;
+      case 1:
+        return packageOf(from) === packageOf(cls) ? undefined : `${name} is not public in ${where}; cannot be accessed from outside package`;
+      default:
+        if (packageOf(from) === packageOf(cls)) return undefined;
+        for (let s: string | undefined = from; s; s = outerOf(s)) if (inHierarchy(s, c => c === outer)) return undefined;
+        return `${name} has protected access in ${where}`;
+    }
+  };
+  /** Why class `cls`, named by its canonical name, is not accessible in the body of class `from`: it or a class enclosing it is not. */
+  const canonicalAccessError = (from: string, cls: string): string | undefined => {
+    const outer = outerOf(cls);
+    return (outer && canonicalAccessError(from, outer)) || typeAccessError(from, cls);
+  };
+  /** The class whose body `scope` is in. */
+  const classIn = (scope: Scope | undefined): string => {
+    for (let s = scope; s; s = s.parent) if (s.cls) return s.cls.name;
+    return tops[0]?.name ?? "";
+  };
+  /** `cls`, unless `error` says why it is not accessible in `scope` (JLS 6.6). */
+  const accessible = (scope: Scope | undefined, cls: string, error: (from: string, cls: string) => string | undefined): string => {
+    const why = error(classIn(scope), cls);
+    if (why) throw new Error(why);
+    return cls;
+  };
+  /** The member type `name` of `cls`, which is accessible in `scope`, if it has one; an error where that is not (JLS 6.6.1). */
+  const memberAccess = (scope: Scope | undefined, cls: string, name: string): string | undefined => {
+    const member = memberType(cls, name);
+    return member && accessible(scope, member, typeAccessError);
   };
 
-  /** The class a simple type name names in `scope` (JLS 6.5.5.1). */
+  /**
+   * The class a simple type name names in `scope` (JLS 6.5.5.1); an error
+   * where it is not accessible there. A member type of a class the name is in
+   * the body of is checked as a member of that class, an imported class
+   * where its import is declared (JLS 7.5).
+   */
   const resolveSimple = (scope: Scope | undefined, name: string): string | undefined => {
     for (let s = scope; s; s = s.parent) {
-      const local = s.types?.get(name) ?? (s.cls && memberType(s.cls.name, name));
+      const local = s.types?.get(name) ?? (s.cls && memberAccess(scope, s.cls.name, name));
       if (local) return local;
     }
-    const unit = unitTypes.get(name) ?? tops[0]?.importMap.get(name);
+    const unit = unitTypes.get(name);
     if (unit) return unit;
+    // An import is accessible where it is declared, which is checked there.
+    const imported = tops[0]?.importMap.get(name);
+    if (imported) return imported;
+    // The classes of the unit's package are in scope, ahead of the classes imported on demand (JLS 6.4.1, 7.4.1).
+    const pkg = tops[0]?.packageName;
+    if (pkg && isClass(`${pkg}/${name}`)) return `${pkg}/${name}`;
     const imports = tops[0]?.packageImports ?? ["java/lang"];
     const matches = new Set<string>();
     for (const pkg of imports) {
-      // `import p.*` imports p's classes, `import T.*` T's member types.
-      const candidate = isClass(pkg) ? memberType(pkg, name) : `${pkg}/${name}`;
-      if (candidate && isClass(candidate)) matches.add(candidate);
+      // `import p.*` imports p's classes, `import T.*` the member types T declares, as javac takes it.
+      // Of the classes it names, only accessible ones are imported (JLS 7.5.2).
+      const candidate = isClass(pkg) ? declaredMemberType(pkg, name) : `${pkg}/${name}`;
+      if (candidate && isClass(candidate) && !canonicalAccessError(classIn(scope), candidate)) matches.add(candidate);
     }
     if (matches.size > 1) throw new Error(`Ambiguous class name '${name}': found in ${[...matches].join(" and ")}`);
     return matches.values().next().value;
   };
 
-  /** The class a qualified name `a.b.C` names (JLS 6.5.5.2): a type and its member types, or a package and a class in it. */
+  /**
+   * The class a qualified name `a.b.C` names (JLS 6.5.5.2): a type and its
+   * member types, or a package and a class in it; an error where one of them
+   * is not accessible in `scope`, each member type as a member of the type
+   * before it.
+   */
   const resolveQualified = (scope: Scope | undefined, name: string): string | undefined => {
     const segments = name.split(".");
     let cls = resolveSimple(scope, segments[0]);
@@ -176,13 +341,13 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (cls === undefined) {
       for (; i <= segments.length && cls === undefined; i++) {
         const candidate = segments.slice(0, i).join("/");
-        if (i > 1 && isClass(candidate)) cls = candidate;
+        if (i > 1 && isClass(candidate)) cls = accessible(scope, candidate, typeAccessError);
       }
       i--;
       if (cls === undefined) return undefined;
     }
     for (; i < segments.length; i++) {
-      const member = memberType(cls, segments[i]);
+      const member = memberAccess(scope, cls, segments[i]);
       if (!member) return undefined;
       cls = member;
     }
@@ -218,7 +383,6 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       resolvedParams.add(p);
     };
     for (const p of params ?? []) resolve(p);
-    for (const p of params ?? []) p.bounds = p.bounds.map(refreshTypeVars);
   };
   function resolveType<T extends Type>(scope: Scope | undefined, t: T): T;
   function resolveType(scope: Scope | undefined, t: Type): Type {
@@ -239,16 +403,69 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       const bounds = t.bounds.map(b => resolveClassType(scope, b));
       return { className: bounds[0].className, bounds };
     }
-    // A type variable's erasure is known once its bounds are resolved; a bound that names its own
-    // or a later type parameter (JLS 4.4) sees the erasure it had when parsed.
-    if (t.typeVar && resolvedParams.has(t.typeVar)) return typeVariable(t.typeVar);
+    if (t.typeVar) return typeVariable(t.typeVar);
     const className = resolveClassName(scope, t.className);
     if (className === "java/lang/String" && !t.typeArgs && !t.typeVar) return "String";
-    if (!t.typeArgs) return { ...t, className };
-    return { ...t, className, typeArgs: t.typeArgs.map(a => resolveTypeArg(scope, a)) };
+    const outer = outerTypeOf(scope, t.className, className, t.outer);
+    const typeArgs = t.typeArgs?.map(a => resolveTypeArg(scope, a));
+    if (outer) return typeArgs ? { className, typeArgs, outer } : { className, outer };
+    return typeArgs ? { className, typeArgs } : { className };
   }
+  /** The type of class `decl` in its own body: its type parameters as its type arguments, and its outer type likewise (JLS 8.1.2). */
+  const selfType = (decl: ClassDecl): ClassType => {
+    const outer = genericOuterOf(decl, lookup);
+    const typeArgs = decl.typeParams?.length ? decl.typeParams.map(typeVariable) : undefined;
+    if (!outer) return typeArgs ? { className: decl.name, typeArgs } : { className: decl.name };
+    return typeArgs ? { className: decl.name, typeArgs, outer: selfType(classes.get(outer)!) } : { className: decl.name, outer: selfType(classes.get(outer)!) };
+  };
+  /**
+   * The type inner member class `cls`, named `name` in `scope`, is a member
+   * of (`ClassType.outer`), seen as a parameterization of the class `cls` is
+   * declared in (asOuter): where `written`, the type `O<A>` of `O<A>.I`; for
+   * another qualified name the type its qualifier names, raw where that is
+   * generic (JLS 4.8); for a simple name the innermost class it is in the
+   * body of that has `cls` as a member, as its own body has that class (JLS
+   * 6.5.5.1, 8.1.3), which is an error from a static context, where no
+   * object of that class encloses the code (javac's `StaticError`). None for
+   * a class whose type has no outer type.
+   */
+  const outerTypeOf = (scope: Scope | undefined, name: string, cls: string, written?: ClassType): ClassType | undefined => {
+    const declaredIn = generics.genericClass(cls)?.outer;
+    if (!declaredIn) return undefined;
+    if (written) return asOuter(resolveClassType(scope, written), declaredIn);
+    const dot = name.lastIndexOf(".");
+    if (dot >= 0) return asOuter({ className: resolveClassName(scope, name.slice(0, dot)) }, declaredIn);
+    let fromStatic = false;
+    for (let s = scope; s; s = s.parent) {
+      if (s.cls && memberType(s.cls.name, name) === cls) {
+        const self = selfType(s.cls);
+        if (fromStatic && (self.typeArgs || self.outer)) {
+          throw new Error(`non-static class ${cls.replace(/^.*\//, "").replace(/\$/g, ".")} cannot be referenced from a static context`);
+        }
+        return asOuter(self, declaredIn);
+      }
+      fromStatic ||= !!s.isStatic || !!s.cls?.isStatic;
+    }
+    return { className: declaredIn };
+  };
+  /**
+   * `outer`, the type an inner class declared in class `declaredIn` is
+   * named as a member of, as the parameterization of `declaredIn` that it
+   * has as a supertype, raw where it is raw (javac's `asOuterSuper`), so
+   * that one type has one outer type, which identity and subtyping compare.
+   */
+  const asOuter = (outer: ClassType, declaredIn: string): ClassType => {
+    if (outer.className === declaredIn) return outer;
+    if (!headersResolved) {
+      // Seen through a class whose supertypes are not resolved yet: made the declaring class's when they are.
+      const pending: ClassType = { className: declaredIn, outer };
+      outerPending.push(pending);
+      return pending;
+    }
+    return asSuper(generics, outer, declaredIn) ?? { className: declaredIn };
+  };
   const resolveTypeArg = (scope: Scope | undefined, a: TypeArg): TypeArg =>
-    typeof a === "object" && "wildcard" in a ? (a.bound ? { ...a, bound: resolveType(scope, a.bound) } : a) : resolveType(scope, a);
+    typeof a === "object" && "wildcard" in a ? wildcardOf(a.wildcard, a.bound && resolveType(scope, a.bound)) : resolveType(scope, a);
   const resolveClassType = (scope: Scope | undefined, t: ClassType): ClassType => {
     const r: Type = resolveType(scope, t as Type);
     return r === "String" ? { className: "java/lang/String" } : r as ClassType;
@@ -258,13 +475,24 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   // and its members' types in its own body, where its member types and inherited ones are in scope.
 
   const enter = (decl: ClassDecl, outer: Scope | undefined): void => {
+    register(decl);
+    header(decl, outer);
+  };
+  const register = (decl: ClassDecl): void => {
     classes.set(decl.name, decl);
     order.push(decl);
+  };
+  /** Resolve the header of class `decl` in scope `outer`; `extended`, where it is given, is its direct superclass type, resolved. */
+  const header = (decl: ClassDecl, outer: Scope | undefined, extended?: ClassType): void => {
     const own: Scope = { parent: outer, cls: decl, typeParams: decl.typeParams };
     // A class's own type parameters are in scope in its header.
     resolveParams(own, decl.typeParams);
-    if (decl.superType) decl.superType = resolveClassType(outer, decl.superType);
-    decl.superClass = decl.superType?.className ?? resolveClassName(outer, decl.superClass);
+    if (extended) {
+      decl.superClass = extended.className;
+      if (extended.typeArgs?.length || extended.outer) decl.superType = extended;
+    }
+    if (decl.superType && !extended) decl.superType = resolveClassType(outer, decl.superType);
+    decl.superClass = decl.superType?.className ?? (extended ? decl.superClass : resolveClassName(outer, decl.superClass));
     // The direct superclass of an enum E is Enum<E> (JLS 8.9).
     if (decl.kind === "enum") decl.superType = { className: decl.superClass, typeArgs: [{ className: decl.name }] };
     if (decl.interfaceTypes) decl.interfaceTypes = decl.interfaceTypes.map(t => resolveClassType(outer, t));
@@ -282,18 +510,20 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
 
   /** The field initializers not bound yet, each bound by the first of binding its class's body and evaluating a constant that needs it. */
   const unboundInitializers = new Map<FieldDecl, () => void>();
-  prepare = f => {
+  const bindInitializer = (f: FieldDecl): void => {
     const bind = unboundInitializers.get(f);
     unboundInitializers.delete(f);
     bind?.();
   };
+  prepare = bindInitializer;
 
   const enterMembers = (decl: ClassDecl, outer: Scope | undefined, outerFrame: Frame | undefined): void => {
     const own: Scope = { parent: outer, cls: decl, typeParams: decl.typeParams };
-    for (const f of decl.fields) f.type = resolveType(own, f.type);
+    const statics: Scope = { parent: own, isStatic: true };
+    for (const f of decl.fields) f.type = resolveType(f.isStatic ? statics : own, f.type);
     for (const c of decl.recordComponents ?? []) c.type = resolveType(own, c.type);
     for (const m of decl.methods) {
-      const sig: Scope = { parent: own, typeParams: m.typeParams };
+      const sig: Scope = { parent: own, typeParams: m.typeParams, isStatic: m.isStatic };
       resolveParams(sig, m.typeParams);
       m.returnType = resolveType(sig, m.returnType);
       for (const p of m.params) p.type = resolveType(sig, p.type);
@@ -303,7 +533,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (decl.kind === "record") lowerRecord(decl);
     for (const f of decl.fields) {
       const init = f.initializer;
-      if (init) unboundInitializers.set(f, () => expr(init, own, { cls: decl, parent: outerFrame }));
+      if (init) unboundInitializers.set(f, () => expr(init, f.isStatic ? statics : own, { cls: decl, parent: outerFrame }));
     }
     for (const nested of decl.nestedClasses) if (!nested.isLocal) enterMembers(nested, own, undefined);
   };
@@ -313,9 +543,10 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   const bodies = (decl: ClassDecl, outer: Scope | undefined, outerFrame: Frame | undefined): void => {
     const own: Scope = { parent: outer, cls: decl, typeParams: decl.typeParams };
     const frame = (): Frame => ({ cls: decl, parent: outerFrame });
+    const statics: Scope = { parent: own, isStatic: true };
     for (const init of decl.initializers) {
-      if ("body" in init) block(init.body, own, frame());
-      else prepare!(init);
+      if ("body" in init) block(init.body, init.isStatic ? statics : own, frame());
+      else bindInitializer(init);
     }
     for (const m of decl.methods) method(m, own, frame());
     for (const nested of decl.nestedClasses) if (!nested.isLocal) bodies(nested, own, undefined);
@@ -342,7 +573,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   };
 
   const method = (m: MethodDecl, classScope: Scope, frame: Frame): void => {
-    const scope: Scope = { parent: classScope, typeParams: m.typeParams };
+    const scope: Scope = { parent: classScope, typeParams: m.typeParams, isStatic: m.isStatic };
     frame.early = m.name === "<init>" && m.body.some(s => s.kind === "exprStmt" && s.expr.kind === "ctorCall");
     for (const p of m.params) param(p, scope, frame);
     block(m.body, scope, frame);
@@ -407,13 +638,13 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         fieldOf.set(e, field);
         return;
       }
-      const member = memberType(owner, e.field);
+      const member = memberAccess(scope, owner, e.field);
       if (member) typeNameOf.set(e, member);
       return;
     }
     // A package name: `java.util` in `java.util.List`.
     const path = packagePath(e);
-    if (path && isClass(path)) typeNameOf.set(e, path);
+    if (path && isClass(path)) typeNameOf.set(e, accessible(scope, path, typeAccessError));
   };
 
   const packagePath = (e: Expr): string | undefined => {
@@ -458,7 +689,12 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       case "this": case "super":
         if (e.qualifier) e.qualifier = resolveClassName(scope, e.qualifier);
         return NONE;
-      case "typeRef": e.type = resolveType(scope, e.type); return NONE;
+      case "typeRef": {
+        e.type = resolveType(scope, e.type);
+        // A class type names its class, as a qualifier of its static members.
+        if (typeof e.type === "object" && "className" in e.type && !e.type.typeVar) typeNameOf.set(e, e.type.className);
+        return NONE;
+      }
       case "classLit": e.type = resolveType(scope, e.type); return NONE;
       case "instanceof": {
         expr(e.expr, scope, frame);
@@ -504,24 +740,36 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       case "ctorCall": exprs([e.outer, ...e.args], scope, frame); return NONE;
       case "newExpr": {
         exprs([e.outer], scope, frame);
-        // `outer.new C()` names a member class of the outer object's type, which the compiler resolves.
-        if (!e.outer) e.className = resolveClassName(scope, e.className);
+        if (e.outer) qualified(e, scope, frame);
+        else {
+          const name = e.className;
+          e.className = resolveClassName(scope, name);
+          const outer = outerTypeOf(scope, name, e.className);
+          if (outer) createdOuterOf.set(e, outer);
+        }
         if (e.typeArgs) e.typeArgs = e.typeArgs.map(a => resolveTypeArg(scope, a));
-        const created: ClassType = { className: e.className, ...e.typeArgs ? { typeArgs: e.typeArgs } : {} };
+        const outer = createdOuterOf.get(e);
+        const created: ClassType = { className: e.className, ...e.typeArgs ? { typeArgs: e.typeArgs } : {}, ...outer ? { outer } : {} };
         written(scope, created);
         exprs(e.args, scope, frame);
-        if (e.body) {
+        if (e.body && !e.outer) {
           // An anonymous class's direct supertype is the type the expression creates (JLS 15.9.5).
-          if (!e.outer) e.body.superClass = e.className;
-          if (!e.outer && e.typeArgs?.length) e.body.superType = created;
+          e.body.superClass = e.className;
+          if (e.typeArgs?.length || outer) e.body.superType = created;
           localClass(e.body, scope, frame);
         }
         return NONE;
       }
       case "cast": e.type = resolveType(scope, e.type); expr(e.expr, scope, frame); return NONE;
       case "arrayAccess": exprs([e.array, e.index], scope, frame); return NONE;
-      case "newArray": e.type = resolveType(scope, e.type); exprs(e.dims, scope, frame); return NONE;
-      case "arrayInit": e.type = resolveType(scope, e.type); exprs(e.elements, scope, frame); return NONE;
+      case "newArray":
+      case "arrayInit": {
+        e.type = resolveType(scope, e.type);
+        // The component type is reifiable once its names are resolved (JLS 15.10.1): `? extends Object` is `?`.
+        if (!isReifiable((e.type as ArrayType).array)) throw new Error("Generic array creation");
+        exprs(e.kind === "newArray" ? e.dims : e.elements, scope, frame);
+        return NONE;
+      }
       case "switchExpr": expr(e.selector, scope, frame); cases(e.cases, scope, frame); return NONE;
       case "lambda": {
         const inner: Frame = { cls: frame.cls, lambda: e, parent: frame };
@@ -567,11 +815,66 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   };
 
   const localClass = (decl: ClassDecl, scope: Scope, frame: Frame): void => {
-    // A class declared in a constructor's prologue has no enclosing instance of the class being constructed (JLS 8.1.3, 15.9.2).
-    for (let f: Frame | undefined = frame; f && f.cls === frame.cls; f = f.parent) if (f.early) decl.isStatic = true;
+    inPrologue(decl, frame);
     enter(decl, scope);
     enterMembers(decl, scope, frame);
     bodies(decl, scope, frame);
+  };
+
+  /** A class declared in a constructor's prologue has no enclosing instance of the class being constructed (JLS 8.1.3, 15.9.2). */
+  const inPrologue = (decl: ClassDecl, frame: Frame): void => {
+    for (let f: Frame | undefined = frame; f && f.cls === frame.cls; f = f.parent) if (f.early) decl.isStatic = true;
+  };
+
+  /**
+   * `o.new C(...)`, whose class C is a member class of the type of `o` (JLS
+   * 15.9.1), and the body of an anonymous class that extends it, whose names
+   * mean what the members of C make them mean (JLS 6.4.1, 15.9.5): both wait
+   * until `o` is typed (QualifiedCreation). The body is bound then in the
+   * scope it is in, as it is here, and is a class of the unit from here on.
+   */
+  const qualified = (e: Expr & { kind: "newExpr" }, scope: Scope, frame: Frame): void => {
+    const body = e.body;
+    const at = snapshot(scope);
+    if (body) {
+      inPrologue(body, frame);
+      qualifiedBodies.add(body);
+      register(body);
+      unboundBodies.set(body, frame.cls);
+    }
+    qualifiedCreations.set(e, {
+      memberClass: owner => {
+        const cls = memberAccess(at, owner, e.className);
+        if (!cls) throw new Error(`Cannot find symbol: class ${e.className}`);
+        if (!isInner(cls)) throw new Error(`Qualified new of static class ${cls.split("/").join(".")}`);
+        return cls;
+      },
+      bindBody: created => {
+        const anon = body!;
+        if (!unboundBodies.delete(anon)) {
+          // Typed again, as an inference types a lambda body again for each type it tries, the body extends the class it was bound with.
+          if (created.className !== anon.superClass) throw new Error(`the anonymous class ${anon.name} is typed as a subclass of both ${anon.superClass} and ${created.className}`);
+          return;
+        }
+        header(anon, at, created);
+        enterMembers(anon, at, frame);
+        bodies(anon, at, frame);
+      },
+    });
+  };
+
+  /** Whether class `cls` is an inner member class, which has an enclosing instance (JLS 8.1.3). */
+  const isInner = (cls: string): boolean => {
+    const decl = classes.get(cls);
+    return decl ? !decl.isStatic : !!getKnownClassInfo(cls)?.outer;
+  };
+
+  /** `scope` as it is now: the declarations later in its blocks are not in it (JLS 6.3). */
+  const snapshot = (scope: Scope | undefined): Scope | undefined => scope && {
+    ...scope,
+    parent: snapshot(scope.parent),
+    ...scope.vars ? { vars: new Map(scope.vars) } : {},
+    ...scope.types ? { types: new Map(scope.types) } : {},
   };
 
   const block = (ss: Stmt[], scope: Scope, frame: Frame): void => stmts(ss, { parent: scope }, frame);
@@ -696,7 +999,30 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     decl.permittedSubclasses = order.filter(d => d.superClass === decl.name || d.interfaces?.includes(decl.name)).map(d => d.name);
     if (decl.permittedSubclasses.length === 0) throw new Error(`Sealed class ${decl.simpleName} must have subclasses`);
   }
+  headersResolved = true;
+  for (const pending of outerPending) {
+    const seen = asSuper(generics, pending.outer!, pending.className) ?? { className: pending.className };
+    delete pending.outer;
+    Object.assign(pending, seen);
+  }
   for (const top of tops) enterMembers(top, undefined, undefined);
+  // An import names a type by its canonical name (JLS 6.7, 7.5): a member type by the class that declares it,
+  // not by a subclass that inherits it. The type must be accessible, with each class enclosing it.
+  // A type this compiler does not know is left to where it is used.
+  const unit = tops[0];
+  const importedTypes = unit ? [...unit.importMap.values(), ...unit.staticImports.map(i => i.owner), ...unit.packageImports] : [];
+  for (const cls of importedTypes) {
+    if (isClass(cls)) {
+      const error = canonicalAccessError(unit!.name, cls);
+      if (error) throw new Error(error);
+      continue;
+    }
+    const [top, ...members] = cls.split("$");
+    if (members.length === 0) continue;
+    let inherited: string | undefined = isClass(top) ? top : undefined;
+    for (const m of members) inherited = inherited && memberType(inherited, m);
+    if (inherited) throw new Error(`import requires canonical name for ${inherited.replace(/[/$]/g, ".")}`);
+  }
   try {
     for (const top of tops) bodies(top, undefined, undefined);
   } finally {

@@ -1828,10 +1828,12 @@ public class JvmInterfaceDefault implements Describable {
     // Find the class that contains "public static String run()"
     // Falls back to the last public class in source.
     function extractRunClassName(source) {
+      // A package declaration puts the classes in the package (JLS 7.4.1): the binary name has it.
+      const pkg = source.match(/^\s*package\s+([\w.]+)\s*;/m)?.[1].replace(/\./g, "/").concat("/") ?? "";
       const runMatch = source.match(/public\s+class\s+(\w+)[^}]*public\s+static\s+String\s+run\s*\(\s*\)/s);
-      if (runMatch) return runMatch[1];
+      if (runMatch) return pkg + runMatch[1];
       const all = [...source.matchAll(/public\s+class\s+(\w+)/g)];
-      if (all.length > 0) return all[all.length - 1][1];
+      if (all.length > 0) return pkg + all[all.length - 1][1];
       // Compact source file (JEP 463): record/enum are allowed alongside void main() in compact source.
       // Only a standalone class/interface declaration (not record/enum) means it's an explicit class.
       // Only match no-arg void main() — void main(String[] args) is not supported in compact mode

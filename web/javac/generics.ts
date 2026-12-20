@@ -15,6 +15,8 @@ export interface GenericClass {
   typeParams: TypeParam[];
   superType?: ClassType;
   interfaces: ClassType[];
+  /** Of an inner member class whose enclosing classes declare type parameters, the class that declares it, whose type parameters it may use (JLS 8.1.3). */
+  outer?: string;
 }
 
 /** Type parameters and generic parameter and return types of a method (JLS 8.4.4). */
@@ -32,14 +34,15 @@ export interface GenericEnv {
   resolve(className: string): string;
   /** Generic shape of a class, or undefined when the class is unknown. */
   genericClass(className: string): GenericClass | undefined;
-  /** `sub` is a subtype of `sup`, compared by erasure. */
-  isSubtype(sup: Type, sub: Type): boolean;
 }
 
 /** Type arguments for type variables, which are told apart by the type parameters that declare them. */
 export type Bindings = Map<TypeParam, TypeArg>;
 
 const OBJECT: ClassType = { className: "java/lang/Object" };
+
+/** The classes and interfaces every array type is a subtype of (JLS 4.10.3). */
+export const ARRAY_SUPERTYPES = ["java/lang/Object", "java/lang/Cloneable", "java/io/Serializable"];
 
 const WRAPPERS: Record<string, string> = {
   int: "java/lang/Integer", long: "java/lang/Long", short: "java/lang/Short", byte: "java/lang/Byte",
@@ -48,6 +51,19 @@ const WRAPPERS: Record<string, string> = {
 
 export function isWildcard(a: TypeArg): a is Wildcard {
   return typeof a === "object" && "wildcard" in a;
+}
+
+const UNBOUNDED: Wildcard = { wildcard: "any" };
+
+/**
+ * The wildcard `? kind bound`, as every wildcard is made: `? extends Object`
+ * is `?` (JLS 4.5.1), so that the two are one type to every relation.
+ */
+export function wildcardOf(kind: Wildcard["wildcard"], bound: Type | undefined): Wildcard {
+  if (kind === "any" || bound === undefined) return UNBOUNDED;
+  const c = kind === "extends" ? classTypeOf(bound) : undefined;
+  if (c?.className === "java/lang/Object" && !c.typeVar && !c.bounds) return UNBOUNDED;
+  return { wildcard: kind, bound };
 }
 
 /** The class type `t` denotes, treating the `"String"` shorthand as java/lang/String. */
@@ -82,13 +98,12 @@ export function eraseVars(t: Type, keep: (p: TypeParam) => boolean = () => false
   if (typeof t !== "object") return t;
   if ("array" in t) return { array: eraseVars(t.array, keep) };
   if (t.typeVar && !keep(t.typeVar)) return { className: t.className };
-  if (!t.typeArgs) return t;
-  return {
-    className: t.className,
-    typeArgs: t.typeArgs.map(a => isWildcard(a)
-      ? { wildcard: a.wildcard, ...(a.bound ? { bound: eraseVars(a.bound, keep) } : {}) }
-      : eraseVars(a, keep)),
-  };
+  const outer = t.outer && eraseVars(t.outer, keep) as ClassType;
+  if (!t.typeArgs) return outer ? { className: t.className, outer } : t;
+  const typeArgs = t.typeArgs.map(a => isWildcard(a)
+    ? wildcardOf(a.wildcard, a.bound && eraseVars(a.bound, keep))
+    : eraseVars(a, keep));
+  return outer ? { className: t.className, typeArgs, outer } : { className: t.className, typeArgs };
 }
 
 /** Replace type variables by their bindings; a variable bound to a wildcard reads as its upper bound. */
@@ -99,12 +114,16 @@ export function substitute(t: Type, bindings: Bindings): Type {
     const b = bindings.get(t.typeVar);
     return b === undefined ? t : upperBound(b);
   }
+  if (t.outer) {
+    const outer = substitute(t.outer, bindings) as ClassType;
+    return t.typeArgs ? { ...t, typeArgs: t.typeArgs.map(a => substituteArg(a, bindings)), outer } : { ...t, outer };
+  }
   if (!t.typeArgs) return t;
   return { ...t, typeArgs: t.typeArgs.map(a => substituteArg(a, bindings)) };
 }
 
 function substituteArg(a: TypeArg, bindings: Bindings): TypeArg {
-  if (isWildcard(a)) return a.bound ? { wildcard: a.wildcard, bound: substitute(a.bound, bindings) } : a;
+  if (isWildcard(a)) return a.bound ? wildcardOf(a.wildcard, substitute(a.bound, bindings)) : a;
   if (typeof a === "object" && "className" in a && a.typeVar) {
     const b = bindings.get(a.typeVar);
     if (b !== undefined) return b;
@@ -112,10 +131,16 @@ function substituteArg(a: TypeArg, bindings: Bindings): TypeArg {
   return substitute(a, bindings);
 }
 
-/** Bind the type parameters of `className` to the type arguments of `t`; a raw `t` binds them to their erasures. */
+/**
+ * Bind the type parameters of `className` to the type arguments of `t`; a
+ * raw `t` binds them to their erasures. Those of the classes an inner class
+ * is declared in are bound as `t.outer`, the type it is a member of, has
+ * them (JLS 4.5, 8.1.3), and stand for themselves where it has none.
+ */
 export function classBindings(env: GenericEnv, t: ClassType, className: string): Bindings {
-  const bindings: Bindings = new Map();
-  const params = env.genericClass(className)?.typeParams ?? [];
+  const g = env.genericClass(className);
+  const bindings = g?.outer && t.outer ? outerBindings(env, t, className) : new Map<TypeParam, TypeArg>();
+  const params = g?.typeParams ?? [];
   const args = t.typeArgs;
   params.forEach((p, i) => {
     const arg = args && args.length === params.length ? args[i] : undefined;
@@ -124,34 +149,90 @@ export function classBindings(env: GenericEnv, t: ClassType, className: string):
   return bindings;
 }
 
-/** The type variable a type parameter declares, bounded by its bound or by the intersection of its bounds (JLS 4.4, 4.9). */
-export function typeVariable(p: TypeParam): ClassType {
-  return { className: erasureOfParam(p).className, typeVar: p };
+/** The bindings of the type parameters of the classes inner class `className` is declared in, as `t.outer` has them (JLS 4.5, 8.1.3); none where it has no outer type. */
+export function outerBindings(env: GenericEnv, t: ClassType, className: string): Bindings {
+  const outer = env.genericClass(className)?.outer;
+  return outer && t.outer ? classBindings(env, asSuper(env, t.outer, outer) ?? { className: outer }, outer) : new Map();
+}
+
+// A class, not an object literal with a getter: all type variables then share one shape, which keeps reading
+// `className` as fast as a data property is.
+class TypeVariable implements ClassType {
+  constructor(readonly typeVar: TypeParam) {}
+  get className(): string { return erasedName(this.typeVar); }
 }
 
 /**
- * `t` with each type variable's erasure as its type parameter's bounds now
- * give it: a type variable made while the bounds of its section were read
- * has the erasure they had then.
+ * The type variable a type parameter declares, bounded by its bound or by the
+ * intersection of its bounds (JLS 4.4, 4.9). Its class name is its erasure
+ * (JLS 4.6), read from the bounds the parameter has when it is asked for:
+ * a type parameter gets its bounds after types that name it are made, those
+ * of its own section and the variables of a capture or of inference.
  */
-export function refreshTypeVars<T extends TypeArg>(t: T): T {
-  if (typeof t !== "object") return t;
-  if ("wildcard" in t) return (t.bound ? { ...t, bound: refreshTypeVars(t.bound) } : t) as T;
-  if ("array" in t) return { array: refreshTypeVars(t.array) } as T;
-  if (t.typeVar) return typeVariable(t.typeVar) as T;
-  return { ...t, ...t.typeArgs ? { typeArgs: t.typeArgs.map(refreshTypeVars) } : {}, ...t.bounds ? { bounds: t.bounds.map(refreshTypeVars) } : {} } as T;
+export function typeVariable(p: TypeParam): ClassType {
+  return new TypeVariable(p);
 }
 
-/** The bound of a type variable: its one bound, the intersection of its bounds, or Object (JLS 4.4). */
-export function boundOf(p: TypeParam): ClassType {
-  const bounds = p.bounds.map(classTypeOf).filter((b): b is ClassType => b !== undefined);
-  return bounds.length > 1 ? { className: bounds[0].className, bounds } : bounds[0] ?? OBJECT;
+/**
+ * The upper bound of a type variable: its one bound, the intersection of its
+ * bounds, or Object (JLS 4.4). A capture variable's may be an array type
+ * (JLS 5.1.10); a declared type variable's is not (JLS 4.4).
+ */
+export function boundOf(p: TypeParam): Type {
+  if (p.bounds.length === 0) return OBJECT;
+  if (p.bounds.length === 1) return p.bounds[0] === "String" ? { className: "java/lang/String" } : p.bounds[0];
+  const bounds = p.bounds.map(b => classTypeOf(b)!);
+  return { className: bounds[0].className, bounds };
 }
 
-/** The class and interface types whose members `t` has: itself, an intersection's types, or a type variable's bound's (JLS 4.4, 4.9). */
+/**
+ * The upper bound of capture variable `t`, through capture variables bound
+ * by one, and any other type itself (javac's `Types.cvarUpperBound`). A
+ * capture variable, as `synthetic` marks it, stands for some type below it.
+ */
+export function cvarUpperBound(t: Type): Type {
+  for (let v = classTypeOf(t)?.typeVar; v?.synthetic; v = classTypeOf(t)?.typeVar) t = boundOf(v);
+  return t;
+}
+
+/**
+ * The types that are not type variables or intersections which `t` is a
+ * subtype of through its bounds (JLS 4.10.2): an intersection's types, a
+ * type variable's bound's, each in turn taken apart; a class type itself.
+ * Capture conversion may give a type variable an array type as bound
+ * (JLS 5.1.10), which stays an array type here. Every supertype of a type
+ * variable or intersection, and so every relation between it and another
+ * type, goes through these; see `memberTypes` for its members.
+ */
+export function boundTypes(t: ClassType): Type[] {
+  if (t.typeVar) {
+    const bound = boundOf(t.typeVar);
+    const c = classTypeOf(bound);
+    return c ? boundTypes(c) : [bound];
+  }
+  return t.bounds ? t.bounds.flatMap(boundTypes) : [t];
+}
+
+/**
+ * The class and interface types whose members `t` has (JLS 4.4, 4.9): its
+ * bound types, an array type standing as Object, whose members an array
+ * has besides `length` and `clone` (JLS 10.7). Only for looking members up:
+ * an array bound's supertypes are not Object's alone.
+ */
 export function memberTypes(t: ClassType): ClassType[] {
-  if (t.typeVar) return memberTypes(boundOf(t.typeVar));
-  return t.bounds ?? [t];
+  return boundTypes(t).map(b => classTypeOf(b) ?? OBJECT);
+}
+
+/**
+ * The array type that `t` is or, as a type variable or intersection, is a
+ * subtype of through its bounds (JLS 4.10.2, 10.7): the array type whose
+ * component and members a value of type `t` has.
+ */
+export function arrayView(t: Type): { array: Type } | undefined {
+  if (typeof t !== "object") return undefined;
+  if ("array" in t) return t;
+  for (const b of boundTypes(t)) if (typeof b === "object" && "array" in b) return b;
+  return undefined;
 }
 
 /** Whether `a` and `b` are the same type or type argument, type arguments included (JLS 4.3.4, 4.9). */
@@ -172,20 +253,68 @@ export function identicalTypes(a: TypeArg, b: TypeArg): boolean {
   }
   const aArgs = a.typeArgs ?? [];
   const bArgs = b.typeArgs ?? [];
-  return a.className === b.className && aArgs.length === bArgs.length && aArgs.every((x, i) => identicalTypes(x, bArgs[i]));
+  return a.className === b.className && aArgs.length === bArgs.length && aArgs.every((x, i) => identicalTypes(x, bArgs[i]))
+    && sameOuter(a, b, identicalTypes);
 }
 
-/** The erasure of a type (JLS 4.6). */
+/**
+ * Whether two types of one class have the same outer type (JLS 4.5, 8.1.3)
+ * as `same` compares them. A type without one, as erasure and a class
+ * file's descriptor make it, has a raw outer type (JLS 4.8).
+ */
+export function sameOuter(a: ClassType, b: ClassType, same: (x: ClassType, y: ClassType) => boolean): boolean {
+  if (a.outer && b.outer) return same(a.outer, b.outer);
+  const one = a.outer ?? b.outer;
+  return !one || !isParameterized(one);
+}
+
+/**
+ * Whether class type `t` is parameterized: it or its outer type has type
+ * arguments (JLS 4.5). A type of a generic class, or of an inner class of
+ * one, that is not is raw (JLS 4.8), as javac's `allparams` tells.
+ */
+export function isParameterized(t: ClassType): boolean {
+  return !!t.typeArgs?.length || !!t.outer && isParameterized(t.outer);
+}
+
+/** A type that is fully available at run time (JLS 4.7), as an array creation needs for its component (JLS 15.10.1). */
+export function isReifiable(t: Type): boolean {
+  if (typeof t !== "object") return true;
+  if ("array" in t) return isReifiable(t.array);
+  if (t.typeVar || t.bounds) return false;
+  return (!t.typeArgs || (t.typeArgs.length > 0 && t.typeArgs.every(a => isWildcard(a) && a.wildcard === "any")))
+    && (!t.outer || isReifiable(t.outer));
+}
+
+/** The erasure of a type (JLS 4.6): a type variable's is its bound's, which `className` holds unless it is an array type. */
 export function erasure(t: Type): Type {
   if (typeof t !== "object") return t;
+  if ("typeVar" in t && t.typeVar) {
+    const array = arrayView(t);
+    if (array) return erasure(array);
+  }
   return "array" in t ? { array: erasure(t.array) } : { className: t.className };
 }
 
 /** The erasure of a type parameter: the erasure of its leftmost bound (JLS 4.6). */
-export function erasureOfParam(p: TypeParam, seen = new Set<TypeParam>()): ClassType {
-  const bound = p.bounds[0] ? classTypeOf(p.bounds[0]) : undefined;
-  if (bound?.typeVar && !seen.has(bound.typeVar)) return erasureOfParam(bound.typeVar, seen.add(p));
-  return { className: bound?.className ?? "java/lang/Object" };
+export function erasureOfParam(p: TypeParam): ClassType {
+  return { className: erasedName(p) };
+}
+
+/**
+ * The class name of erasureOfParam(p): a bound that is a type variable gives
+ * the erasure of its own leftmost bound. A cycle, which bind rejects, gives
+ * Object. Allocates only for a chain of type variables.
+ */
+function erasedName(p: TypeParam): string {
+  let seen: Set<TypeParam> | undefined;
+  for (let v = p; ;) {
+    const bound = v.bounds[0] ? classTypeOf(v.bounds[0]) : undefined;
+    if (!bound?.typeVar) return bound?.className ?? "java/lang/Object";
+    if (bound.typeVar === p || seen?.has(bound.typeVar)) return "java/lang/Object";
+    (seen ??= new Set()).add(v);
+    v = bound.typeVar;
+  }
 }
 
 /**
@@ -194,10 +323,11 @@ export function erasureOfParam(p: TypeParam, seen = new Set<TypeParam>()): Class
  * supertypes. Undefined when `target` is not a supertype of `t`.
  */
 export function asSuper(env: GenericEnv, t: ClassType, target: string, seen = new Set<string>()): ClassType | undefined {
-  // An intersection type and a type variable have the supertypes of each of their types (JLS 4.10.2).
+  // An intersection type and a type variable have the supertypes of each of their types (JLS 4.10.2), an array type those of JLS 4.10.3.
   if (t.typeVar || t.bounds) {
-    for (const b of memberTypes(t)) {
-      const found = asSuper(env, b, target, seen);
+    for (const b of boundTypes(t)) {
+      const c = classTypeOf(b);
+      const found = c ? asSuper(env, c, target, seen) : ARRAY_SUPERTYPES.includes(env.resolve(target)) ? { className: env.resolve(target) } : undefined;
       if (found) return found;
     }
     return undefined;
@@ -208,7 +338,8 @@ export function asSuper(env: GenericEnv, t: ClassType, target: string, seen = ne
   seen.add(cls);
   const g = env.genericClass(cls);
   if (!g) return undefined;
-  const raw = g.typeParams.length > 0 && (!t.typeArgs || t.typeArgs.length !== g.typeParams.length);
+  // A raw type's supertypes are erased (JLS 4.8): that of an inner class of a generic class too, named through a raw type.
+  const raw = g.typeParams.length > 0 ? !t.typeArgs || t.typeArgs.length !== g.typeParams.length : !!g.outer && !!t.outer && !isParameterized(t.outer);
   const bindings: Bindings = raw ? new Map() : classBindings(env, t, cls);
   for (const sup of [g.superType, ...g.interfaces]) {
     if (!sup) continue;
@@ -219,68 +350,16 @@ export function asSuper(env: GenericEnv, t: ClassType, target: string, seen = ne
   return undefined;
 }
 
-/**
- * Infer bindings for the type variables in `vars` so that `arg` is compatible
- * with `param` (JLS 18.2.2, simplified). A variable bound twice keeps the more
- * general of the two types, or Object when neither is a subtype of the other,
- * so that a cast the compiler inserts for it can never fail on a value that
- * javac's inference would have allowed. Primitives are boxed; parameterized
- * types are matched argument by argument through `asSuper`. A `? super`
- * argument gives only a lower bound, which this inference does not use.
- */
-export function unify(env: GenericEnv, param: Type, arg: Type, vars: Set<TypeParam>, out: Bindings): void {
-  const p = typeof param === "object" && "className" in param ? param : undefined;
-  if (p?.typeVar && vars.has(p.typeVar)) {
-    bind(env, out, p.typeVar, boxed(arg));
-    return;
-  }
-  if (typeof param === "object" && "array" in param) {
-    if (typeof arg === "object" && "array" in arg && typeof arg.array === "object") unify(env, param.array, arg.array, vars, out);
-    return;
-  }
-  const pc = classTypeOf(param);
-  const ac = classTypeOf(arg);
-  if (!pc?.typeArgs?.length || !ac) return;
-  const view = asSuper(env, ac, pc.className);
-  if (!view?.typeArgs || view.typeArgs.length !== pc.typeArgs.length) return;
-  pc.typeArgs.forEach((pa, i) => {
-    const va = view.typeArgs![i];
-    if (isWildcard(pa) && pa.wildcard !== "extends") return;
-    const pt = isWildcard(pa) ? pa.bound : pa;
-    const vt = isWildcard(va) ? (va.wildcard === "extends" ? va.bound : undefined) : va;
-    if (pt && vt) unify(env, pt, vt, vars, out);
-  });
-}
-
-function bind(env: GenericEnv, out: Bindings, p: TypeParam, t: Type): void {
-  const prev = out.get(p);
-  out.set(p, prev === undefined ? t : leastGeneral(env, upperBound(prev), t));
-}
-
-/**
- * A type both `a` and `b` belong to: the one that is a supertype of the
- * other, without type arguments the other does not share, else Object.
- */
-function leastGeneral(env: GenericEnv, a: Type, b: Type): Type {
-  if (identicalTypes(a, b)) return a;
-  for (const [sup, sub] of [[a, b], [b, a]]) {
-    if (!env.isSubtype(sup, sub)) continue;
-    const supClass = classTypeOf(sup);
-    if (!supClass?.typeArgs) return sup;
-    const subClass = classTypeOf(sub);
-    const view = subClass && asSuper(env, subClass, supClass.className);
-    return view && identicalTypes(view, supClass) ? sup : { className: supClass.className };
-  }
-  return OBJECT;
-}
-
 // ----------------------------------------------------------------------------
 // Signature attributes (JVMS 4.7.9.1)
 // ----------------------------------------------------------------------------
 
-/** Parse a class signature. */
-export function parseClassSignature(signature: string): GenericClass {
-  const r = new SignatureReader(signature, new Map());
+/**
+ * Parse a class signature; `outerVars` are the type parameters of the classes
+ * an inner class is in, by name, which its own shadow (JLS 6.3, 6.4.1).
+ */
+export function parseClassSignature(signature: string, outerVars: Map<string, TypeParam>): GenericClass {
+  const r = new SignatureReader(signature, new Map(outerVars));
   const typeParams = r.typeParams();
   const superType = r.referenceType() as ClassType;
   const interfaces: ClassType[] = [];
@@ -322,6 +401,9 @@ const BASE_TYPES: Record<string, Type> = {
 class SignatureReader {
   private pos = 0;
 
+  /** Reading a section of type parameters for their names only, whose bounds' variables are not looked up. */
+  private naming = false;
+
   constructor(private readonly s: string, private readonly vars: Map<string, TypeParam>) {}
 
   done(): boolean { return this.pos >= this.s.length || this.s[this.pos] === "^"; }
@@ -337,12 +419,14 @@ class SignatureReader {
   typeParams(): TypeParam[] {
     if (this.peek() !== "<") return [];
     const start = this.pos;
+    // The names first, as a bound may mention a parameter declared after it.
+    this.naming = true;
     const names = this.section().map(p => p.name);
+    this.naming = false;
     this.pos = start;
     const params = names.map(name => ({ name, bounds: [] }));
     for (const p of params) this.vars.set(p.name, p);
     this.section(params);
-    for (const p of params) p.bounds = p.bounds.map(refreshTypeVars);
     return params;
   }
 
@@ -385,20 +469,25 @@ class SignatureReader {
       const end = this.s.indexOf(";", this.pos);
       const name = this.s.slice(this.pos + 1, end);
       this.pos = end + 1;
+      // A variable no class or method around declares is not one of this signature's: it does not parse.
       const param = this.vars.get(name);
+      if (!param && !this.naming) throw new Error(`type variable ${name} is not in scope`);
       return typeVariable(param ?? { name, bounds: [] });
     }
     this.expect("L");
     let name = "";
     let typeArgs: TypeArg[] | undefined;
+    // `LO<TK;>.I;` is the member class I of O<K> (JVMS 4.7.9.1, JLS 4.5): from a segment with type arguments on, each
+    // segment is the outer type of the rest, as the parser keeps it.
+    let outer: ClassType | undefined;
     for (;;) {
       const start = this.pos;
       while (!"<;.".includes(this.s[this.pos])) this.pos++;
       name += this.s.slice(start, this.pos);
       if (this.peek() === "<") typeArgs = this.typeArgs();
       if (this.peek() === ".") {
-        // Inner class of a parameterized outer class: the outer arguments are dropped.
         this.pos++;
+        if (typeArgs || outer) outer = typeArgs ? (outer ? { className: name, typeArgs, outer } : { className: name, typeArgs }) : { className: name, outer: outer! };
         name += "$";
         typeArgs = undefined;
         continue;
@@ -406,7 +495,8 @@ class SignatureReader {
       this.expect(";");
       break;
     }
-    if (name === "java/lang/String" && !typeArgs) return "String";
+    if (name === "java/lang/String" && !typeArgs && !outer) return "String";
+    if (outer) return typeArgs ? { className: name, typeArgs, outer } : { className: name, outer };
     return typeArgs ? { className: name, typeArgs } : { className: name };
   }
 
@@ -417,10 +507,10 @@ class SignatureReader {
       const c = this.peek();
       if (c === "*") {
         this.pos++;
-        out.push({ wildcard: "any" });
+        out.push(wildcardOf("any", undefined));
       } else if (c === "+" || c === "-") {
         this.pos++;
-        out.push({ wildcard: c === "+" ? "extends" : "super", bound: this.referenceType() });
+        out.push(wildcardOf(c === "+" ? "extends" : "super", this.referenceType()));
       } else {
         out.push(this.referenceType());
       }

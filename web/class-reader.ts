@@ -12,6 +12,7 @@ import type { KnownClassInfo, MethodSig } from "./javac/method-registry.js";
 
 export interface ClassMeta {
   name: string;           // "java/util/ArrayList"
+  /** The class's access flags; for a member class, those its InnerClasses entry gives (JVMS 4.7.6). */
   accessFlags: number;
   superClass: string;
   interfaces: string[];
@@ -21,6 +22,8 @@ export interface ClassMeta {
   signature?: string;
   /** PermittedSubclasses attribute (JVMS 4.7.31): the class is sealed. */
   permittedSubclasses?: string[];
+  /** For an inner member class, the class whose object encloses its objects, as its InnerClasses entry gives it (JVMS 4.7.6). */
+  outer?: string;
 }
 
 export interface FieldMeta {
@@ -119,9 +122,9 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     interfaces.push(resolveClass(u16()));
   }
 
-  /** Read an attribute table, keeping the Signature, ConstantValue and Exceptions attributes. */
-  function readAttributes(): { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[] } {
-    const attrs: { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[] } = {};
+  /** Read an attribute table, keeping the Signature, ConstantValue, Exceptions, PermittedSubclasses and InnerClasses attributes. */
+  function readAttributes(): { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[]; memberFlags?: number; outer?: string } {
+    const attrs: { signature?: string; constant?: number | bigint | string; exceptions?: string[]; permitted?: string[]; memberFlags?: number; outer?: string } = {};
     const attrCount = u16();
     for (let a = 0; a < attrCount; a++) {
       const attrName = cp[u16()];
@@ -135,6 +138,17 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
         attrs.exceptions = Array.from({ length: u16() }, () => resolveClass(u16()));
       } else if (attrName === "PermittedSubclasses") {
         attrs.permitted = Array.from({ length: u16() }, () => resolveClass(u16()));
+      } else if (attrName === "InnerClasses") {
+        // The entry for this class, if it is a member class, has the access it is declared with.
+        for (let n = u16(); n > 0; n--) {
+          const [inner, outer] = [u16(), u16()];
+          u16();
+          const flags = u16();
+          if (outer !== 0 && resolveClass(inner) === thisClassName) {
+            attrs.memberFlags = flags;
+            if (!(flags & 0x0008)) attrs.outer = resolveClass(outer);
+          }
+        }
       } else skip(len);
     }
     return attrs;
@@ -164,16 +178,17 @@ export function parseClassMeta(data: Uint8Array): ClassMeta {
     const { signature: mSignature, exceptions } = readAttributes();
     methods.push({ name: mName, descriptor: mDesc, accessFlags: mFlags, ...(mSignature ? { signature: mSignature } : {}), ...(exceptions?.length ? { exceptions } : {}) });
   }
-  const { signature: classSignature, permitted } = readAttributes();
+  const { signature: classSignature, permitted, memberFlags, outer: outerClass } = readAttributes();
 
   return {
     name: thisClassName,
-    accessFlags,
+    accessFlags: memberFlags ?? accessFlags,
     superClass: superClassName,
     interfaces,
     fields,
     methods,
     ...(classSignature ? { signature: classSignature } : {}),
+    ...(outerClass ? { outer: outerClass } : {}),
     ...(permitted ? { permittedSubclasses: permitted } : {}),
   };
 }
@@ -281,6 +296,9 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
       fields[f.name] = {
         descriptor: f.descriptor,
         isStatic: (f.accessFlags & 0x0008) !== 0,
+        ...(f.accessFlags & 0x0001 ? { isPublic: true } : {}),
+        ...(f.accessFlags & 0x0002 ? { isPrivate: true } : {}),
+        ...(f.accessFlags & 0x0004 ? { isProtected: true } : {}),
         ...(f.accessFlags & 0x0010 ? { isFinal: true } : {}),
         ...(f.signature ? { signature: f.signature } : {}),
         ...(f.constant !== undefined ? { constant: f.constant } : {}),
@@ -289,6 +307,9 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
     }
     result[cls.name] = {
       isInterface: (cls.accessFlags & 0x0200) !== 0,
+      ...(cls.accessFlags & 0x0001 ? { isPublic: true } : {}),
+      ...(cls.accessFlags & 0x0002 ? { isPrivate: true } : {}),
+      ...(cls.accessFlags & 0x0004 ? { isProtected: true } : {}),
       ...(cls.accessFlags & 0x0010 ? { isFinal: true } : {}),
       ...(cls.accessFlags & 0x0400 ? { isAbstract: true } : {}),
       ...(cls.superClass ? { superClass: cls.superClass } : {}),
@@ -296,6 +317,7 @@ export function buildClassInfo(classes: ClassMeta[]): Record<string, KnownClassI
       fields,
       ...(cls.signature ? { signature: cls.signature } : {}),
       ...(cls.permittedSubclasses ? { permittedSubclasses: cls.permittedSubclasses } : {}),
+      ...(cls.outer ? { outer: cls.outer } : {}),
     };
   }
   return result;

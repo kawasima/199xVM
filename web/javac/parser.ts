@@ -204,7 +204,11 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     resolvingTypeVars = false;
     try {
       attempt(() => {
-        for (const p of section(name => ({ name, bounds: [] }))) scope.set(p.name, { name: p.name, bounds: [] });
+        // Each name is in scope once it is read, so that a bound that does not parse fails where it is in the second pass.
+        section(name => {
+          scope.set(name, { name, bounds: [] });
+          return { name, bounds: [] };
+        });
         throw new Error();
       });
     } finally {
@@ -324,13 +328,18 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   function parseClassType(): ClassType {
     let name = ident();
     let typeArgs = parseTypeArgs();
+    // `O<A>.I` is the member class I of O<A> (JLS 4.5), and `O<A>.M.I` the member class I of O<A>.M: from a segment
+    // with type arguments on, each segment is the type the rest is a member of.
+    let outer: ClassType | undefined;
     while (at(TokenKind.Dot) && peek(1).kind === TokenKind.Ident) {
       advance();
+      if (typeArgs || outer) outer = typeArgs ? (outer ? { className: name, typeArgs, outer } : { className: name, typeArgs }) : { className: name, outer: outer! };
       name += "." + ident();
-      typeArgs = parseTypeArgs() ?? typeArgs;
+      typeArgs = parseTypeArgs();
     }
     const param = name.includes(".") || typeArgs ? undefined : lookupTypeVar(name);
     if (param) return typeVariable(param);
+    if (outer) return typeArgs ? { className: name, typeArgs, outer } : { className: name, outer };
     return typeArgs ? { className: name, typeArgs } : { className: name };
   }
   function intersection(types: Type[]): ClassType {
@@ -370,13 +379,6 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     if (dims > 255) fail("An array type has more than 255 dimensions", tok);
     return { array: component };
   }
-  /** A type that is fully available at run time (JLS 4.7), as an array creation needs for its component (JLS 15.10.1). */
-  function isReifiable(t: Type): boolean {
-    if (typeof t !== "object") return true;
-    if ("array" in t) return isReifiable(t.array);
-    if (t.typeVar) return false;
-    return !t.typeArgs || (t.typeArgs.length > 0 && t.typeArgs.every(a => typeof a === "object" && "wildcard" in a && a.wildcard === "any"));
-  }
   /** A type followed by a name, as a declaration starts with; none when the tokens are not one. */
   function typeBeforeName(): Type | undefined {
     return attempt(() => {
@@ -390,12 +392,13 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   const importMap = new Map<string, string>();
   const packageImports: string[] = ["java/lang"];
   const staticImports: StaticImport[] = [];
-  while (at(TokenKind.KwImport) || at(TokenKind.KwPackage)) {
-    if (match(TokenKind.KwPackage)) {
-      parseQualifiedName();
-      expect(TokenKind.Semi);
-      continue;
-    }
+  // The package declaration puts the classes of the compilation unit in that package (JLS 7.4.1).
+  let packageName = "";
+  if (match(TokenKind.KwPackage)) {
+    packageName = parseQualifiedName().replace(/\./g, "/");
+    expect(TokenKind.Semi);
+  }
+  while (at(TokenKind.KwImport)) {
     advance();
     const isStatic = match(TokenKind.KwStatic);
     const base = parseQualifiedName();
@@ -413,7 +416,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     expect(TokenKind.Semi);
   }
 
-  const unit = { importMap, packageImports, staticImports };
+  const unit = { packageName, importMap, packageImports, staticImports };
   /** Binary names taken, for numbering local and anonymous classes (JLS 13.1). */
   const takenNames = new Set<string>();
   const anonymousCount = new Map<string, number>();
@@ -434,6 +437,8 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
 
   // A compact source file (JEP 512) declares the members of an implicit class.
   if (!at(TokenKind.EOF) && isCompactSource()) {
+    // A compact compilation unit is in the unnamed package (JLS 7.3).
+    if (packageName) fail("A compact source file cannot have a package declaration");
     const name = implicitClassName ?? "Main";
     const decl = newClassDecl(name, name, "class", { isStatic: true, isFinal: true, isImplicit: true });
     parseClassBodyMembers(decl, TokenKind.EOF);
@@ -534,7 +539,7 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
         throw new Error("'volatile' and 'transient' are not allowed on class or interface declarations");
       }
       const simpleName = ident();
-      const name = !outer ? simpleName : local ? localClassName(outer.decl.name, simpleName) : `${outer.decl.name}$${simpleName}`;
+      const name = !outer ? (packageName ? `${packageName}/${simpleName}` : simpleName) : local ? localClassName(outer.decl.name, simpleName) : `${outer.decl.name}$${simpleName}`;
       // A member or local interface, enum or record is static (JLS 8.1.3, 8.9, 8.10, 9.1.1); so is a member of an interface.
       const implicitlyStatic = kind !== "class" || outer?.decl.kind === "interface" || outer?.decl.kind === "annotation";
       // Static: without an enclosing instance (JLS 8.1.3, 15.9.2).
@@ -839,7 +844,6 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
   function parseArrayInitializer(arrayType: Type): Expr {
     const open = expect(TokenKind.LBrace);
     if (typeof arrayType !== "object" || !("array" in arrayType)) fail("Array initializer for non-array type", open);
-    if (!isReifiable(arrayType.array)) fail("Generic array creation", open);
     const elements: Expr[] = [];
     while (!at(TokenKind.RBrace) && !(elements.length === 0 && match(TokenKind.Comma))) {
       elements.push(at(TokenKind.LBrace) ? parseArrayInitializer(arrayType.array) : parseExpr());
@@ -863,7 +867,6 @@ export function parseAll(tokens: Token[], implicitClassName?: string): ClassDecl
     if (typeof type !== "object" || !("array" in type)) fail("Expected [", newTok);
     if (dims.length === 0) return parseArrayInitializer(type);
     if (at(TokenKind.LBrace)) fail("An array creation with dimension expressions has no initializer");
-    if (!isReifiable(type.array)) fail("Generic array creation", newTok);
     return { kind: "newArray", type, dims: dims as NonEmptyArray<Expr> };
   }
 
