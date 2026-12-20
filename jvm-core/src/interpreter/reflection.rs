@@ -1,17 +1,49 @@
 
+use std::rc::Rc;
+
 use crate::class_file::{Attribute, ConstantPool, InnerClassEntry};
 use crate::heap::{JObject, JRef, JValue, NativePayload};
 
 use super::class_identity::ClassId;
 use super::Vm;
 
-/// A field, method or constructor of a class, read from its class file.
+/// A field, method, constructor or record component of a class, read from its class file.
 pub(super) struct DeclaredMember {
     pub name: String,
     pub descriptor: String,
     pub access_flags: u16,
     /// The classes its `Exceptions` attribute names.
     pub exceptions: Vec<String>,
+    /// Its `Signature` attribute (JVMS 4.7.9), which reflection reads its generic types from.
+    pub signature: Option<String>,
+}
+
+impl DeclaredMember {
+    fn new(cp: &ConstantPool, name_index: u16, descriptor_index: u16, access_flags: u16, attributes: &[Attribute]) -> Self {
+        DeclaredMember {
+            name: cp.utf8(name_index).to_owned(),
+            descriptor: cp.utf8(descriptor_index).to_owned(),
+            access_flags,
+            exceptions: attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::Exceptions { exception_index_table } => Some(
+                        exception_index_table.iter().map(|&i| cp.class_name(i).to_owned()).collect(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            signature: signature_of(cp, attributes),
+        }
+    }
+}
+
+/// The value of the `Signature` attribute among `attributes` (JVMS 4.7.9), if there is one.
+pub(super) fn signature_of(cp: &ConstantPool, attributes: &[Attribute]) -> Option<String> {
+    attributes.iter().find_map(|a| match a {
+        Attribute::Signature { signature_index } => Some(cp.utf8(*signature_index).to_owned()),
+        _ => None,
+    })
 }
 
 impl Vm {
@@ -72,25 +104,70 @@ impl Vm {
             return Vec::new();
         };
         let cp = &class.constant_pool;
-        let member = |name_index, descriptor_index, access_flags, attributes: &[Attribute]| DeclaredMember {
-            name: cp.utf8(name_index).to_owned(),
-            descriptor: cp.utf8(descriptor_index).to_owned(),
-            access_flags,
-            exceptions: attributes
-                .iter()
-                .find_map(|a| match a {
-                    Attribute::Exceptions { exception_index_table } => Some(
-                        exception_index_table.iter().map(|&i| cp.class_name(i).to_owned()).collect(),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-        };
         if methods {
-            class.methods.iter().map(|m| member(m.name_index, m.descriptor_index, m.access_flags, &m.attributes)).collect()
+            class.methods.iter().map(|m| DeclaredMember::new(cp, m.name_index, m.descriptor_index, m.access_flags, &m.attributes)).collect()
         } else {
-            class.fields.iter().map(|f| member(f.name_index, f.descriptor_index, f.access_flags, &f.attributes)).collect()
+            class.fields.iter().map(|f| DeclaredMember::new(cp, f.name_index, f.descriptor_index, f.access_flags, &f.attributes)).collect()
         }
+    }
+
+    /// The components of record class `class_id` in the order of its
+    /// `Record` attribute (JVMS 4.7.30); `None` when it is not a record class.
+    pub(super) fn declared_record_components(&mut self, class_id: ClassId) -> Option<Vec<DeclaredMember>> {
+        let class = self.resolve_class_by_id(class_id)?;
+        let cp = &class.constant_pool;
+        class.attributes.iter().find_map(|attr| match attr {
+            Attribute::Record { components } => Some(
+                components.iter().map(|c| DeclaredMember::new(cp, c.name_index, c.descriptor_index, 0, &c.attributes)).collect(),
+            ),
+            _ => None,
+        })
+    }
+
+    /// The attributes of the method or constructor that the reflected
+    /// executable `executable` (a Method or Constructor object) represents,
+    /// with the class that declares it and its constant pool.
+    pub(super) fn executable_attributes(&mut self, executable: &JRef) -> Option<(ClassId, Vec<Attribute>, ConstantPool)> {
+        let owner = self.member_owner(executable)?;
+        let name = if executable.borrow().class_name == "java/lang/reflect/Method" {
+            Self::member_string(executable, "name")
+        } else {
+            "<init>".to_owned()
+        };
+        let descriptor = Self::member_string(executable, "__descriptor");
+        let class = self.resolve_class_by_id(owner)?;
+        let cp = &class.constant_pool;
+        let method = class.methods.iter().find(|m| cp.utf8(m.name_index) == name && cp.utf8(m.descriptor_index) == descriptor)?;
+        Some((owner, method.attributes.clone(), cp.clone()))
+    }
+
+    /// The parameters of the reflected executable `executable` that its
+    /// `MethodParameters` attribute gives (JVMS 4.7.24), as
+    /// `Executable.getParameters0` returns them: null when it has none.
+    pub(super) fn executable_parameters(&mut self, executable: &JRef) -> Result<Option<JRef>, String> {
+        let Some((_, attributes, cp)) = self.executable_attributes(executable) else {
+            return Ok(None);
+        };
+        let Some(entries) = attributes.iter().find_map(|a| match a {
+            Attribute::MethodParameters(entries) => Some(entries),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let mut parameters = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            let name = (entry.name_index != 0).then(|| self.intern_string(cp.utf8(entry.name_index).to_owned()));
+            let parameter = JObject::new("java/lang/reflect/Parameter");
+            {
+                let mut p = parameter.borrow_mut();
+                p.fields.insert("name".to_owned(), JValue::Ref(name));
+                p.fields.insert("modifiers".to_owned(), JValue::Int(i32::from(entry.access_flags)));
+                p.fields.insert("executable".to_owned(), JValue::Ref(Some(Rc::clone(executable))));
+                p.fields.insert("index".to_owned(), JValue::Int(index as i32));
+            }
+            parameters.push(parameter);
+        }
+        self.reflect_array("java/lang/reflect/Parameter", parameters).map(Some)
     }
 
     /// A `Class[]` of the field descriptors `descriptors`, each resolved
@@ -109,12 +186,21 @@ impl Vm {
         self.class_array(owner, &descriptors)
     }
 
-    fn new_reflect_object(&mut self, class_name: &str, owner: ClassId, fields: Vec<(&str, JValue)>) -> JRef {
+    /// A reflected member of `owner`, as HotSpot makes one: the fields its
+    /// constructor would set, the descriptor it has besides, and the
+    /// signature, from which its Java code reads its generic types.
+    fn new_reflect_object(&mut self, class_name: &str, owner: ClassId, member: &DeclaredMember, fields: Vec<(&str, JValue)>) -> JRef {
         let owner_mirror = self.mirror(owner);
+        let descriptor = self.intern_string(member.descriptor.clone());
+        let signature = member.signature.clone().map(|s| self.intern_string(s));
         let obj = JObject::new(class_name);
         {
             let mut o = obj.borrow_mut();
             o.fields.insert("clazz".to_owned(), JValue::Ref(Some(owner_mirror)));
+            o.fields.insert("__descriptor".to_owned(), JValue::Ref(Some(descriptor)));
+            if signature.is_some() {
+                o.fields.insert("signature".to_owned(), JValue::Ref(signature));
+            }
             for (name, value) in fields {
                 o.fields.insert(name.to_owned(), value);
             }
@@ -126,11 +212,10 @@ impl Vm {
         let field_type = self.resolve_descriptor_class(owner, &member.descriptor)?;
         let fields = vec![
             ("name", JValue::Ref(Some(self.intern_string(member.name.clone())))),
-            ("__descriptor", JValue::Ref(Some(self.intern_string(member.descriptor.clone())))),
             ("type", JValue::Ref(Some(self.mirror(field_type)))),
             ("modifiers", JValue::Int(i32::from(member.access_flags))),
         ];
-        Ok(self.new_reflect_object("java/lang/reflect/Field", owner, fields))
+        Ok(self.new_reflect_object("java/lang/reflect/Field", owner, member, fields))
     }
 
     pub(super) fn build_reflect_method(&mut self, owner: ClassId, member: &DeclaredMember) -> Result<JRef, String> {
@@ -140,13 +225,12 @@ impl Vm {
         let ex_array = self.exception_array(owner, &member.exceptions)?;
         let fields = vec![
             ("name", JValue::Ref(Some(self.intern_string(member.name.clone())))),
-            ("__descriptor", JValue::Ref(Some(self.intern_string(member.descriptor.clone())))),
             ("returnType", JValue::Ref(Some(self.mirror(return_class)))),
             ("parameterTypes", JValue::Ref(Some(param_array))),
             ("exceptionTypes", JValue::Ref(Some(ex_array))),
             ("modifiers", JValue::Int(i32::from(member.access_flags))),
         ];
-        Ok(self.new_reflect_object("java/lang/reflect/Method", owner, fields))
+        Ok(self.new_reflect_object("java/lang/reflect/Method", owner, member, fields))
     }
 
     pub(super) fn build_reflect_constructor(&mut self, owner: ClassId, member: &DeclaredMember) -> Result<JRef, String> {
@@ -154,22 +238,32 @@ impl Vm {
         let param_array = self.class_array(owner, &params)?;
         let ex_array = self.exception_array(owner, &member.exceptions)?;
         let fields = vec![
-            ("__descriptor", JValue::Ref(Some(self.intern_string(member.descriptor.clone())))),
             ("parameterTypes", JValue::Ref(Some(param_array))),
             ("exceptionTypes", JValue::Ref(Some(ex_array))),
             ("modifiers", JValue::Int(i32::from(member.access_flags))),
         ];
-        Ok(self.new_reflect_object("java/lang/reflect/Constructor", owner, fields))
+        Ok(self.new_reflect_object("java/lang/reflect/Constructor", owner, member, fields))
     }
 
-    pub(super) fn build_reflect_record_component(&mut self, owner: ClassId, name: &str, desc: &str) -> Result<JRef, String> {
-        let component_type = self.resolve_descriptor_class(owner, desc)?;
+    /// A RecordComponent for `component` of record class `owner`, with the
+    /// Method of its accessor, which a record class declares (JLS 8.10.3).
+    pub(super) fn build_reflect_record_component(&mut self, owner: ClassId, component: &DeclaredMember) -> Result<JRef, String> {
+        let component_type = self.resolve_descriptor_class(owner, &component.descriptor)?;
+        let accessor_descriptor = format!("(){}", component.descriptor);
+        let accessor = match self
+            .declared_members(owner, true)
+            .iter()
+            .find(|m| m.name == component.name && m.descriptor == accessor_descriptor)
+        {
+            Some(m) => Some(self.build_reflect_method(owner, m)?),
+            None => None,
+        };
         let fields = vec![
-            ("name", JValue::Ref(Some(self.intern_string(name.to_owned())))),
-            ("__descriptor", JValue::Ref(Some(self.intern_string(desc.to_owned())))),
+            ("name", JValue::Ref(Some(self.intern_string(component.name.clone())))),
             ("type", JValue::Ref(Some(self.mirror(component_type)))),
+            ("accessor", JValue::Ref(accessor)),
         ];
-        Ok(self.new_reflect_object("java/lang/reflect/RecordComponent", owner, fields))
+        Ok(self.new_reflect_object("java/lang/reflect/RecordComponent", owner, component, fields))
     }
 
     /// An array of class `element_class[]` holding `elements`.

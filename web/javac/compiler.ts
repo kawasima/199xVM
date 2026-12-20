@@ -6088,8 +6088,11 @@ function anonymousConstructor(ctx: CompileContext): MethodDecl {
   const outer = qualifier && syntheticSym(ctx, "$q", { className: qualifier });
   if (outer) anonymousQualifiers.set(ctx.decl, outer);
   const syms = target.params.map((type, i) => syntheticSym(ctx, `$p${i}`, type));
-  const params = syms.map((sym): ParamDecl => {
-    const p = { name: sym.name, type: sym.type! };
+  // What it passes on is what it is to the superclass constructor: of an enum constant's body, the name and ordinal.
+  const passedOn = anonymousSuperConstructors.get(ctx.decl)?.decl?.params;
+  const params = syms.map((sym, i): ParamDecl => {
+    const origin = passedOn?.[i]?.origin;
+    const p = { name: sym.name, type: sym.type!, ...origin ? { origin } : {} };
     symOf.set(p, sym);
     return p;
   });
@@ -6237,6 +6240,23 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
   // compiler adds, synthetic, has none, as javac writes none for it.
   const isInterface = (cls: string) => isInterfaceType(ctx, cls);
   const signature = (sig: string, erased: string) => sig === erased ? [] : [attribute(cp, "Signature", u2(cp.addUtf8(sig)))];
+  // The MethodParameters attribute (JVMS 4.7.24), as javac writes it: of a method that has a parameter not declared,
+  // which reflection tells from the declared ones by its flags, and with the names of a record's canonical
+  // constructor. Its parameters are those of the descriptor: an enclosing instance, mandated, and the variables
+  // captured, synthetic, are in it too (see constructorExtras).
+  const methodParameters = (m: MethodDecl, { outer, qualifier, captures }: ReturnType<typeof constructorExtras>) => {
+    const ACC_FINAL = 0x0010, ACC_SYNTHETIC = 0x1000, ACC_MANDATED = 0x8000;
+    const parameters = [
+      ...outer ? [{ flags: ACC_FINAL | ACC_MANDATED }] : [],
+      ...qualifier ? [{ flags: 0 }] : [],
+      ...m.params.map(p => ({ name: p.name, flags: (p.isFinal ? ACC_FINAL : 0) | (p.origin === "synthetic" ? ACC_SYNTHETIC : p.origin === "mandated" ? ACC_MANDATED : 0) })),
+      ...captures.map(() => ({ flags: ACC_FINAL | ACC_SYNTHETIC })),
+    ];
+    // Captured variables alone do not make one, as javac writes none for them.
+    if (!m.isCanonical && !outer && !m.params.some(p => p.origin)) return [];
+    return [attribute(cp, "MethodParameters", [parameters.length, ...parameters.flatMap(p =>
+      [...u2(m.isCanonical && "name" in p ? cp.addUtf8(p.name) : 0), ...u2(p.flags)])])];
+  };
   const fields: number[][] = [];
   const field = (flags: number, name: string, type: Type, attributes: number[][] = []) => {
     unique("field", name, typeToDescriptor(type));
@@ -6286,10 +6306,11 @@ function generateClassFile(decl: ClassDecl, unit: UnitClasses): () => Uint8Array
       // The signature has the parameters a method declares. As javac takes a constructor's erasure, it has the
       // parameters the compiler adds but the enclosing instance: an enum constructor or the constructor of a class
       // that captures variables has a Signature attribute for the parameters it declares alone.
-      const declared = { typeParams: m.typeParams ?? [], params: m.params.filter(p => !p.isSynthetic).map(p => p.type), returnType: m.returnType };
+      const declared = { typeParams: m.typeParams ?? [], params: m.params.filter(p => p.origin !== "synthetic").map(p => p.type), returnType: m.returnType };
       const erased = m.name === "<init>" ? methodTypeDescriptor([...m.params.map(p => p.type), ...extras.captures.map(symType)], "void") : descriptor;
       attributes.push(...signature(writeMethodSignature({ ...declared, ...m.throwsTypes ? { throwsTypes: m.throwsTypes } : {} }, isInterface), erased));
     }
+    attributes.push(...methodParameters(m, m.name === "<init>" ? extras : { captures: [] }));
     method(flags, m.name, descriptor, attributes);
     queue.push(...generatedMethods.splice(0).map(g => (ctx.allMethods.push(g), g)));
   }

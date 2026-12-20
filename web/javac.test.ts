@@ -6763,6 +6763,56 @@ public class Box<T> {
 public class T { public static String run() { Box<String> b = new Box<>("a"); String s = b.map(x -> x + "b").get(); Box<String>.Ref r = b.new Ref(); return s + r.peek().length(); } }`;
     assert.equal(await runWithLibrary([box], user, "T"), "ab1");
   });
+  test("reflection reads the generic types of the Signature and MethodParameters attributes, as on HotSpot", async () => {
+    // What HotSpot prints for the class javac 25 compiles; VerifyClasses runs it on HotSpot too.
+    const source = `import java.lang.reflect.*;
+import java.util.*;
+import java.util.function.*;
+import java.io.Serializable;
+public class Refl {
+  static class Box<T extends Comparable<T>> implements Supplier<List<T>> {
+    List<String> names; Map<String, ? extends Number> m; T[] arr; T one;
+    Box(List<T> init) {}
+    public List<T> get() { return null; }
+    <R extends Runnable & Serializable> R both(R r, List<? super T> l) throws IllegalStateException { return r; }
+    <X extends Exception> void boom() throws X {}
+    class In { T t; In(T t) {} }
+  }
+  record Pair<L, R>(L left, List<R> rights) {}
+  enum E { A; E() {} }
+  public static String run() throws Exception {
+    StringBuilder sb = new StringBuilder();
+    Class<?> b = Box.class;
+    sb.append(Arrays.toString(b.getTypeParameters())).append('|');
+    sb.append(Arrays.toString(b.getTypeParameters()[0].getBounds())).append('|');
+    sb.append(b.getGenericSuperclass()).append('|');
+    sb.append(Arrays.toString(b.getGenericInterfaces())).append('|');
+    for (String f : new String[] {"names", "m", "arr", "one"}) sb.append(b.getDeclaredField(f).getGenericType()).append('|');
+    sb.append(b.getDeclaredField("names").toGenericString()).append('|');
+    Method both = null, boom = null, get = null;
+    for (Method x : b.getDeclaredMethods()) { if (x.getName().equals("both")) both = x; if (x.getName().equals("boom")) boom = x; if (x.getName().equals("get") && !x.isBridge()) get = x; }
+    sb.append(both.toGenericString()).append('|').append(both.toString()).append('|');
+    sb.append(boom.toGenericString()).append('|');
+    sb.append(get.getGenericReturnType()).append('|');
+    Constructor<?> c = b.getDeclaredConstructors()[0];
+    sb.append(c.toGenericString()).append('|').append(Arrays.toString(c.getGenericParameterTypes())).append('|');
+    sb.append(Box.In.class.getDeclaredField("t").getGenericType()).append('|');
+    Constructor<?> in = Box.In.class.getDeclaredConstructors()[0];
+    sb.append(Arrays.toString(in.getGenericParameterTypes())).append(' ').append(in.getParameters()[1].getParameterizedType()).append(' ').append(in.getParameters()[0].isImplicit()).append('|');
+    for (RecordComponent rc : Pair.class.getRecordComponents()) sb.append(rc.getGenericType()).append(' ').append(rc.getAccessor().getName()).append('|');
+    sb.append(Arrays.toString(E.class.getDeclaredConstructors()[0].getGenericParameterTypes())).append('|');
+    sb.append(Arrays.toString(E.class.getDeclaredConstructors()[0].getParameters())).append('|');
+    TypeVariable<?> tv = (TypeVariable<?>) b.getDeclaredField("one").getGenericType();
+    sb.append(tv.getGenericDeclaration() == b).append('|');
+    sb.append(both.equals(both) + "," + both.equals(get)).append('|');
+    ParameterizedType pt = (ParameterizedType) b.getDeclaredField("names").getGenericType();
+    sb.append(pt.getRawType() == List.class).append(pt.getActualTypeArguments()[0] == String.class);
+    return sb.toString();
+  }
+}`;
+    const expected = "[T]|[java.lang.Comparable<T>]|class java.lang.Object|[java.util.function.Supplier<java.util.List<T>>]|java.util.List<java.lang.String>|java.util.Map<java.lang.String, ? extends java.lang.Number>|T[]|T|java.util.List<java.lang.String> Refl$Box.names|<R extends java.lang.Runnable & java.io.Serializable> R Refl$Box.both(R,java.util.List<? super T>) throws java.lang.IllegalStateException|java.lang.Runnable Refl$Box.both(java.lang.Runnable,java.util.List) throws java.lang.IllegalStateException|<X extends java.lang.Exception> void Refl$Box.boom() throws X|java.util.List<T>|Refl$Box(java.util.List<T>)|[java.util.List<T>]|T|[T] T true|L left|java.util.List<R> rights|[]|[ java.lang.String arg0,  int arg1]|true|true,false|truetrue";
+    assert.equal(await runSnippet(source, "Refl"), expected);
+  });
 });
 
 describe("Class files", () => {

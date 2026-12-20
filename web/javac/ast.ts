@@ -150,6 +150,8 @@ export interface MethodDecl {
   /** The types of the throws clause, which may be type variables (JLS 8.4.6). */
   throwsTypes?: ClassType[];
   isCompactConstructor?: boolean;
+  /** The canonical constructor of a record class (JLS 8.10.4), declared or not. */
+  isCanonical?: boolean;
   typeParams?: TypeParam[];
 }
 
@@ -157,8 +159,14 @@ export interface ParamDecl {
   name: string;
   type: Type;
   isFinal?: boolean;
-  /** Added by the compiler, not declared: the name and ordinal an enum constructor takes (JLS 8.9.2). */
-  isSynthetic?: boolean;
+  /**
+   * A parameter not declared in the source (JLS 13.1): a mandated one, the
+   * language declares implicitly, such as the parameters of a compact
+   * constructor (JLS 8.10.4.2) or the name of an enum's valueOf (JLS 8.9.3);
+   * or a synthetic one, the compiler adds, such as the name and ordinal an
+   * enum constructor takes.
+   */
+  origin?: "mandated" | "synthetic";
 }
 
 /** A pattern (JLS 14.30.1). A type pattern without a type is `var`; without a name it is the type of a plain `instanceof`. */

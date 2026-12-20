@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 1996, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
  *
  * This code is free software; you can redistribute it and/or modify it
@@ -26,102 +26,546 @@
 package java.lang.reflect;
 
 import java.lang.annotation.Annotation;
+import java.util.Arrays;
+import java.util.Objects;
+import java.util.StringJoiner;
+import java.util.stream.Collectors;
 
-public abstract class Executable extends AccessibleObject implements Member, GenericDeclaration {
+import sun.reflect.generics.repository.ConstructorRepository;
+
+/**
+ * A shared superclass for the common functionality of {@link Method}
+ * and {@link Constructor}.
+ *
+ * @sealedGraph
+ * @since 1.8
+ */
+public abstract sealed class Executable extends AccessibleObject
+    implements Member, GenericDeclaration permits Constructor, Method {
+    /*
+     * Only grant package-visibility to the constructor.
+     */
+    @SuppressWarnings("deprecation")
     Executable() {}
 
-    abstract byte[] getAnnotationBytes();
-
+    /**
+     * Does the Executable have generic information.
+     */
     abstract boolean hasGenericInformation();
 
-    abstract String getGenericSignature();
+    abstract ConstructorRepository getGenericInfo();
 
-    abstract AnnotatedType getAnnotatedReturnType0(Type returnType);
+    boolean equalParamTypes(Class<?>[] params1, Class<?>[] params2) {
+        /* Avoid unnecessary cloning */
+        if (params1.length == params2.length) {
+            for (int i = 0; i < params1.length; i++) {
+                if (params1[i] != params2[i])
+                    return false;
+            }
+            return true;
+        }
+        return false;
+    }
 
+    void printModifiersIfNonzero(StringBuilder sb, int mask, boolean isDefault) {
+        int mod = getModifiers() & mask;
+
+        if (mod != 0 && !isDefault) {
+            sb.append(Modifier.toString(mod)).append(' ');
+        } else {
+            int access_mod = mod & Modifier.ACCESS_MODIFIERS;
+            if (access_mod != 0)
+                sb.append(Modifier.toString(access_mod)).append(' ');
+            if (isDefault)
+                sb.append("default ");
+            mod = (mod & ~Modifier.ACCESS_MODIFIERS);
+            if (mod != 0)
+                sb.append(Modifier.toString(mod)).append(' ');
+        }
+    }
+
+    String sharedToString(int modifierMask,
+                          boolean isDefault,
+                          Class<?>[] parameterTypes,
+                          Class<?>[] exceptionTypes) {
+        try {
+            StringBuilder sb = new StringBuilder();
+
+            printModifiersIfNonzero(sb, modifierMask, isDefault);
+            specificToStringHeader(sb);
+            sb.append(Arrays.stream(parameterTypes)
+                      .map(Type::getTypeName)
+                      .collect(Collectors.joining(",", "(", ")")));
+            if (exceptionTypes.length > 0) {
+                sb.append(Arrays.stream(exceptionTypes)
+                          .map(Type::getTypeName)
+                          .collect(Collectors.joining(",", " throws ", "")));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "<" + e + ">";
+        }
+    }
+
+    /**
+     * Generate toString header information specific to a method or
+     * constructor.
+     */
     abstract void specificToStringHeader(StringBuilder sb);
 
+    static String typeVarBounds(TypeVariable<?> typeVar) {
+        Type[] bounds = typeVar.getBounds();
+        if (bounds.length == 1 && bounds[0].equals(Object.class)) {
+            return typeVar.getName();
+        } else {
+            return typeVar.getName() + " extends " +
+                Arrays.stream(bounds)
+                .map(Type::getTypeName)
+                .collect(Collectors.joining(" & "));
+        }
+    }
+
+    String sharedToGenericString(int modifierMask, boolean isDefault) {
+        try {
+            StringBuilder sb = new StringBuilder();
+
+            printModifiersIfNonzero(sb, modifierMask, isDefault);
+
+            TypeVariable<?>[] typeparms = getTypeParameters();
+            if (typeparms.length > 0) {
+                sb.append(Arrays.stream(typeparms)
+                          .map(Executable::typeVarBounds)
+                          .collect(Collectors.joining(",", "<", "> ")));
+            }
+
+            specificToGenericStringHeader(sb);
+
+            sb.append('(');
+            StringJoiner sj = new StringJoiner(",");
+            Type[] params = getGenericParameterTypes();
+            for (int j = 0; j < params.length; j++) {
+                String param = params[j].getTypeName();
+                if (isVarArgs() && (j == params.length - 1)) // replace T[] with T...
+                    param = param.replaceFirst("\\[\\]$", "...");
+                sj.add(param);
+            }
+            sb.append(sj.toString());
+            sb.append(')');
+
+            Type[] exceptionTypes = getGenericExceptionTypes();
+            if (exceptionTypes.length > 0) {
+                sb.append(Arrays.stream(exceptionTypes)
+                          .map(Type::getTypeName)
+                          .collect(Collectors.joining(",", " throws ", "")));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "<" + e + ">";
+        }
+    }
+
+    /**
+     * Generate toGenericString header information specific to a
+     * method or constructor.
+     */
     abstract void specificToGenericStringHeader(StringBuilder sb);
 
-    abstract Class<?>[] getSharedParameterTypes();
-
-    abstract Class<?>[] getSharedExceptionTypes();
-
-    @Override
+    /**
+     * Returns the {@code Class} object representing the class or interface
+     * that declares the executable represented by this object.
+     */
     public abstract Class<?> getDeclaringClass();
 
-    @Override
+    /**
+     * Returns the name of the executable represented by this object.
+     */
     public abstract String getName();
 
-    @Override
+    /**
+     * {@return the Java language {@linkplain Modifier modifiers} for
+     * the executable represented by this object}
+     * @see #accessFlags
+     */
     public abstract int getModifiers();
 
-    @Override
+    /**
+     * Returns an array of {@code TypeVariable} objects that represent the
+     * type variables declared by the generic declaration represented by this
+     * {@code GenericDeclaration} object, in declaration order.  Returns an
+     * array of length 0 if the underlying generic declaration declares no type
+     * variables.
+     *
+     * @return an array of {@code TypeVariable} objects that represent
+     *     the type variables declared by this generic declaration
+     * @throws GenericSignatureFormatError if the generic
+     *     signature of this generic declaration does not conform to
+     *     the format specified in
+     *     <cite>The Java Virtual Machine Specification</cite>
+     */
     public abstract TypeVariable<?>[] getTypeParameters();
 
+    // returns shared array of parameter types - must never give it out
+    // to the untrusted code...
+    abstract Class<?>[] getSharedParameterTypes();
+
+    // returns shared array of exception types - must never give it out
+    // to the untrusted code...
+    abstract Class<?>[] getSharedExceptionTypes();
+
+    /**
+     * Returns an array of {@code Class} objects that represent the formal
+     * parameter types, in declaration order, of the executable
+     * represented by this object.  Returns an array of length
+     * 0 if the underlying executable takes no parameters.
+     * Note that the constructors of some inner classes
+     * may have an {@linkplain java.compiler/javax.lang.model.util.Elements.Origin#MANDATED
+     * implicitly declared} parameter in addition to explicitly
+     * declared ones.
+     * Also note that compact constructors of a record class may have
+     * {@linkplain java.compiler/javax.lang.model.util.Elements.Origin#MANDATED
+     * implicitly declared} parameters.
+     *
+     * @return the parameter types for the executable this object
+     * represents
+     */
+    @SuppressWarnings("doclint:reference") // cross-module links
     public abstract Class<?>[] getParameterTypes();
 
-    public int getParameterCount() {
-        return getParameterTypes().length;
-    }
+    /**
+     * Returns the number of formal parameters (whether explicitly
+     * declared or implicitly declared or neither) for the executable
+     * represented by this object.
+     *
+     * @return The number of formal parameters for the executable this
+     * object represents
+     */
+    public abstract int getParameterCount();
 
+    /**
+     * Returns an array of {@code Type} objects that represent the
+     * formal parameter types, in declaration order, of the executable
+     * represented by this object. An array of length 0 is returned if the
+     * underlying executable takes no parameters.  Note that the
+     * constructors of some inner classes may have an implicitly
+     * declared parameter in addition to explicitly declared ones.
+     * Compact constructors of a record class may also have
+     * {@linkplain java.compiler/javax.lang.model.util.Elements.Origin#MANDATED
+     * implicitly declared} parameters,
+     * but they are a special case and thus considered as if they had
+     * been explicitly declared in the source.
+     * Finally note that as a {@link java.lang.reflect##LanguageJvmModel
+     * modeling artifact}, the number of returned parameters can differ
+     * depending on whether or not generic information is present. If
+     * generic information is present, parameters explicitly
+     * present in the source or parameters of compact constructors
+     * of a record class will be returned.
+     * Note that parameters of compact constructors of a record class are a special case,
+     * as they are not explicitly present in the source, and its type will be returned
+     * regardless of the parameters being
+     * {@linkplain java.compiler/javax.lang.model.util.Elements.Origin#MANDATED
+     * implicitly declared} or not.
+     * If generic information is not present, implicit and synthetic parameters may be
+     * returned as well.
+     *
+     * <p>If a formal parameter type is a parameterized type,
+     * the {@code Type} object returned for it must accurately reflect
+     * the actual type arguments used in the source code. This assertion also
+     * applies to the parameters of compact constructors of a record class,
+     * independently of them being
+     * {@linkplain java.compiler/javax.lang.model.util.Elements.Origin#MANDATED
+     * implicitly declared} or not.
+     *
+     * <p>If a formal parameter type is a type variable or a parameterized
+     * type, it is created. Otherwise, it is resolved.
+     *
+     * @return an array of {@code Type}s that represent the formal
+     *     parameter types of the underlying executable, in declaration order
+     * @throws GenericSignatureFormatError
+     *     if the generic method signature does not conform to the format
+     *     specified in
+     *     <cite>The Java Virtual Machine Specification</cite>
+     * @throws TypeNotPresentException if any of the parameter
+     *     types of the underlying executable refers to a non-existent type
+     *     declaration
+     * @throws MalformedParameterizedTypeException if any of
+     *     the underlying executable's parameter types refer to a parameterized
+     *     type that cannot be instantiated for any reason
+     */
+    @SuppressWarnings("doclint:reference") // cross-module links
     public Type[] getGenericParameterTypes() {
-        Class<?>[] params = getParameterTypes();
-        Type[] result = new Type[params.length];
-        for (int i = 0; i < params.length; i++) {
-            result[i] = params[i];
+        if (hasGenericInformation())
+            return getGenericInfo().getParameterTypes();
+        else
+            return getParameterTypes();
+    }
+
+    /**
+     * Behaves like {@code getGenericParameterTypes}, but returns type
+     * information for all parameters, including synthetic parameters.
+     */
+    Type[] getAllGenericParameterTypes() {
+        final boolean genericInfo = hasGenericInformation();
+
+        // Easy case: we don't have generic parameter information.  In
+        // this case, we just return the result of
+        // getParameterTypes().
+        if (!genericInfo) {
+            return getParameterTypes();
+        } else {
+            final boolean realParamData = hasRealParameterData();
+            final Type[] genericParamTypes = getGenericParameterTypes();
+            final Type[] nonGenericParamTypes = getSharedParameterTypes();
+            // If we have real parameter data, then we use the
+            // synthetic and mandate flags to our advantage.
+            if (realParamData) {
+                if (getDeclaringClass().isRecord() && this instanceof Constructor) {
+                    /* we could be seeing a compact constructor of a record class
+                     * its parameters are mandated but we should be able to retrieve
+                     * its generic information if present
+                     */
+                    if (genericParamTypes.length == nonGenericParamTypes.length) {
+                        return genericParamTypes;
+                    } else {
+                        return nonGenericParamTypes.clone();
+                    }
+                } else {
+                    final Type[] out = new Type[nonGenericParamTypes.length];
+                    final Parameter[] params = getParameters();
+                    int fromidx = 0;
+                    for (int i = 0; i < out.length; i++) {
+                        final Parameter param = params[i];
+                        if (param.isSynthetic() || param.isImplicit()) {
+                            // If we hit a synthetic or mandated parameter,
+                            // use the non generic parameter info.
+                            out[i] = nonGenericParamTypes[i];
+                        } else {
+                            // Otherwise, use the generic parameter info.
+                            out[i] = genericParamTypes[fromidx];
+                            fromidx++;
+                        }
+                    }
+                    return out;
+                }
+            } else {
+                // Otherwise, use the non-generic parameter data.
+                // Without method parameter reflection data, we have
+                // no way to figure out which parameters are
+                // synthetic/mandated, thus, no way to match up the
+                // indexes.
+                return genericParamTypes.length == nonGenericParamTypes.length ?
+                    genericParamTypes : getParameterTypes();
+            }
         }
-        return result;
     }
 
+    /**
+     * {@return an array of {@code Parameter} objects representing
+     * all the parameters to the underlying executable represented by
+     * this object} An array of length 0 is returned if the executable
+     * has no parameters.
+     *
+     * <p>The parameters of the underlying executable do not necessarily
+     * have unique names, or names that are legal identifiers in the
+     * Java programming language (JLS {@jls 3.8}).
+     *
+     * @throws MalformedParametersException if the class file contains
+     * a MethodParameters attribute that is improperly formatted.
+     */
     public Parameter[] getParameters() {
-        return new Parameter[0];
+        // TODO: This may eventually need to be guarded by security
+        // mechanisms similar to those in Field, Method, etc.
+        //
+        // Need to copy the cached array to prevent users from messing
+        // with it.  Since parameters are immutable, we can
+        // shallow-copy.
+        return parameterData().parameters.clone();
     }
 
+    private Parameter[] synthesizeAllParams() {
+        final int realparams = getParameterCount();
+        final Parameter[] out = new Parameter[realparams];
+        for (int i = 0; i < realparams; i++)
+            // TODO: is there a way to synthetically derive the
+            // modifiers?  Probably not in the general case, since
+            // we'd have no way of knowing about them, but there
+            // may be specific cases.
+            out[i] = new Parameter("arg" + i, 0, this, i);
+        return out;
+    }
+
+    private void verifyParameters(final Parameter[] parameters) {
+        final int mask = Modifier.FINAL | Modifier.SYNTHETIC | Modifier.MANDATED;
+
+        if (getParameterCount() != parameters.length)
+            throw new MalformedParametersException("Wrong number of parameters in MethodParameters attribute");
+
+        for (Parameter parameter : parameters) {
+            final String name = parameter.getRealName();
+            final int mods = parameter.getModifiers();
+
+            if (name != null) {
+                if (name.isEmpty() || name.indexOf('.') != -1 ||
+                    name.indexOf(';') != -1 || name.indexOf('[') != -1 ||
+                    name.indexOf('/') != -1) {
+                    throw new MalformedParametersException("Invalid parameter name \"" + name + "\"");
+                }
+            }
+
+            if (mods != (mods & mask)) {
+                throw new MalformedParametersException("Invalid parameter modifiers");
+            }
+        }
+    }
+
+
+    boolean hasRealParameterData() {
+        return parameterData().isReal;
+    }
+
+    private ParameterData parameterData() {
+        ParameterData parameterData = this.parameterData;
+        if (parameterData != null) {
+            return parameterData;
+        }
+
+        Parameter[] tmp;
+        // Go to the JVM to get them
+        try {
+            tmp = getParameters0();
+        } catch (IllegalArgumentException e) {
+            // Rethrow ClassFormatErrors
+            throw new MalformedParametersException("Invalid constant pool index");
+        }
+
+        // If we get back nothing, then synthesize parameters
+        if (tmp == null) {
+            tmp = synthesizeAllParams();
+            parameterData = new ParameterData(tmp, false);
+        } else {
+            verifyParameters(tmp);
+            parameterData = new ParameterData(tmp, true);
+        }
+        return this.parameterData = parameterData;
+    }
+
+    private transient ParameterData parameterData;
+
+    record ParameterData(Parameter[] parameters, boolean isReal) {}
+
+    private native Parameter[] getParameters0();
+
+    /**
+     * Returns an array of {@code Class} objects that represent the
+     * types of exceptions declared to be thrown by the underlying
+     * executable represented by this object.  Returns an array of
+     * length 0 if the executable declares no exceptions in its {@code
+     * throws} clause.
+     *
+     * @return the exception types declared as being thrown by the
+     * executable this object represents
+     */
     public abstract Class<?>[] getExceptionTypes();
 
+    /**
+     * Returns an array of {@code Type} objects that represent the
+     * exceptions declared to be thrown by this executable object.
+     * Returns an array of length 0 if the underlying executable declares
+     * no exceptions in its {@code throws} clause.
+     *
+     * <p>If an exception type is a type variable or a parameterized
+     * type, it is created. Otherwise, it is resolved.
+     *
+     * @return an array of Types that represent the exception types
+     *     thrown by the underlying executable
+     * @throws GenericSignatureFormatError
+     *     if the generic method signature does not conform to the format
+     *     specified in
+     *     <cite>The Java Virtual Machine Specification</cite>
+     * @throws TypeNotPresentException if the underlying executable's
+     *     {@code throws} clause refers to a non-existent type declaration
+     * @throws MalformedParameterizedTypeException if
+     *     the underlying executable's {@code throws} clause refers to a
+     *     parameterized type that cannot be instantiated for any reason
+     */
     public Type[] getGenericExceptionTypes() {
-        Class<?>[] ex = getExceptionTypes();
-        Type[] result = new Type[ex.length];
-        for (int i = 0; i < ex.length; i++) {
-            result[i] = ex[i];
-        }
-        return result;
+        Type[] result;
+        if (hasGenericInformation() &&
+            ((result = getGenericInfo().getExceptionTypes()).length > 0))
+            return result;
+        else
+            return getExceptionTypes();
     }
 
+    /**
+     * {@return a string describing this {@code Executable}, including
+     * any type parameters}
+     */
     public abstract String toGenericString();
 
-    public boolean isVarArgs() {
+    /**
+     * {@return {@code true} if this executable was declared to take a
+     * variable number of arguments; returns {@code false} otherwise}
+     */
+    public boolean isVarArgs()  {
         return (getModifiers() & Modifier.VARARGS) != 0;
     }
 
-    @Override
+    /**
+     * Returns {@code true} if this executable is a synthetic
+     * construct; returns {@code false} otherwise.
+     *
+     * @return true if and only if this executable is a synthetic
+     * construct as defined by
+     * <cite>The Java Language Specification</cite>.
+     * @jls 13.1 The Form of a Binary
+     * @jvms 4.6 Methods
+     */
     public boolean isSynthetic() {
         return Modifier.isSynthetic(getModifiers());
     }
 
-    public native Annotation[][] getParameterAnnotations();
+    /**
+     * Returns an array of arrays of {@code Annotation}s that
+     * represent the annotations on the formal parameters, in
+     * declaration order, of the {@code Executable} represented by
+     * this object.  Synthetic and mandated parameters (see
+     * explanation below), such as the outer "this" parameter to an
+     * inner class constructor will be represented in the returned
+     * array.  If the executable has no parameters (meaning no formal,
+     * no synthetic, and no mandated parameters), a zero-length array
+     * will be returned.  If the {@code Executable} has one or more
+     * parameters, a nested array of length zero is returned for each
+     * parameter with no annotations. The annotation objects contained
+     * in the returned arrays are serializable.  The caller of this
+     * method is free to modify the returned arrays; it will have no
+     * effect on the arrays returned to other callers.
+     *
+     * A compiler may add extra parameters that are implicitly
+     * declared in source ("mandated"), as well as parameters that
+     * are neither implicitly nor explicitly declared in source
+     * ("synthetic") to the parameter list for a method.  See {@link
+     * java.lang.reflect.Parameter} for more information.
+     *
+     * <p>Note that any annotations returned by this method are
+     * declaration annotations.
+     *
+     * @see java.lang.reflect.Parameter
+     * @see java.lang.reflect.Parameter#getAnnotations
+     * @return an array of arrays that represent the annotations on
+     *    the formal and implicit parameters, in declaration order, of
+     *    the executable represented by this object
+     */
+    public abstract Annotation[][] getParameterAnnotations();
 
-    public AnnotatedType getAnnotatedReturnType() {
-        return getAnnotatedReturnType0(null);
-    }
-
-    public AnnotatedType getAnnotatedReceiverType() {
-        return null;
-    }
-
-    public AnnotatedType[] getAnnotatedParameterTypes() {
-        return new AnnotatedType[0];
-    }
-
-    public AnnotatedType[] getAnnotatedExceptionTypes() {
-        return new AnnotatedType[0];
-    }
-
+    /**
+     * {@inheritDoc}
+     * @throws NullPointerException  {@inheritDoc}
+     */
     @Override
     public <T extends Annotation> T getAnnotation(Class<T> annotationClass) {
-        Annotation[] annotations = getDeclaredAnnotations();
-        for (int i = 0; i < annotations.length; i++) {
-            Annotation a = annotations[i];
+        Objects.requireNonNull(annotationClass);
+        // 199xVM: the VM parses the annotations (getDeclaredAnnotations), not AnnotationParser.
+        for (Annotation a : getDeclaredAnnotations()) {
             if (annotationClass.isInstance(a)) {
                 return annotationClass.cast(a);
             }
@@ -129,18 +573,105 @@ public abstract class Executable extends AccessibleObject implements Member, Gen
         return null;
     }
 
-    @Override
-    public <T extends Annotation> T[] getAnnotationsByType(Class<T> annotationClass) {
-        return getDeclaredAnnotationsByType(annotationClass);
+    /**
+     * Returns an {@code AnnotatedType} object that represents the use of a type to
+     * specify the return type of the method/constructor represented by this
+     * Executable.
+     *
+     * If this {@code Executable} object represents a constructor, the {@code
+     * AnnotatedType} object represents the type of the constructed object.
+     *
+     * If this {@code Executable} object represents a method, the {@code
+     * AnnotatedType} object represents the use of a type to specify the return
+     * type of the method.
+     *
+     * @return an object representing the return type of the method
+     * or constructor represented by this {@code Executable}
+     */
+    public abstract AnnotatedType getAnnotatedReturnType();
+
+    /* Helper for subclasses of Executable.
+     *
+     * Returns an AnnotatedType object that represents the use of a type to
+     * specify the return type of the method/constructor represented by this
+     * Executable.
+     */
+    // 199xVM reads no type annotations (RuntimeVisibleTypeAnnotations), so it has no annotated types.
+    AnnotatedType getAnnotatedReturnType0(Type returnType) {
+        return null;
     }
 
-    @Override
-    public Annotation[] getDeclaredAnnotations() {
-        return new Annotation[0];
+    /**
+     * Returns an {@code AnnotatedType} object that represents the use of a
+     * type to specify the receiver type of the method/constructor represented
+     * by this {@code Executable} object.
+     *
+     * The receiver type of a method/constructor is available only if the
+     * method/constructor has a receiver parameter (JLS {@jls 8.4.1}). If this {@code
+     * Executable} object <em>represents an instance method or represents a
+     * constructor of an inner member class</em>, and the
+     * method/constructor <em>either</em> has no receiver parameter or has a
+     * receiver parameter with no annotations on its type, then the return
+     * value is an {@code AnnotatedType} object representing an element with no
+     * annotations.
+     *
+     * If this {@code Executable} object represents a static method or
+     * represents a constructor of a top level, static member, local, or
+     * anonymous class, then the return value is null.
+     *
+     * @return an object representing the receiver type of the method or
+     * constructor represented by this {@code Executable} or {@code null} if
+     * this {@code Executable} can not have a receiver parameter
+     *
+     * @jls 8.4 Method Declarations
+     * @jls 8.4.1 Formal Parameters
+     * @jls 8.8 Constructor Declarations
+     */
+    public AnnotatedType getAnnotatedReceiverType() {
+        return null;
     }
 
-    @Override
-    public boolean isAnnotationPresent(Class<? extends Annotation> annotationClass) {
-        return getAnnotation(annotationClass) != null;
+    /**
+     * Returns an array of {@code AnnotatedType} objects that represent the use
+     * of types to specify formal parameter types of the method/constructor
+     * represented by this Executable. The order of the objects in the array
+     * corresponds to the order of the formal parameter types in the
+     * declaration of the method/constructor.
+     *
+     * Returns an array of length 0 if the method/constructor declares no
+     * parameters.
+     * Note that the constructors of some inner classes
+     * may have an
+     * {@linkplain java.compiler/javax.lang.model.util.Elements.Origin#MANDATED
+     * implicitly declared} parameter in addition to explicitly declared ones.
+     * Also note that compact constructors of a record class may have
+     * {@linkplain java.compiler/javax.lang.model.util.Elements.Origin#MANDATED
+     * implicitly declared} parameters.
+     *
+     * @return an array of objects representing the types of the
+     * formal parameters of the method or constructor represented by this
+     * {@code Executable}
+     */
+    @SuppressWarnings("doclint:reference") // cross-module links
+    public AnnotatedType[] getAnnotatedParameterTypes() {
+        return new AnnotatedType[getParameterCount()];
+    }
+
+    /**
+     * Returns an array of {@code AnnotatedType} objects that represent the use
+     * of types to specify the declared exceptions of the method/constructor
+     * represented by this Executable. The order of the objects in the array
+     * corresponds to the order of the exception types in the declaration of
+     * the method/constructor.
+     *
+     * Returns an array of length 0 if the method/constructor declares no
+     * exceptions.
+     *
+     * @return an array of objects representing the declared
+     * exceptions of the method or constructor represented by this {@code
+     * Executable}
+     */
+    public AnnotatedType[] getAnnotatedExceptionTypes() {
+        return new AnnotatedType[getExceptionTypes().length];
     }
 }
