@@ -12,7 +12,7 @@ import { completion } from "./flow.js";
 import { lowerRecord, resourceReferences } from "./lower.js";
 import { asSuper, isReifiable, typeVariable, wildcardOf, type GenericClass, type GenericEnv } from "./generics.js";
 import { getKnownClassInfo, hasKnownMethodOwnerPrefix, knownMethodsOf, loadedGenericClass } from "./method-registry.js";
-import { accessOf, membersNamed, packageOf } from "./access.js";
+import { accessOf, importable, membersNamed, packageOf, staticallyImported } from "./access.js";
 
 /** A local variable, parameter, exception parameter or pattern variable (JLS 4.12.3). */
 export interface LocalSym {
@@ -46,6 +46,15 @@ export interface Frame {
 export const symOf = new WeakMap<object, LocalSym>();
 /** The binary name of the class a name in an expression names, such as `Math` in `Math.abs(x)` (JLS 6.5.2). */
 export const typeNameOf = new WeakMap<Expr, string>();
+/**
+ * The type variable each name in an expression names that names one, such
+ * as `X` in `X.f`, `X.m()` or `X::m` (JLS 6.5.2): its members are those of
+ * its bounds (JLS 4.4, 4.9), and typeNameOf gives its erasure. What a name
+ * names and what each form may name are apart: a class literal, a qualified
+ * `this` and a constructor reference require a class (JLS 15.8.2, 15.8.4,
+ * 15.13.1), and each of them refuses a type variable.
+ */
+export const typeVarNameOf = new WeakMap<Expr, ClassType>();
 /** The parameterized and intersection types written in each class, its members and their bodies (JLS 4.5, 4.9). */
 export const writtenTypesOf = new WeakMap<ClassDecl, ClassType[]>();
 /** Of a class instance creation `new I()` of an inner member class that names it unqualified, the type I is a member of there (see `ClassType.outer`). */
@@ -104,11 +113,27 @@ interface QualifiedCreation {
 const qualifiedCreations = new WeakMap<Expr, QualifiedCreation>();
 
 /**
- * The bodies of anonymous classes of qualified class instance creations not
- * bound yet, each with the class whose code creates it: typing that code
- * binds them (see bindCreatedBody).
+ * The qualified class instance creations `o.new C()` not bound yet, each
+ * with the class whose code has it: which class C is, and the body of an
+ * anonymous class that extends it, wait until `o` is typed, which typing
+ * that code does (createdMemberClass, bindCreatedBody). What they bind
+ * decides the variables classes and lambdas capture, so the compiler types
+ * every class that has one before it generates code (`closeBinding`).
  */
-export const unboundBodies = new Map<ClassDecl, ClassDecl>();
+export const pendingCreations = new Map<Expr, ClassDecl>();
+
+/**
+ * Whether the binding of the unit may still change: until the compiler has
+ * typed each pending creation. Code generation reads the variables each
+ * class and lambda captures as final, so a capture added after is an error
+ * of the compiler, not a class file that reads a field it lacks.
+ */
+let bindingOpen = true;
+/** End the binding of the unit: what each class and lambda captures is final from here on. */
+export function closeBinding(): void {
+  if (pendingCreations.size > 0) throw new Error("internal error: a qualified class instance creation was not typed");
+  bindingOpen = false;
+}
 
 /** Anonymous classes of qualified class instance creations, whose constructor takes the qualifier for its superclass's (JLS 15.9.5.1). */
 export const qualifiedBodies = new WeakSet<ClassDecl>();
@@ -148,7 +173,8 @@ const OBJECT = "java/lang/Object";
 /** Bind every name in the compilation unit `tops`; returns its classes, each before the classes it contains. */
 export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   mustBeEffectivelyFinal.length = 0;
-  unboundBodies.clear();
+  pendingCreations.clear();
+  bindingOpen = true;
   const classes = new Map<string, ClassDecl>();
   const order: ClassDecl[] = [];
   const lookup = (c: string) => classes.get(c);
@@ -246,14 +272,24 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     const found = membersNamed(cls, declared, supertypes, superclassOf)[0];
     return found && { owner: found.owner, name, ...(found.decl ? { decl: found.decl } : {}) };
   };
-  /** The static field `name` a static import brings in, a single-static-import before an on-demand one (JLS 7.5.3, 7.5.4). */
+  /** The access field `f` of class `f.owner` is declared with, and whether it is static. */
+  const fieldAccess = (f: FieldRef): { access: number; isStatic: boolean } => {
+    const declared = f.decl ?? getKnownClassInfo(f.owner)?.fields.get(f.name);
+    return { access: declared ? accessOf(declared, ofInterface(f.owner)) : 3, isStatic: !!declared?.isStatic };
+  };
+  /** The importable static field `name` of class `cls`, declared or inherited, if it has one. */
+  const staticField = (cls: string, name: string): FieldRef[] => {
+    const f = findField(cls, name);
+    const { access, isStatic } = f ? fieldAccess(f) : { access: 0, isStatic: false };
+    return f && isStatic && importable(f.owner, access, tops[0]!.name) ? [f] : [];
+  };
+  /** The static field `name` a static import brings in, a single-static-import before an on-demand one (JLS 6.4.1, 7.5.3, 7.5.4). */
   const importedField = (name: string): FieldRef | undefined => {
     const imports = tops[0]?.staticImports ?? [];
-    for (const group of [imports.filter(i => i.name === name), imports.filter(i => i.name === undefined)]) {
-      for (const i of group) {
-        const f = findField(i.owner, name);
-        if (f && (f.decl ? f.decl.isStatic : getKnownClassInfo(f.owner)?.fields.get(name)?.isStatic)) return f;
-      }
+    for (const single of [true, false]) {
+      const found = staticallyImported(imports, name, single, owner => staticField(owner, name), f => f.owner);
+      if (found.length > 1) throw new Error(`reference to ${name} is ambiguous`);
+      if (found.length === 1) return found[0];
     }
     return undefined;
   };
@@ -267,9 +303,14 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (found.length > 1) throw new Error(`reference to ${name} is ambiguous`);
     return found[0]?.member;
   };
-  /** The static member types named `name` of the classes of static imports `imports`, which import them (JLS 7.5.3, 7.5.4). */
-  const staticMemberTypes = (imports: StaticImport[], name: string): string[] =>
-    imports.map(i => memberType(i.owner, name)).filter((c): c is string => !!c && !isInner(c));
+  /** The importable static member type `name` of class `cls`, declared or inherited, if it has one. */
+  const staticMemberType = (cls: string, name: string): string[] => {
+    const c = memberType(cls, name);
+    return c && !isInner(c) && importable(c, classAccess(c), tops[0]!.name) ? [c] : [];
+  };
+  /** The static member types named `name` the static imports of the unit import, of one kind (`staticallyImported`). */
+  const staticTypes = (single: boolean, name: string): string[] =>
+    staticallyImported(tops[0]?.staticImports ?? [], name, single, owner => staticMemberType(owner, name), c => c);
   /** The member type `name` that class `cls` declares (JLS 8.5): the one a canonical name names (JLS 6.7). */
   const declaredMemberType = (cls: string, name: string): string | undefined => {
     const decl = classes.get(cls);
@@ -377,11 +418,24 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     }
     return outsideClasses(scope, name);
   };
-  /** The class a simple name names as the qualifier of a name, which a type variable is not (JLS 6.5.5.2, 6.5.6.2). */
-  const resolveSimple = (scope: Scope | undefined, name: string): string | undefined => {
-    const found = lookupType(scope, name);
-    if (typeof found === "object") throw new Error(`cannot select from a type variable: ${name}`);
-    return found;
+  /**
+   * The classes whose members are those of type variable `p` (JLS 4.4, 4.9):
+   * of its bounds, or of the type variable that is its bound, or Object.
+   * The first is its erasure (JLS 4.6).
+   */
+  const boundClasses = (p: TypeParam): string[] => {
+    const first = p.bounds[0];
+    if (typeof first !== "object" || !("className" in first)) return [OBJECT];
+    if (first.typeVar) return boundClasses(first.typeVar);
+    return p.bounds.flatMap(b => typeof b === "object" && "className" in b ? [b.className] : []);
+  };
+  /** The member `name` of the first of `owners` that has one. */
+  const firstMember = <M>(owners: string[], member: (owner: string) => M | undefined): M | undefined => {
+    for (const owner of owners) {
+      const found = member(owner);
+      if (found) return found;
+    }
+    return undefined;
   };
   /**
    * The class a simple type name names outside the classes it is written in
@@ -396,19 +450,21 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (unit) return unit;
     const decl = tops[0];
     if (!decl) return undefined;
-    const imported = decl.importMap.get(name) ?? staticMemberTypes(decl.staticImports.filter(i => i.name === name), name)[0];
-    if (imported) return imported;
+    // Each kind of declaration gives every class of the name it has, which must be one (JLS 6.4.1, 7.5).
+    const single = new Set([...decl.importMap.has(name) ? [decl.importMap.get(name)!] : [], ...staticTypes(true, name)]);
+    if (single.size > 1) throw new Error(`reference to ${name} is ambiguous`);
+    if (single.size === 1) return single.values().next().value;
     const unknown = unknownImports.get(name);
     if (unknown) throw new Error(`Cannot find symbol: class ${unknown}`);
     // The classes of the unit's package are in scope, ahead of the classes imported on demand (JLS 6.4.1, 7.4.1).
     const pkg = decl.packageName;
     if (pkg && isTopLevel(`${pkg}/${name}`)) return `${pkg}/${name}`;
-    const matches = new Set<string>(staticMemberTypes(decl.staticImports.filter(i => i.name === undefined), name));
+    const matches = new Set<string>(staticTypes(false, name));
     for (const from of decl.onDemandImports) {
       // `import p.*` imports p's classes, `import T.*` the member types T declares, as javac takes it.
       // Of the classes it names, only accessible ones are imported (JLS 7.5.2).
       const candidate = "cls" in from ? declaredMemberType(from.cls, name) : isTopLevel(`${from.package}/${name}`) ? `${from.package}/${name}` : undefined;
-      if (candidate && !canonicalAccessError(classIn(scope), candidate)) matches.add(candidate);
+      if (candidate && importable(candidate, classAccess(candidate), decl.name)) matches.add(candidate);
     }
     if (matches.size > 1) throw new Error(`Ambiguous class name '${name}': found in ${[...matches].join(" and ")}`);
     return matches.values().next().value;
@@ -422,8 +478,15 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
    */
   const resolveQualified = (scope: Scope | undefined, name: string): string | undefined => {
     const segments = name.split(".");
-    let cls = resolveSimple(scope, segments[0]);
+    const first = lookupType(scope, segments[0]);
+    let cls: string | undefined;
     let i = 1;
+    if (typeof first === "object") {
+      // A member type of a type variable is one of its bounds' (JLS 4.9), as javac takes it.
+      cls = firstMember(boundClasses(first), c => memberAccess(scope, c, segments[1]));
+      if (cls === undefined) return undefined;
+      i = 2;
+    } else cls = first;
     if (cls === undefined) {
       for (; i <= segments.length && cls === undefined; i++) {
         const candidate = segments.slice(0, i).join("/");
@@ -767,6 +830,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       capturesOf.set(captor, list);
       mustBeEffectivelyFinal.push({ sym, reason: f.lambda ? "a lambda expression" : "an inner class" });
       if (list.includes(sym)) continue;
+      if (!bindingOpen) throw new Error(`internal error: ${sym.name} captured after code generation began`);
       list.push(sym);
       if (captor !== f.lambda) for (const creator of creatorsOf.get(captor as ClassDecl) ?? []) use(sym, creator);
     }
@@ -774,7 +838,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   /** The classes declared in a body, which may capture the variables of the code around them (JLS 8.1.3). */
   const inBody = new WeakSet<ClassDecl>();
   /** Of each class declared in a body, the frames whose code creates its objects or constructs a subclass of it. */
-  const creatorsOf = new WeakMap<ClassDecl, Frame[]>();
+  const creatorsOf = new WeakMap<ClassDecl, Set<Frame>>();
   /**
    * Record that the code where `frame` is passes class `cls` the variables
    * it captures (JLS 15.9.2, 8.8.7.1): a creation of its objects, or the
@@ -786,7 +850,9 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   const creates = (frame: Frame, cls: string): void => {
     const decl = classes.get(cls);
     if (!decl || !inBody.has(decl)) return;
-    creatorsOf.set(decl, [...creatorsOf.get(decl) ?? [], frame]);
+    const creators = creatorsOf.get(decl) ?? new Set();
+    if (creators.has(frame)) return;
+    creatorsOf.set(decl, creators.add(frame));
     for (const sym of [...capturesOf.get(decl) ?? []]) use(sym, frame);
   };
 
@@ -814,8 +880,11 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       fieldOf.set(e, imported);
       return;
     }
-    const type = resolveSimple(scope, e.name);
-    if (type) typeNameOf.set(e, type);
+    const type = lookupType(scope, e.name);
+    if (typeof type === "object") {
+      typeVarNameOf.set(e, typeVariable(type));
+      typeNameOf.set(e, boundClasses(type)[0]);
+    } else if (type) typeNameOf.set(e, type);
     // Else it names a package, if anything (JLS 6.5.2).
     else packageNameOf.set(e, e.name);
   };
@@ -836,12 +905,14 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     }
     const owner = typeNameOf.get(e.object);
     if (owner) {
-      const field = findField(owner, e.field);
+      const tv = typeVarNameOf.get(e.object)?.typeVar;
+      const owners = tv ? boundClasses(tv) : [owner];
+      const field = firstMember(owners, c => findField(c, e.field));
       if (field) {
         fieldOf.set(e, field);
         return;
       }
-      const member = memberAccess(scope, owner, e.field);
+      const member = firstMember(owners, c => memberAccess(scope, c, e.field));
       if (member) typeNameOf.set(e, member);
       return;
     }
@@ -886,6 +957,7 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       case "ident": name(e, scope, frame); return NONE;
       case "fieldAccess": qualifiedName(e, scope, frame); return NONE;
       case "this": case "super":
+        if (e.qualifier && typeof lookupType(scope, e.qualifier) === "object") throw new Error("cannot select from a type variable");
         if (e.qualifier) e.qualifier = resolveClassName(scope, e.qualifier);
         return NONE;
       case "typeRef": {
@@ -896,8 +968,13 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       }
       case "classLit":
         e.type = resolveType(scope, e.type);
-        // A class literal names a class, interface, array or primitive type, which a type variable is not (JLS 15.8.2).
-        if (typeof e.type === "object" && "className" in e.type && e.type.typeVar) throw new Error("cannot select from a type variable");
+        // A class literal names a class, interface, array or primitive type, nor an array of a type variable (JLS 15.8.2).
+        for (let t: Type = e.type; typeof t === "object"; t = t.array) {
+          if ("className" in t) {
+            if (t.typeVar) throw new Error("cannot select from a type variable");
+            break;
+          }
+        }
         return NONE;
       case "instanceof": {
         expr(e.expr, scope, frame);
@@ -982,6 +1059,9 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       case "methodRef": {
         if (e.typeArgs) e.typeArgs = e.typeArgs.map(a => resolveTypeArg(scope, a));
         expr(e.target, scope, frame);
+        // `C::new` creates objects of class C, or an array of a reifiable type (JLS 15.13.1).
+        if (e.isConstructor && typeVarNameOf.has(e.target)) throw new Error(`unexpected type: required class, found type parameter ${(e.target as Expr & { kind: "ident" }).name}`);
+        if (e.isConstructor && e.target.kind === "typeRef" && typeof e.target.type === "object" && "array" in e.target.type && !isReifiable(e.target.type)) throw new Error("Generic array creation");
         // `C::new` creates objects of C (JLS 15.13.3).
         const created = e.isConstructor && (typeNameOf.get(e.target) ?? (e.target.kind === "typeRef" && typeof e.target.type === "object" && "className" in e.target.type ? e.target.type.className : undefined));
         if (created) creates({ cls: frame.cls, lambda: e, parent: frame }, created);
@@ -1056,8 +1136,9 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
       for (const d of registered) inBody.add(d);
       // Its header waits for the type it extends, which the type of `o` gives.
       unresolvedHeaders.delete(body);
-      unboundBodies.set(body, frame.cls);
     }
+    pendingCreations.set(e, frame.cls);
+    let bound = false;
     qualifiedCreations.set(e, {
       memberClass: owner => {
         const name = e.written!.written!;
@@ -1065,15 +1146,18 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
         if (!cls) throw new Error(`Cannot find symbol: class ${name}`);
         if (!isInner(cls)) throw new Error(`Qualified new of static class ${cls.split("/").join(".")}`);
         creates(frame, cls);
+        if (!body) pendingCreations.delete(e);
         return cls;
       },
       bindBody: created => {
         const anon = body!;
-        if (!unboundBodies.delete(anon)) {
+        pendingCreations.delete(e);
+        if (bound) {
           // Typed again, as an inference types a lambda body again for each type it tries, the body extends the class it was bound with.
           if (created.className !== anon.superClass) throw new Error(`the anonymous class ${anon.name} is typed as a subclass of both ${anon.superClass} and ${created.className}`);
           return;
         }
+        bound = true;
         unresolvedHeaders.set(anon, () => header(anon, at, created));
         for (const d of registered) ensureHeader(d);
         enterMembers(anon, at, frame);
@@ -1293,20 +1377,27 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
   /** Simple name → name written, of the single-type-imports of names this compiler knows no class by. */
   const unknownImports = new Map<string, string>();
   /**
-   * Whether class `cls` has a static member named `name`, as a
-   * single-static-import must name (JLS 7.5.3): a field, a member type, or a
-   * method it declares or inherits from a superclass; an interface's
-   * static methods are not inherited (JLS 8.4.8).
+   * Why the single-static-import of member `name` of class `cls` imports
+   * nothing, if it does not (JLS 7.5.3, 6.6): it must name an importable static
+   * member, a field, a member type, or a method the class declares or
+   * inherits from a superclass; an interface's static methods are not
+   * inherited (JLS 8.4.8).
    */
-  const hasStaticMember = (cls: string, name: string): boolean => {
+  const staticImportError = (cls: string, name: string): string | undefined => {
+    const unitClass = tops[0]!.name;
+    const access: number[] = [];
     const field = findField(cls, name);
-    if (field && (field.decl ? field.decl.isStatic : getKnownClassInfo(field.owner)?.fields.get(name)?.isStatic)) return true;
-    if (staticMemberTypes([{ owner: cls, name }], name).length > 0) return true;
+    if (field && fieldAccess(field).isStatic) access.push(fieldAccess(field).access);
+    const type = memberType(cls, name);
+    if (type && !isInner(type)) access.push(classAccess(type));
     for (let c: string | undefined = cls; c; c = superclassOf(c)) {
       const decl = classes.get(c);
-      if (decl ? decl.methods.some(m => m.name === name && m.isStatic) : knownMethodsOf(c, name).some(m => m.isStatic)) return true;
+      const methods = decl ? decl.methods.filter(m => m.name === name && m.isStatic) : knownMethodsOf(c, name).filter(m => m.isStatic);
+      access.push(...methods.map(m => accessOf(m, ofInterface(c))));
+      if (ofInterface(c)) break;
     }
-    return false;
+    // An inaccessible member is not imported, and javac reports it as one it does not find.
+    return access.some(a => importable(cls, a, unitClass)) ? undefined : `Cannot find symbol: static ${name}`;
   };
   for (const top of tops) registerMembers(top, undefined);
   const notCanonical = resolveImports();
@@ -1333,8 +1424,16 @@ export function bindUnit(tops: ClassDecl[]): ClassDecl[] {
     if (inherited) throw new Error(`import requires canonical name for ${inherited.replace(/[/$]/g, ".")}`);
     throw new Error(`Cannot find symbol: class ${name}`);
   }
+  // A single-static-import imports an importable static member, and a type it imports is not another type of the unit or of a single-type-import (JLS 7.5.3); two of them that import types of one name are an ambiguity where the name is used, as javac takes them.
   for (const i of tops[0]?.staticImports ?? []) {
-    if (i.name !== undefined && !hasStaticMember(i.owner, i.name)) throw new Error(`Cannot find symbol: static ${i.name}`);
+    if (i.name === undefined) continue;
+    const error = staticImportError(i.owner, i.name);
+    if (error) throw new Error(error);
+    for (const type of staticMemberType(i.owner, i.name)) {
+      if (unitTypes.has(i.name) && unitTypes.get(i.name) !== type) throw new Error(`${i.name} is already defined in this compilation unit`);
+      const other = tops[0]!.importMap.get(i.name);
+      if (other && other !== type) throw new Error(`a type with the same simple name ${i.name} is already defined by the static single-type-import of ${type.replace(/[/$]/g, ".")}`);
+    }
   }
   // An imported type must be accessible, with each class enclosing it (JLS 7.5).
   const unit = tops[0];

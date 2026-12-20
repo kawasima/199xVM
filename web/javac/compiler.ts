@@ -61,7 +61,7 @@ import type { Bindings, GenericClass, GenericMethod } from "./generics.js";
 import { capture, classesCastable, hasDistinctParameterizations, illFormedArgument, isSubtype, isUncheckedConvertible, lub, mentions, sameType, typeKey, typeText, upward, upwardSynthetic } from "./types.js";
 import { BoundSet } from "./infer.js";
 import type { InferenceEnv } from "./infer.js";
-import { bindCreatedBody, bindUnit, capturesOf, createdMemberClass, createdOuterOf, genericClassOfDecl, qualifiedBodies, symOf, typeNameOf, unboundBodies, writtenTypesOf } from "./bind.js";
+import { bindCreatedBody, bindUnit, capturesOf, createdMemberClass, createdOuterOf, genericClassOfDecl, closeBinding, pendingCreations, qualifiedBodies, symOf, typeNameOf, typeVarNameOf, writtenTypesOf } from "./bind.js";
 import type { LocalSym } from "./bind.js";
 import { enumConstantCreations, lowerUnit, resourceDecls, resourceReferences, syntheticName } from "./lower.js";
 import { accessOf, isInherited, mayOverride, membersNamed, packageOf } from "./access.js";
@@ -2140,7 +2140,7 @@ type MethodRefSearch = { form: "new" | "type" | "super" | "expr"; type: Type };
 function methodRefSearch(ctx: CompileContext, ref: Expr & { kind: "methodRef" }): MethodRefSearch {
   const target = ref.target;
   const named = staticClassRefOf(ctx, target);
-  const typeName: Type | undefined = target.kind === "typeRef" ? target.type : named !== undefined ? { className: named } : undefined;
+  const typeName: Type | undefined = target.kind === "typeRef" ? target.type : typeVarNameOf.get(target) ?? (named !== undefined ? { className: named } : undefined);
   if (ref.isConstructor) {
     if (!typeName) throw new Error("Constructor method reference target must be a class name");
     return { form: "new", type: typeName };
@@ -2851,9 +2851,12 @@ function resolveFieldAccessTarget(ctx: CompileContext, object: Expr, field: stri
   }
   const classRef = staticClassRefOf(ctx, object);
   if (classRef) {
-    const resolved = requireField(ctx, classRef, field);
+    // A type variable's static fields are its notional class's (JLS 4.4), referred to through the bound that has it (JLS 13.1).
+    const tv = typeVarNameOf.get(object);
+    const resolved = requireField(ctx, tv ?? classRef, field, classRef, tv);
     if (!resolved.isStatic) throw new Error(`Non-static variable '${field}' cannot be referenced from a static context`);
-    return { owner: classRef, name: field, field: resolved, valueType: resolved.type };
+    const owner = tv ? memberTypes(tv).map(t => t.className).find(c => memberFields(ctx, { className: c }, field).some(f => f.owner === resolved.owner)) ?? classRef : classRef;
+    return { owner, name: field, field: resolved, valueType: resolved.type };
   }
   const objType = inferType(ctx, object);
   const ct = classTypeOf(objType);
@@ -6225,24 +6228,27 @@ function enclosingMethods(decls: ClassDecl[]): Map<ClassDecl, MethodDecl | null>
 }
 
 /**
- * Bind the bodies of the anonymous classes of qualified class instance
- * creations `o.new C() {...}`, which extend the member class C of the type of
- * `o` (JLS 15.9.1, bindCreatedBody): the code of each class that creates
- * one is typed as it is compiled, and what it compiles to is not kept, as
- * javac attributes a class before its flow is analyzed and its code is
- * generated. A body bound declares classes that may have such bodies of
- * their own. A class with none is not typed here.
+ * Bind the qualified class instance creations `o.new C()`, whose class C is
+ * a member class of the type of `o` (JLS 15.9.1), and the bodies of the
+ * anonymous classes `o.new C() {...}` that extend it (bindCreatedBody): the
+ * code of each class that has one is typed as it is compiled, and what it
+ * compiles to is not kept, as javac attributes a class before it lowers it
+ * and generates its code. Which class a creation creates decides the
+ * variables the code that creates it captures, and a body bound declares
+ * classes and uses variables, so code is generated only once every class is
+ * typed (closeBinding). A class with no such creation is not typed here.
  */
-function bindCreatedBodies(decls: ClassDecl[]): void {
-  while (unboundBodies.size > 0) {
-    const creators = new Set(unboundBodies.values());
+function bindQualifiedCreations(decls: ClassDecl[]): void {
+  while (pendingCreations.size > 0) {
+    const creators = new Set(pendingCreations.values());
     const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls), accessors: new Map() };
     for (const decl of decls) if (creators.has(decl)) generateClassFile(decl, unit);
-    for (const [body, creator] of unboundBodies) {
-      // Every expression of a class is typed as it is compiled, so its code reaches every body it creates.
-      if (creators.has(creator)) throw new Error(`the anonymous class ${body.name} was not reached`);
+    for (const creator of pendingCreations.values()) {
+      // Every expression of a class is typed as it is compiled, so its code reaches every creation it has.
+      if (creators.has(creator)) throw new Error(`a qualified class instance creation in ${creator.name} was not reached`);
     }
   }
+  closeBinding();
 }
 
 /** Compile a compilation unit to the class files of its classes, outer classes first. */
@@ -6250,7 +6256,7 @@ export function compileToClassFiles(source: string, implicitClassName?: string):
   const tops = parseAll(lex(source), implicitClassName);
   lowerUnit(tops);
   const decls = bindUnit(tops);
-  bindCreatedBodies(decls);
+  bindQualifiedCreations(decls);
   checkFlow(decls);
   const unit: UnitClasses = { decls, byName: new Map(decls.map(d => [d.name, d])), enclosingMethods: enclosingMethods(decls), accessors: new Map() };
   // A class's methods may ask the classes enclosing it for accessors (see emitMemberInsn): every class's are compiled first.

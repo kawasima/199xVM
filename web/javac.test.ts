@@ -6785,6 +6785,10 @@ describe("Type names the source writes: classes, type variables, imports, and bi
     // A static member type a static import imports (JLS 7.5.3, 7.5.4).
     ["a single-static-import of a member class", "package p; import static p.U.M; public class T { static Object f() { return new M(); } } class U { static class M {} }", "p/U$M"],
     ["a static-import-on-demand of a member class", "package p; import static p.U.*; public class T { static Object f() { return new M(); } } class U { static class M {} }", "p/U$M"],
+    // An import imports only the members accessible where it is (JLS 7.5.4): a private one is no candidate.
+    ["a static-import-on-demand of a member class, beside one of a private class of its name", "package p; import static p.A.*; import static p.B.*; public class T { static Object f() { return new X(); } } class A { private static class X {} } class B { static class X {} }", "p/B$X"],
+    // A type variable's member types are its bounds' (JLS 4.9), as javac takes them.
+    ["a member class of a type variable's bound", "public class T { static <X extends B> Object f() { return new X.M(); } } class B { static class M {} }", "B$M"],
   ];
   for (const [name, source, cls] of created) {
     test(name, () => {
@@ -6807,6 +6811,14 @@ describe("Type names the source writes: classes, type variables, imports, and bi
   test("an import of the same class twice, and an unused import of a package this compiler has no classes of", () => {
     compile("import java.util.List; import java.util.List; import foo.bar.Baz; import foo.bar.*; public class T { List<String> l; }");
   });
+  // Two single-static-imports of a name are ambiguous only where it is used, as javac 25 takes them.
+  test("two unused single-static-imports of classes of one name", () => {
+    compile("package p; import static p.A.X; import static p.B.X; public class T {} class A { static class X {} } class B { static class X {} }");
+  });
+  // A name that names a type variable qualifies its members, which are its bounds' (JLS 4.4, 4.9, 15.13.1).
+  test("a type variable qualifies a method reference and a static field of its bound", () => {
+    expectOnHotSpot("import java.util.function.*; public class T { static <X extends CharSequence> ToIntFunction<X> f() { return X::length; } static <X extends B & I> int g() { return X.K + X.v; } public static String run() { return T.<String>f().applyAsInt(\"abc\") + \"\" + T.<C>g(); } } class B { static int v = 1; } interface I { int K = 7; } class C extends B implements I {}", "T", "38");
+  });
   // A binary name is no name of the source, as javac 25 rejects it.
   const rejected: [string, string][] = [
     ["of a local class", "public class T { static void f() { class L {} } static Object g() { return new T$1L(); } }"],
@@ -6827,6 +6839,20 @@ describe("Type names the source writes: classes, type variables, imports, and bi
     ["an inherited member class, where the class's type parameter of its name is meant", "public class T { static class S { static class X {} } static class U<X> extends S { Object f() { return new X(); } } }", /unexpected type: required class, found type parameter X/],
     ["a type variable as a catch type", "public class T { <X extends Exception> void f() { try { } catch (X e) { } } }", /unexpected type: required class, found type parameter X/],
     ["a type variable's class literal", "public class T<X> { Object f() { return X.class; } }", /cannot select from a type variable/],
+    ["the class literal of an array of a type variable", "public class T<X> { Object f() { return X[][].class; } }", /cannot select from a type variable/],
+    ["a type variable qualifying this", "public class T<X> { Object f() { return X.this; } }", /cannot select from a type variable/],
+    ["a constructor reference to a type variable", "public class T { static <X> java.util.function.Supplier<X> f() { return X::new; } }", /unexpected type: required class, found type parameter X/],
+    ["an array constructor reference to an array of a type variable", "public class T { static <X> java.util.function.IntFunction<X[]> f() { return X[]::new; } }", /Generic array creation/],
+    // A name two imports of one kind import as different types is ambiguous where it is used (JLS 6.4.1, 7.5.3).
+    ["a class two single-static-imports import", "package p; import static p.A.X; import static p.B.X; public class T { X f; } class A { static class X {} } class B { static class X {} }", /reference to X is ambiguous/],
+    ["a class a single-type-import and a single-static-import import", "package p; import java.util.Map.Entry; import static p.A.Entry; public class T { Entry f; } class A { static class Entry {} }", /reference to Entry is ambiguous/],
+    ["a field two single-static-imports import", "package p; import static p.A.x; import static p.B.x; public class T { int f() { return x; } } class A { static int x; } class B { static int x; }", /reference to x is ambiguous/],
+    ["a single-static-import of a class named as a class of the unit", "package p; import static p.A.X; public class T {} class X {} class A { static class X {} }", /X is already defined in this compilation unit/],
+    // An import imports only members accessible where it is (JLS 6.6.1, 7.5.3).
+    ["a single-static-import of a private class", "package p; import static p.A.X; public class T {} class A { private static class X {} }", /Cannot find symbol: static X/],
+    ["a single-static-import of a private field", "package p; import static p.A.x; public class T {} class A { private static int x; }", /Cannot find symbol: static x/],
+    ["a single-static-import of a private method", "package p; import static p.A.m; public class T {} class A { private static void m() {} }", /Cannot find symbol: static m/],
+    ["a class only a static-import-on-demand of a private class has", "package p; import static p.A.*; public class T { X f; } class A { private static class X {} }", /Cannot find symbol: class X/],
     ["a member class in a type parameter's bound, where it is not in scope", "public class T<X extends M> { static class M {} }", /Cannot find symbol: class M/],
     ["a single-type-import of a class named as a class of the unit", "import java.util.List; public class T {} class List {}", /List is already defined in this compilation unit/],
     ["two single-type-imports of classes of one simple name", "package p; import p.A.M; import p.B.M; public class T {} class A { static class M {} } class B { static class M {} }", /a type with the same simple name M is already defined by the single-type-import of p.A.M/],
@@ -6863,6 +6889,11 @@ describe("Variables a class declared in a body uses, and the classes that create
     ["a constructor reference to a local class", "public class T { public static String run() { int v = 9; class L { int g() { return v; } } java.util.function.Supplier<L> s = L::new; return \"\" + s.get().g(); } }", "9"],
     ["a local class that creates itself before it uses the variable", "public class T { public static String run() { int v = 11; class L { L make() { return new L(); } int g() { return v; } } return \"\" + new L().make().g(); } }", "11"],
     ["a member class that creates its local class before that uses the variable", "public class T { public static String run() { int v = 12; class L { class N { L mk() { return new L(); } } int g() { return v; } } return \"\" + new L().new N().mk().g(); } }", "12"],
+    // `o.new M()` creates a member class of the type of o, which typing the code finds; every class is typed before code is generated.
+    ["a local class that creates a member class of another, qualified", "public class T { public static String run() { int v = 7; class L { class M { int g() { return v; } } } class N { int h(L l) { return l.new M().g(); } } return \"\" + new N().h(new L()); } }", "7"],
+    ["a member class of a local class that creates its sibling, qualified", "public class T { public static String run() { int v = 8; class L { class M { int g() { return v; } } class N { int h(L l) { return l.new M().g(); } } } L l = new L(); return \"\" + l.new N().h(l); } }", "8"],
+    ["a local class that creates one that creates a member class, qualified, declared before it", "public class T { public static String run() { int v = 9; class L { class M { int g() { return v; } } } class N { int h(L l) { return l.new M().g(); } } class P { int k() { return new N().h(new L()); } } return \"\" + new P().k(); } }", "9"],
+    ["a lambda in a local class that creates a member class, qualified twice", "public class T { public static String run() { int v = 10; class L { class M { class O { int g() { return v; } } } } class N { int h(L l) { java.util.function.IntSupplier s = () -> l.new M().new O().g(); return s.getAsInt(); } } return \"\" + new N().h(new L()); } }", "10"],
   ];
   for (const [name, source, result] of used) test(name, () => { expectOnHotSpot(source, "T", result); });
   test("rejects a variable a static member class of a local class uses", () => {
