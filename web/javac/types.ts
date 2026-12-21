@@ -32,7 +32,7 @@ import type { Bindings, GenericEnv } from "./generics.js";
 /** What the type relations need to know about classes. */
 export interface TypeEnv extends GenericEnv {
   /** The classes and interfaces `cls` is a subclass of (JLS 8.1.4, 8.1.5): itself first, Object last. */
-  supertypesOf(cls: string): string[];
+  supertypesOf(cls: string): readonly string[];
   isInterface(cls: string): boolean;
   isFinal(cls: string): boolean;
   /** Whether the compiler knows class `cls`; one it does not know may be an interface, and is a subtype only of what it is written as. */
@@ -431,7 +431,7 @@ function intersection(types: Type[]): Type {
 }
 
 /** The erased supertypes of `t` (JLS 4.10.4): the classes and interfaces it is a subtype of. */
-function erasedSupertypes(env: TypeEnv, t: Type): string[] {
+function erasedSupertypes(env: TypeEnv, t: Type): readonly string[] {
   if (isArray(t)) return ARRAY_SUPERTYPES;
   const c = classTypeOf(t);
   if (!c) return [];

@@ -312,8 +312,13 @@ export type Expr =
   | { kind: "boolLit"; value: boolean }
   | { kind: "nullLit" }
   | { kind: "ident"; name: string }
-  /** `this`, or `Outer.this` (JLS 15.8.4); the qualifier names a class as written until the binder gives its binary name. */
-  | { kind: "this"; qualifier?: string }
+  /**
+   * `this`, or `Outer.this` (JLS 15.8.4); the qualifier names a class as
+   * written until the binder gives its binary name. `implicit` for one the
+   * compiler makes as the object of a field, a method or `super`, whose use
+   * was checked where the member was named.
+   */
+  | { kind: "this"; qualifier?: string; implicit?: true }
   /** `super` or `T.super` before `.` or `::` (JLS 15.11.2, 15.12.1, 15.13); the qualifier as that of `this`. */
   | { kind: "super"; qualifier?: string }
   /** A type as the qualifier of `::` (JLS 15.13). */

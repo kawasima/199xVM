@@ -103,30 +103,41 @@ class ConstantPoolBuilder {
 
   get count(): number { return this.count_; }
 
-  /** The index of the constant with `tag` and `data`; a long or double takes two (JVMS 4.4.5). */
-  private add(tag: number, data: number[]): number {
-    const key = `${tag}:${data.join(",")}`;
+  /**
+   * The index of the constant `key` names, with `tag` and the data `encode`
+   * gives, which is encoded only for a constant not yet in the pool; a long
+   * or double takes two (JVMS 4.4.5).
+   */
+  private constant(key: string, tag: number, encode: () => number[]): number {
     const cached = this.indexes.get(key);
     if (cached !== undefined) return cached;
     const index = this.count_;
-    this.bytes.push(tag, ...data);
+    this.bytes.push(tag, ...encode());
     this.count_ += tag === 5 || tag === 6 ? 2 : 1;
     if (this.count_ > 0xffff) throw new Error("Too many constants");
     this.indexes.set(key, index);
     return index;
   }
 
+  /** The constant with `tag` and `data`, which name it. */
+  private add(tag: number, data: number[]): number {
+    return this.constant(`${tag}:${data.join(",")}`, tag, () => data);
+  }
+
+  /** A CONSTANT_Utf8, which the string names: each UTF-16 code unit is encoded on its own (JVMS 4.4.7). */
   addUtf8(s: string): number {
-    // Modified UTF-8 (JVMS 4.4.7): each UTF-16 code unit on its own, NUL in two bytes.
-    const bytes: number[] = [];
-    for (let i = 0; i < s.length; i++) {
-      const c = s.charCodeAt(i);
-      if (c >= 0x01 && c <= 0x7f) bytes.push(c);
-      else if (c <= 0x7ff) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
-      else bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
-    }
-    if (bytes.length > 0xffff) throw new Error("constant string too long");
-    return this.add(1, [...u2(bytes.length), ...bytes]);
+    return this.constant(`1:${s}`, 1, () => {
+      // Modified UTF-8: each UTF-16 code unit on its own, NUL in two bytes.
+      const bytes: number[] = [];
+      for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0x01 && c <= 0x7f) bytes.push(c);
+        else if (c <= 0x7ff) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+        else bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      }
+      if (bytes.length > 0xffff) throw new Error("constant string too long");
+      return [...u2(bytes.length), ...bytes];
+    });
   }
 
   addInteger(v: number): number {
@@ -2158,7 +2169,7 @@ function methodRefSearch(ctx: CompileContext, ref: Expr & { kind: "methodRef" })
 }
 
 /** The member methods named `name` of type `t` (JLS 8.4.8, 9.4.1): of a type variable or intersection, those of its notional class (JLS 4.4, 4.9). */
-function memberMethodsOfType(ctx: CompileContext, t: ClassType, name: string): MethodOverload[] {
+function memberMethodsOfType(ctx: CompileContext, t: ClassType, name: string): readonly MethodOverload[] {
   if (!t.bounds && !t.typeVar) return memberMethods(ctx, t.className, name);
   const types = memberTypes(t);
   return methodsOfType(ctx, { className: t.className, bounds: types }, types.map(b => b.className), name);
@@ -2278,7 +2289,42 @@ interface MethodOverload {
   throwsTypes?: ClassType[];
 }
 
-function ownerSearchOrder(ctx: CompileContext, startOwner: string): string[] {
+/**
+ * What a class or interface has, worked out once for each in a unit: its
+ * supertypes, and its member methods by name. Both follow from its
+ * declaration and its supertypes', which after binding change only where
+ * the unit's classes do (classesChanged).
+ */
+interface ClassMembers {
+  supertypes: string[];
+  methods: Map<string, MethodOverload[]>;
+}
+
+const unitMembers = new WeakMap<ReadonlyMap<string, ClassDecl>, Map<string, ClassMembers>>();
+
+function membersOf(ctx: CompileContext, cls: string): ClassMembers {
+  let known = unitMembers.get(ctx.classDecls);
+  if (!known) unitMembers.set(ctx.classDecls, known = new Map());
+  let members = known.get(cls);
+  if (!members) known.set(cls, members = { supertypes: supertypesOf(ctx, cls), methods: new Map() });
+  return members;
+}
+
+/**
+ * The unit's classes have changed, which after binding they do in two ways:
+ * a qualified creation binds the body of its anonymous class, and a
+ * diamond gives an anonymous class its supertype (JLS 15.9.5).
+ */
+function classesChanged(ctx: CompileContext): void {
+  unitMembers.delete(ctx.classDecls);
+}
+
+/** `startOwner` and its superclasses, then its superinterfaces breadth first, then Object: the order members are looked up in. */
+function ownerSearchOrder(ctx: CompileContext, startOwner: string): readonly string[] {
+  return membersOf(ctx, startOwner).supertypes;
+}
+
+function supertypesOf(ctx: CompileContext, startOwner: string): string[] {
   const classChain: string[] = [];
   const seenClass = new Set<string>();
   let cur: string | undefined = startOwner;
@@ -2823,6 +2869,7 @@ function newExprType(ctx: CompileContext, expr: Expr & { kind: "newExpr" }): Cla
       throw new Error(`enclosing class type: ${typeText(created.outer)} is non-denotable, try casting to a denotable type`);
     }
     bindCreatedBody(expr, created);
+    classesChanged(ctx);
   }
   return created;
 }
@@ -2891,7 +2938,6 @@ function resolveFieldAccessTarget(ctx: CompileContext, access: Expr & { kind: "f
     // `this.f` and `C.this.f` use the object as the field's simple name does, and may be assigned as it may (JLS 15.8.3, 15.8.4).
     const assigns = simplyAssigned.has(access) && !resolved.isStatic;
     checkFieldUse(ctx, placeOfNode(object), object.qualifier ?? ctx.className, resolved.owner, field, { ...THIS_USE, assigns });
-    checkedReceivers.add(object);
   }
   return { owner, name: field, field: resolved, valueType, receiver: object };
 }
@@ -2959,14 +3005,14 @@ function localAccess(ctx: CompileContext, sym: LocalSym): LocalVar | FieldTarget
  * that has a field so named, else one a static import brings in. It is
  * referred to through that class.
  */
-function boundField(ctx: CompileContext, node: Expr | undefined): { cls: string; field: ResolvedField } | undefined {
+function boundField(ctx: CompileContext, node: Expr | undefined): { cls: string; field: ResolvedField; place?: Place } | undefined {
   const ref = node && fieldOf.get(node);
   if (!ref?.via) return undefined;
   const field = declaredField(ctx, ref.owner, ref.name);
   if (!field) throw new Error(`internal error: no field ${ref.name} in ${ref.owner}`);
   const error = accessError(ctx, field.owner, field.access, field.isStatic, { from: ctx.className, via: ref.via });
   if (error) throw new Error(`${ref.name} ${error}`);
-  return { cls: ref.via, field };
+  return { cls: ref.via, field, ...ref.place ? { place: ref.place } : {} };
 }
 
 /** The variable the simple name `node` denotes where it is used. */
@@ -2975,12 +3021,13 @@ function resolveName(ctx: CompileContext, name: string, node?: Expr): LocalVar |
   if (sym) return localAccess(ctx, sym);
   const found = boundField(ctx, node);
   if (!found) return undefined;
-  const { cls, field } = found;
+  const { cls, field, place } = found;
   if (cls === ctx.className && field.owner === cls && ctx.forwardFields?.has(name)) {
     throw new Error(`Illegal forward reference to '${name}'`);
   }
   if (field.isStatic) return { owner: cls, name, field, valueType: field.type };
-  checkFieldUse(ctx, placeOfNode(node!), cls, field.owner, name, { what: `variable '${name}'`, name, assigns: simplyAssigned.has(node!) });
+  if (!place) throw new Error(`internal error: no place recorded for the name ${name}`);
+  checkFieldUse(ctx, place, cls, field.owner, name, { what: `variable '${name}'`, name, assigns: simplyAssigned.has(node!) });
   const receiver = checkedReceiver(ctx, cls);
   const valueType = field.owner === cls ? field.type : memberType(ctx, field.type, field.owner, thisTypeOf(ctx, cls));
   return { owner: cls, name, field, valueType, receiver };
@@ -3016,31 +3063,27 @@ interface ObjectUse {
 const THIS_USE: ObjectUse = { what: "variable this", name: "this" };
 const SUPER_USE: ObjectUse = { what: "variable super", name: "super" };
 
-/**
- * The objects whose use the code that has them was checked for where it
- * named what they are used for (checkObjectUse): the `this` the compiler
- * makes as the object of a field, a method or `super`, and a `this` of
- * the source checked as the qualifier of a field access.
- */
-const checkedReceivers = new WeakSet<Expr>();
-
-/** The lexically enclosing instance of class `cls` as the object of a member whose use is checked (checkedReceivers). */
+/** The lexically enclosing instance of class `cls` as the object of a member whose use was checked where it was named (`implicit`). */
 function checkedReceiver(ctx: CompileContext, cls: string): Expr {
-  const receiver: Expr = cls === ctx.className ? { kind: "this" } : { kind: "this", qualifier: cls };
-  checkedReceivers.add(receiver);
-  return receiver;
+  return cls === ctx.className ? { kind: "this", implicit: true } : { kind: "this", qualifier: cls, implicit: true };
 }
 
-/** The classes from the class the code is in out to class `target`, which must lexically enclose it, without `target`. */
-function lexicalChain(ctx: CompileContext, target: string): ClassDecl[] {
-  const chain: ClassDecl[] = [];
-  for (let cls = ctx.className; cls !== target;) {
+/**
+ * Of the classes from the class the code is in out to class `target`,
+ * which must lexically enclose it, without `target`: whether one is
+ * declared in a static context, and whether one is declared in the early
+ * construction context of `target` (JLS 8.1.3, 8.8.7).
+ */
+function lexicalChain(ctx: CompileContext, target: string): { length: number; staticBetween: boolean; earlyOfTarget: boolean } {
+  let length = 0, staticBetween = false, earlyOfTarget = false;
+  for (let cls = ctx.className; cls !== target; length++) {
     const decl = ctx.classDecls.get(cls);
     if (!decl?.outer) throw new Error(`Not an enclosing class: ${target.replace(/\//g, ".")}`);
-    chain.push(decl);
+    staticBetween ||= !decl.hasEnclosingInstance;
+    earlyOfTarget ||= !!decl.inEarlyConstruction && decl.outer === target;
     cls = decl.outer;
   }
-  return chain;
+  return { length, staticBetween, earlyOfTarget };
 }
 
 /**
@@ -3056,9 +3099,8 @@ function lexicalChain(ctx: CompileContext, target: string): ClassDecl[] {
  */
 function checkObjectUse(ctx: CompileContext, place: Place, target: string, use: ObjectUse): void {
   const chain = lexicalChain(ctx, target);
-  if (place.isStatic || chain.some(d => !d.hasEnclosingInstance)) throw new Error(`Non-static ${use.what} cannot be referenced from a static context`);
-  const early = chain.length === 0 ? !!place.early && !(use.assigns && place.early === "body")
-    : chain.some(d => d.inEarlyConstruction && d.outer === target);
+  if (place.isStatic || chain.staticBetween) throw new Error(`Non-static ${use.what} cannot be referenced from a static context`);
+  const early = chain.length === 0 ? !!place.early && !(use.assigns && place.early === "body") : chain.earlyOfTarget;
   if (!early) return;
   throw new Error(use.isMethod && chain.length > 0
     ? `No enclosing instance of type ${target.replace(/\//g, ".")} is in scope`
@@ -3093,7 +3135,7 @@ function emitInstance(ctx: CompileContext, emitter: BytecodeEmitter, target: str
     emitter.emitAload(0);
   } else {
     emitter.emitAload(ctx.outerSlot);
-    cls = constructorExtras(ctx, cls).outer!;
+    cls = heldEnclosingClass(ctx, ctx.decl)!;
   }
   while (cls !== target) {
     const decl = ctx.classDecls.get(cls);
@@ -3440,9 +3482,14 @@ function signatureOf(m: MethodOverload): string {
  * inherited from several supertypes are all members; the invocation picks
  * one of them (JLS 15.12.2.5). Constructors are not inherited.
  */
-function memberMethods(ctx: CompileContext, ownerClass: string, method: string): MethodOverload[] {
-  if (method === "<init>") return declaredMethods(ctx, ownerClass, method);
-  return methodsOfType(ctx, thisTypeOf(ctx, ownerClass), [ownerClass], method);
+function memberMethods(ctx: CompileContext, ownerClass: string, method: string): readonly MethodOverload[] {
+  const { methods } = membersOf(ctx, ownerClass);
+  let known = methods.get(method);
+  if (!known) {
+    known = method === "<init>" ? declaredMethods(ctx, ownerClass, method) : methodsOfType(ctx, thisTypeOf(ctx, ownerClass), [ownerClass], method);
+    methods.set(method, known);
+  }
+  return known;
 }
 
 /** The member methods named `method` of `self`, a class or interface type or an intersection of `owners` (JLS 4.9, 8.4.8, 9.4.1). */
@@ -4223,7 +4270,7 @@ function emitValue(ctx: CompileContext, emitter: BytecodeEmitter, expr: Expr, ex
     }
     case "this": {
       const target = expr.qualifier ?? ctx.className;
-      if (!checkedReceivers.has(expr)) checkObjectUse(ctx, placeOfNode(expr), target, THIS_USE);
+      if (!expr.implicit) checkObjectUse(ctx, placeOfNode(expr), target, THIS_USE);
       emitInstance(ctx, emitter, target);
       break;
     }
@@ -4444,7 +4491,7 @@ function enclosingInstanceOfCreation(ctx: CompileContext, place: Place, owner: s
       return undefined;
     }
     if (place.isStatic) throw cannot();
-    if (lexicalChain(ctx, decl.outer!).some(d => !d.hasEnclosingInstance)) throw new Error(`No enclosing instance of type ${decl.outer!.replace(/\//g, ".")} is in scope`);
+    if (lexicalChain(ctx, decl.outer!).staticBetween) throw new Error(`No enclosing instance of type ${decl.outer!.replace(/\//g, ".")} is in scope`);
     return held;
   }
   if (!held) return undefined;
@@ -4594,7 +4641,7 @@ function newExprInvocation(ctx: CompileContext, expr: Expr & { kind: "newExpr" }
   if (!anonymous) return inv;
   const ofInterface = anonymous.superClass === "java/lang/Object" && !!anonymous.interfaces?.length;
   anonymousSuperConstructors.set(anonymous, ofInterface ? notionalConstructor("java/lang/Object") : target.inference!.m);
-  if (created.typeArgs?.length === 0) setAnonymousSupertype(anonymous, inv.resultType as ClassType, context !== undefined);
+  if (created.typeArgs?.length === 0) setAnonymousSupertype(ctx, anonymous, inv.resultType as ClassType, context !== undefined);
   return inv;
 }
 
@@ -4628,7 +4675,7 @@ const targetedAnonymousSupertypes = new WeakSet<ClassDecl>();
  * supertype of an anonymous class (JLS 15.9.5): it must be denotable, with
  * no capture variable or intersection type in it (JLS 15.9.3).
  */
-function setAnonymousSupertype(decl: ClassDecl, type: ClassType, targeted: boolean): void {
+function setAnonymousSupertype(ctx: CompileContext, decl: ClassDecl, type: ClassType, targeted: boolean): void {
   if (targetedAnonymousSupertypes.has(decl)) return;
   if (targeted) targetedAnonymousSupertypes.add(decl);
   if (!(type.typeArgs ?? []).every(isDenotable)) {
@@ -4636,6 +4683,7 @@ function setAnonymousSupertype(decl: ClassDecl, type: ClassType, targeted: boole
   }
   if (decl.superClass === "java/lang/Object" && decl.interfaces?.length) decl.interfaceTypes = [type];
   else decl.superType = type;
+  classesChanged(ctx);
   typingEpoch++;
 }
 

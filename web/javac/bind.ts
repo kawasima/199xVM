@@ -65,8 +65,15 @@ export interface Place {
   staticDecl?: object;
 }
 
-/** Where each expression of the source is (Place). */
+/**
+ * Where each expression of the source that may use an object or create
+ * one is (Place): a method invocation, `this`, `super`, a class instance
+ * creation, an explicit constructor invocation and a method reference; a
+ * simple name of a field has its own in fieldOf. One Place stands for every
+ * expression where code is alike.
+ */
 export const placeOf = new WeakMap<Expr, Place>();
+const PLACED: ReadonlySet<Expr["kind"]> = new Set(["call", "this", "super", "newExpr", "ctorCall", "methodRef"]);
 /** The left-hand operand of each simple assignment `v = e` (JLS 15.26.1), which the prologue may write and not read (JLS 6.5.6.1, 15.8.4). */
 export const simplyAssigned = new WeakSet<Expr>();
 /** Of each class, the nearest static method, static field or static initializer whose declaration encloses its declaration (Place.staticDecl). */
@@ -143,6 +150,8 @@ export interface FieldRef {
    * which code refers to it through (JLS 6.5.6.1, 13.1).
    */
   via?: string;
+  /** Of a simple name of a field of an enclosing class, where it is used (Place): an instance field uses an object. */
+  place?: Place;
 }
 
 /**
@@ -238,6 +247,13 @@ interface Scope {
   isStatic?: boolean;
   /** The static method, field or initializer the scope is the body of (Place.staticDecl). */
   staticDecl?: object;
+}
+
+/** Of a scope, whether it is a static context and the nearest static declaration around it, with the Places of code in it. */
+interface ScopeContext {
+  isStatic: boolean;
+  staticDecl?: object;
+  places: { none?: Place; body?: Place; lambda?: Place };
 }
 
 const OBJECT = "java/lang/Object";
@@ -879,7 +895,7 @@ export function bindUnit(tops: ClassDecl[]): BoundUnit {
   const bodies = (decl: ClassDecl, outer: Scope | undefined, outerFrame: Frame | undefined): void => {
     const own = classScope(decl, outer);
     const frame = (): Frame => ({ cls: decl, parent: outerFrame });
-    const staticDecl = staticDeclAt(outer);
+    const staticDecl = outer && contextOf(outer).staticDecl;
     if (staticDecl) staticDeclOfClass.set(decl, staticDecl);
     // Its constructors construct its superclass part.
     if (outerFrame) creates(frame(), decl.superClass);
@@ -999,7 +1015,7 @@ export function bindUnit(tops: ClassDecl[]): BoundUnit {
       }
       const field = s.cls && findField(s.cls.name, e.name);
       if (field) {
-        fieldOf.set(e, { ...field, via: s.cls!.name });
+        fieldOf.set(e, { ...field, via: s.cls!.name, place: placeAt(scope, frame) });
         return;
       }
       fromStatic ||= !!s.isStatic || !!s.cls?.isStatic;
@@ -1080,28 +1096,42 @@ export function bindUnit(tops: ClassDecl[]): BoundUnit {
   const exprs = (es: (Expr | undefined)[], scope: Scope, frame: Frame) => { for (const e of es) if (e) expr(e, scope, frame); };
 
   /** Bind `e`, returning the pattern variables it introduces when true and when false (JLS 6.3.1). */
-  /** The nearest static method, field or initializer whose body `scope` is in (Place.staticDecl). */
-  const staticDeclAt = (scope: Scope | undefined): object | undefined => {
-    for (let s = scope; s; s = s.parent) if (s.staticDecl) return s.staticDecl;
-    return undefined;
+  /**
+   * What `scope` tells of a Place: a static context ends at the class
+   * around it; the static declaration is the nearest one across classes.
+   * Each scope works it out once from its parent's.
+   */
+  const contexts = new WeakMap<Scope, ScopeContext>();
+  const contextOf = (scope: Scope): ScopeContext => {
+    const pending: Scope[] = [];
+    let s: Scope | undefined = scope;
+    let parent: ScopeContext | undefined;
+    for (; s && !(parent = contexts.get(s)); s = s.parent) pending.push(s);
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const p = pending[i];
+      const staticDecl = p.staticDecl ?? parent?.staticDecl;
+      parent = { isStatic: !p.cls && (!!p.isStatic || !!parent?.isStatic), ...staticDecl ? { staticDecl } : {}, places: {} };
+      contexts.set(p, parent);
+    }
+    return parent!;
   };
 
-  /** Where code in `scope` and `frame` is (Place): a static context ends at the class around it, as an early construction context does. */
+  /** Where code in `scope` and `frame` is (Place): an early construction context ends at the class around it, as a static context does. */
   const placeAt = (scope: Scope, frame: Frame): Place => {
-    let isStatic = false;
-    for (let s: Scope | undefined = scope; s && !s.cls; s = s.parent) isStatic ||= !!s.isStatic;
     let early: Place["early"];
     let inLambda = false;
     for (let f: Frame | undefined = frame; f && f.cls === frame.cls && !early; f = f.parent) {
       if (f.early) early = inLambda ? "lambda" : "body";
       inLambda ||= !!f.lambda;
     }
-    const staticDecl = staticDeclAt(scope);
-    return { isStatic, ...early ? { early } : {}, ...staticDecl ? { staticDecl } : {} };
+    const context = contextOf(scope);
+    return context.places[early ?? "none"] ??= {
+      isStatic: context.isStatic, ...early ? { early } : {}, ...context.staticDecl ? { staticDecl: context.staticDecl } : {},
+    };
   };
 
   const expr = (e: Expr, scope: Scope, frame: Frame): Bindings => {
-    placeOf.set(e, placeAt(scope, frame));
+    if (PLACED.has(e.kind)) placeOf.set(e, placeAt(scope, frame));
     switch (e.kind) {
       case "ident": name(e, scope, frame); return NONE;
       case "fieldAccess": qualifiedName(e, scope, frame); return NONE;
