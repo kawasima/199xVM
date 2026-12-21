@@ -169,6 +169,20 @@ fn string_cjk_substring_and_index_of_last_index_of() {
 }
 
 // ---------------------------------------------------------------------------
+// String.format with %s (java.util.Formattable shim)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn string_format() {
+    let result = run_jar_test(
+        "StringFormatTest",
+        "run",
+        "()Ljava/lang/String;",
+    );
+    assert_eq!(result, "a-1");
+}
+
+// ---------------------------------------------------------------------------
 // ArrayList basic operations
 // ---------------------------------------------------------------------------
 // java.time.LocalDateTime.now() — regression for missing Clock shim
