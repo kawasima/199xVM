@@ -42,6 +42,51 @@ export interface Frame {
   parent?: Frame;
 }
 
+/**
+ * Where code is in the source, as the rules on using an object read it,
+ * apart from how it is compiled: a lambda body is where its lambda
+ * expression is, though the JVM method it becomes may be static.
+ */
+export interface Place {
+  /** In a static context (JLS 8.1.3). */
+  isStatic: boolean;
+  /**
+   * In the early construction context of the current class (JLS 8.8.7):
+   * `body` in the prologue or explicit constructor invocation itself,
+   * `lambda` in a lambda body there, which may not assign a field of the
+   * object as the prologue may (JLS 6.5.6.1, 15.8.4).
+   */
+  early?: "body" | "lambda";
+  /**
+   * The nearest static method, static field or static initializer whose
+   * declaration encloses the code, across the classes around it, which a
+   * local class declared in a static context must be created in (JLS 15.9.2).
+   */
+  staticDecl?: object;
+}
+
+/** Where each expression of the source is (Place). */
+export const placeOf = new WeakMap<Expr, Place>();
+/** The left-hand operand of each simple assignment `v = e` (JLS 15.26.1), which the prologue may write and not read (JLS 6.5.6.1, 15.8.4). */
+export const simplyAssigned = new WeakSet<Expr>();
+/** Of each class, the nearest static method, static field or static initializer whose declaration encloses its declaration (Place.staticDecl). */
+const staticDeclOfClass = new WeakMap<ClassDecl, object>();
+
+/** The nearest static method, static field or static initializer whose declaration encloses the declaration of `decl` (Place.staticDecl). */
+export function staticDeclOf(decl: ClassDecl): object | undefined {
+  return staticDeclOfClass.get(decl);
+}
+
+/**
+ * Where the code a class's constructor has without its source is: its
+ * implicit `super()` (JLS 8.8.7), and the constructor of an anonymous
+ * class (JLS 15.9.5.1), in the early construction context of the class.
+ */
+export function constructorPlace(decl: ClassDecl): Place {
+  const staticDecl = staticDeclOfClass.get(decl);
+  return { isStatic: false, early: "body", ...staticDecl ? { staticDecl } : {} };
+}
+
 /** The variable each simple name denotes, and the declaration of each variable. */
 export const symOf = new WeakMap<object, LocalSym>();
 /** The binary name of the class a name in an expression names, such as `Math` in `Math.abs(x)` (JLS 6.5.2). */
@@ -191,6 +236,8 @@ interface Scope {
   header?: ClassDecl;
   /** A static method, field or initializer, whose code is in a static context (JLS 8.1.3). */
   isStatic?: boolean;
+  /** The static method, field or initializer the scope is the body of (Place.staticDecl). */
+  staticDecl?: object;
 }
 
 const OBJECT = "java/lang/Object";
@@ -811,7 +858,8 @@ export function bindUnit(tops: ClassDecl[]): BoundUnit {
     if (decl.kind === "record") lowerRecord(decl);
     for (const f of decl.fields) {
       const init = f.initializer;
-      if (init) unboundInitializers.set(f, () => expr(init, f.isStatic ? statics : own, { cls: decl, parent: outerFrame }));
+      const scope: Scope = f.isStatic ? { parent: own, isStatic: true, staticDecl: f } : own;
+      if (init) unboundInitializers.set(f, () => expr(init, scope, { cls: decl, parent: outerFrame }));
     }
     for (const nested of decl.nestedClasses) if (!nested.isLocal) enterMembers(nested, own, memberFrame(decl, outerFrame));
   };
@@ -831,11 +879,12 @@ export function bindUnit(tops: ClassDecl[]): BoundUnit {
   const bodies = (decl: ClassDecl, outer: Scope | undefined, outerFrame: Frame | undefined): void => {
     const own = classScope(decl, outer);
     const frame = (): Frame => ({ cls: decl, parent: outerFrame });
+    const staticDecl = staticDeclAt(outer);
+    if (staticDecl) staticDeclOfClass.set(decl, staticDecl);
     // Its constructors construct its superclass part.
     if (outerFrame) creates(frame(), decl.superClass);
-    const statics: Scope = { parent: own, isStatic: true };
     for (const init of decl.initializers) {
-      if ("body" in init) block(init.body, init.isStatic ? statics : own, frame());
+      if ("body" in init) block(init.body, init.isStatic ? { parent: own, isStatic: true, staticDecl: init } : own, frame());
       else bindInitializer(init);
     }
     for (const m of decl.methods) method(m, own, frame());
@@ -863,7 +912,7 @@ export function bindUnit(tops: ClassDecl[]): BoundUnit {
   };
 
   const method = (m: MethodDecl, classScope: Scope, frame: Frame): void => {
-    const scope: Scope = { parent: classScope, typeParams: m.typeParams, isStatic: m.isStatic };
+    const scope: Scope = { parent: classScope, typeParams: m.typeParams, isStatic: m.isStatic, ...m.isStatic ? { staticDecl: m } : {} };
     frame.early = m.name === "<init>" && m.body.some(s => s.kind === "exprStmt" && s.expr.kind === "ctorCall");
     for (const p of m.params) param(p, scope, frame);
     block(m.body, scope, frame);
@@ -1031,7 +1080,28 @@ export function bindUnit(tops: ClassDecl[]): BoundUnit {
   const exprs = (es: (Expr | undefined)[], scope: Scope, frame: Frame) => { for (const e of es) if (e) expr(e, scope, frame); };
 
   /** Bind `e`, returning the pattern variables it introduces when true and when false (JLS 6.3.1). */
+  /** The nearest static method, field or initializer whose body `scope` is in (Place.staticDecl). */
+  const staticDeclAt = (scope: Scope | undefined): object | undefined => {
+    for (let s = scope; s; s = s.parent) if (s.staticDecl) return s.staticDecl;
+    return undefined;
+  };
+
+  /** Where code in `scope` and `frame` is (Place): a static context ends at the class around it, as an early construction context does. */
+  const placeAt = (scope: Scope, frame: Frame): Place => {
+    let isStatic = false;
+    for (let s: Scope | undefined = scope; s && !s.cls; s = s.parent) isStatic ||= !!s.isStatic;
+    let early: Place["early"];
+    let inLambda = false;
+    for (let f: Frame | undefined = frame; f && f.cls === frame.cls && !early; f = f.parent) {
+      if (f.early) early = inLambda ? "lambda" : "body";
+      inLambda ||= !!f.lambda;
+    }
+    const staticDecl = staticDeclAt(scope);
+    return { isStatic, ...early ? { early } : {}, ...staticDecl ? { staticDecl } : {} };
+  };
+
   const expr = (e: Expr, scope: Scope, frame: Frame): Bindings => {
+    placeOf.set(e, placeAt(scope, frame));
     switch (e.kind) {
       case "ident": name(e, scope, frame); return NONE;
       case "fieldAccess": qualifiedName(e, scope, frame); return NONE;
@@ -1084,6 +1154,7 @@ export function bindUnit(tops: ClassDecl[]): BoundUnit {
         return NONE;
       }
       case "assign": {
+        if (!e.op) simplyAssigned.add(e.target);
         exprs([e.target, e.value], scope, frame);
         // A guard may assign only the variables declared in it (JLS 14.11.1).
         const sym = symOf.get(e.target);
