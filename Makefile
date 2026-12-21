@@ -6,7 +6,7 @@
 RAOH_JAR             := raoh-0.9.0.jar
 RAOH_JSON_JAR        := raoh-json-0.9.0.jar
 NOTATION_199X_JAR    := notation-199x-0.2.0.jar
-JACKSON_ANN_JAR      := jackson-annotations-3.0-rc5.jar
+JACKSON_ANN_JAR      := jackson-annotations-2.21.jar
 JACKSON_CORE_JAR     := jackson-core-3.1.0.jar
 JACKSON_DATABIND_JAR := jackson-databind-3.1.0.jar
 CLOJURE_JAR          := clojure-1.12.0.jar
@@ -53,7 +53,7 @@ web/$(NOTATION_199X_JAR):
 
 web/$(JACKSON_ANN_JAR):
 	mvn dependency:copy \
-	  -Dartifact=com.fasterxml.jackson.core:jackson-annotations:3.0-rc5 \
+	  -Dartifact=com.fasterxml.jackson.core:jackson-annotations:2.21 \
 	  -DoutputDirectory=web \
 	  -Dmdep.stripVersion=false
 
