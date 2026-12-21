@@ -3,16 +3,17 @@
 # ============================================================
 
 # --- Versioned JAR filenames (update here when versions change) ---
-RAOH_JAR             := raoh-0.4.0.jar
-RAOH_JSON_JAR        := raoh-json-0.4.0.jar
-JACKSON_ANN_JAR      := jackson-annotations-3.0-rc5.jar
+RAOH_JAR             := raoh-0.9.0.jar
+RAOH_JSON_JAR        := raoh-json-0.9.0.jar
+NOTATION_199X_JAR    := notation-199x-0.2.0.jar
+JACKSON_ANN_JAR      := jackson-annotations-2.21.jar
 JACKSON_CORE_JAR     := jackson-core-3.1.0.jar
 JACKSON_DATABIND_JAR := jackson-databind-3.1.0.jar
 CLOJURE_JAR          := clojure-1.12.0.jar
 CLOJURE_SPEC_JAR     := spec.alpha-0.5.238.jar
 CLOJURE_CORE_SPEC_JAR := core.specs.alpha-0.4.74.jar
 
-JAR_NAMES := $(RAOH_JAR) $(RAOH_JSON_JAR) $(JACKSON_ANN_JAR) \
+JAR_NAMES := $(RAOH_JAR) $(RAOH_JSON_JAR) $(NOTATION_199X_JAR) $(JACKSON_ANN_JAR) \
              $(JACKSON_CORE_JAR) $(JACKSON_DATABIND_JAR)
 CLOJURE_JAR_NAMES := $(CLOJURE_JAR) $(CLOJURE_SPEC_JAR) $(CLOJURE_CORE_SPEC_JAR)
 ALL_JAR_NAMES := $(JAR_NAMES) $(CLOJURE_JAR_NAMES)
@@ -34,19 +35,25 @@ all: dev-jars shim javac wasm
 # ============================================================
 web/$(RAOH_JAR):
 	mvn dependency:copy \
-	  -Dartifact=net.unit8.raoh:raoh:0.4.0 \
+	  -Dartifact=net.unit8.raoh:raoh:0.9.0 \
 	  -DoutputDirectory=web \
 	  -Dmdep.stripVersion=false
 
 web/$(RAOH_JSON_JAR):
 	mvn dependency:copy \
-	  -Dartifact=net.unit8.raoh:raoh-json:0.4.0 \
+	  -Dartifact=net.unit8.raoh:raoh-json:0.9.0 \
+	  -DoutputDirectory=web \
+	  -Dmdep.stripVersion=false
+
+web/$(NOTATION_199X_JAR):
+	mvn dependency:copy \
+	  -Dartifact=net.unit8.199x:notation-199x:0.2.0 \
 	  -DoutputDirectory=web \
 	  -Dmdep.stripVersion=false
 
 web/$(JACKSON_ANN_JAR):
 	mvn dependency:copy \
-	  -Dartifact=com.fasterxml.jackson.core:jackson-annotations:3.0-rc5 \
+	  -Dartifact=com.fasterxml.jackson.core:jackson-annotations:2.21 \
 	  -DoutputDirectory=web \
 	  -Dmdep.stripVersion=false
 

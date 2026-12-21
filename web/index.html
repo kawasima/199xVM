@@ -913,7 +913,7 @@ public class RecordModernDemo {
 }
 `,
       raoh_primitives: `import net.unit8.raoh.Result;
-import static net.unit8.raoh.ObjectDecoders.*;
+import static net.unit8.raoh.decode.ObjectDecoders.*;
 
 void main() {
     // Basic decoding
@@ -942,7 +942,7 @@ void main() {
 }
 `,
       raoh_domain_map: `import net.unit8.raoh.Result;
-import static net.unit8.raoh.ObjectDecoders.*;
+import static net.unit8.raoh.decode.ObjectDecoders.*;
 
 record Email(String value) {}
 record Age(int value) {}
@@ -963,8 +963,8 @@ void main() {
 `,
       raoh_combine: `import java.util.Map;
 import net.unit8.raoh.*;
-import static net.unit8.raoh.ObjectDecoders.*;
-import static net.unit8.raoh.map.MapDecoders.*;
+import static net.unit8.raoh.decode.ObjectDecoders.*;
+import static net.unit8.raoh.decode.map.MapDecoders.*;
 
 record User(String name, int age) {}
 
@@ -987,8 +987,8 @@ void main() {
 `,
       raoh_nested: `import java.util.Map;
 import net.unit8.raoh.*;
-import static net.unit8.raoh.ObjectDecoders.*;
-import static net.unit8.raoh.map.MapDecoders.*;
+import static net.unit8.raoh.decode.ObjectDecoders.*;
+import static net.unit8.raoh.decode.map.MapDecoders.*;
 
 record Address(String city, String zip) {}
 record Customer(String name, Address address) {}
@@ -1022,8 +1022,8 @@ void main() {
       raoh_list: `import java.util.List;
 import java.util.Map;
 import net.unit8.raoh.*;
-import static net.unit8.raoh.ObjectDecoders.*;
-import static net.unit8.raoh.map.MapDecoders.*;
+import static net.unit8.raoh.decode.ObjectDecoders.*;
+import static net.unit8.raoh.decode.map.MapDecoders.*;
 
 record OrderItem(String productId, int quantity) {}
 
@@ -1054,8 +1054,8 @@ void main() {
       raoh_optional: `import java.util.HashMap;
 import java.util.Map;
 import net.unit8.raoh.*;
-import static net.unit8.raoh.ObjectDecoders.*;
-import static net.unit8.raoh.map.MapDecoders.*;
+import static net.unit8.raoh.decode.ObjectDecoders.*;
+import static net.unit8.raoh.decode.map.MapDecoders.*;
 
 void main() {
     // Three states: present / null / absent
@@ -1090,9 +1090,9 @@ void main() {
 `,
       raoh_enum: `import java.util.Map;
 import net.unit8.raoh.*;
-import static net.unit8.raoh.ObjectDecoders.*;
-import static net.unit8.raoh.map.MapDecoders.*;
-import static net.unit8.raoh.Decoders.*;
+import static net.unit8.raoh.decode.ObjectDecoders.*;
+import static net.unit8.raoh.decode.map.MapDecoders.*;
+import static net.unit8.raoh.decode.Decoders.*;
 
 enum Role { ADMIN, MEMBER, GUEST }
 
@@ -1116,8 +1116,8 @@ void main() {
 `,
       raoh_errors: `import java.util.Map;
 import net.unit8.raoh.*;
-import static net.unit8.raoh.ObjectDecoders.*;
-import static net.unit8.raoh.map.MapDecoders.*;
+import static net.unit8.raoh.decode.ObjectDecoders.*;
+import static net.unit8.raoh.decode.map.MapDecoders.*;
 
 void main() {
     // All errors accumulate — not short-circuited
@@ -1773,11 +1773,12 @@ public class JvmInterfaceDefault implements Describable {
 
     async function loadBootstrapJars() {
       const jarUrls = [
-        "./raoh-0.4.0.jar",
-        "./jackson-annotations-3.0-rc5.jar",
+        "./raoh-0.9.0.jar",
+        "./notation-199x-0.2.0.jar",
+        "./jackson-annotations-2.21.jar",
         "./jackson-core-3.1.0.jar",
         "./jackson-databind-3.1.0.jar",
-        "./raoh-json-0.4.0.jar",
+        "./raoh-json-0.9.0.jar",
       ];
       // Fetch all JARs in parallel
       log("info", `Fetching ${jarUrls.length} JARs in parallel...`);
