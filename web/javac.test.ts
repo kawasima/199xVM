@@ -6675,6 +6675,38 @@ describe("Anonymous classes of qualified class instance creations (JLS 15.9.1, 1
   }
 });
 
+describe("Enclosing instances, lexically and as an object holds them (JLS 8.1.3, 8.8.7.1, 15.8.4, 15.9.2)", () => {
+  // Each expected value is what javac 25 and HotSpot give; a RegExp marks a program javac rejects.
+  const programs: [string, string, string | RegExp][] = [
+    ["a lambda body in a constructor's prologue reads a field of an enclosing instance (JLS 8.8.7.1, 15.8.4)", "import java.util.function.*; public class T { int ov = 8; class I { int y; I() { IntSupplier s = () -> ov; super(); y = s.getAsInt(); } } public static String run() { return \"\" + new T().new I().y; } }", "8"],
+    ["a lambda body in a constructor's prologue takes the enclosing instance before the variables it captures", "import java.util.function.*; public class T { int ov = 8; class I { int y; I(int v) { int w = v + 1; IntBinaryOperator s = (p, q) -> ov + w * 10 + p * 100 + q * 1000; super(); y = s.applyAsInt(2, 3); } } public static String run() { return \"\" + new T().new I(4).y; } }", "3258"],
+    ["a lambda body in a lambda body of a constructor's prologue reaches the enclosing instances", "import java.util.function.*; public class T { int ov = 3; class A { int av = 4; class B { int y; B() { Supplier<IntSupplier> s = () -> () -> ov * 10 + av; super(); y = s.get().getAsInt(); } } } public static String run() { return \"\" + new T().new A().new B().y; } }", "34"],
+    ["a lambda body in an argument of this(...) reads a field of an enclosing instance", "import java.util.function.*; public class T { int ov = 7; class I { int y; I(int v) { y = v; } I() { this(((IntSupplier) () -> ov).getAsInt()); } } public static String run() { return \"\" + new T().new I().y; } }", "7"],
+    ["an anonymous class in a constructor's prologue calls a method of an enclosing instance", "import java.util.function.*; public class T { int k() { return 4; } class I { int y; I() { IntSupplier t = new IntSupplier() { public int getAsInt() { return k(); } }; super(); y = t.getAsInt(); } } public static String run() { return \"\" + new T().new I().y; } }", "4"],
+    ["an anonymous class created in a lambda body of a constructor's prologue reads T.this", "import java.util.function.*; public class T { int ov = 8; class I { int y; I() { Supplier<IntSupplier> s = () -> new IntSupplier() { public int getAsInt() { return T.this.ov * 2; } }; super(); y = s.get().getAsInt(); } } public static String run() { return \"\" + new T().new I().y; } }", "16"],
+    ["a local class of a constructor's prologue, created after super(), reads a field of an enclosing instance", "public class T { int ov = 6; class I { int y; I() { class L { int g() { return ov; } } super(); y = new L().g(); } } public static String run() { return \"\" + new T().new I().y; } }", "6"],
+    ["an anonymous class in a constructor's prologue extends a local class of the prologue", "public class T { int ov = 2; class I { int y; I() { class L { int g() { return ov; } } L l = new L() { int g() { return super.g() + 10; } }; super(); y = l.g(); } } public static String run() { return \"\" + new T().new I().y; } }", "12"],
+    ["T.this in an inner class that extends T is the enclosing instance, not this (JLS 15.8.4)", "public class T { class I extends T { boolean same() { return T.this == this; } } public static String run() { return \"\" + new T().new I().same(); } }", "false"],
+    ["a field an inner class inherits from T and the same field of T.this are two fields", "public class T { int x = 5; class I extends T { I() { x = 9; } int g() { return x + T.this.x * 10; } } public static String run() { return \"\" + new T().new I().g(); } }", "59"],
+    ["this(...) of an inner class that extends T passes on the enclosing instance its constructor took", "public class T { int x = 1; class I extends T { int y; I() { this(2); } I(int v) { y = v + T.this.x * 10; } } public static String run() { T t = new T(); t.x = 4; return \"\" + t.new I().y; } }", "42"],
+    ["a local class created in an anonymous subclass of T takes T.this, not the anonymous object (JLS 15.9.2)", "public class T { int id; T(int id) { this.id = id; } int m() { class L { int g() { return id; } } return new T(7) { int h() { return new L().g(); } }.h(); } public static String run() { return \"\" + new T(3).m(); } }", "3"],
+    ["an inner class created in an inner class that has it as a member by inheritance takes this (JLS 15.9.2)", "public class T { int id; T(int id) { this.id = id; } class N { int g() { return id; } } class I extends T { I() { super(9); } int h() { return new N().g(); } } public static String run() { return \"\" + new T(3).new I().h(); } }", "9"],
+    ["a lambda body in a constructor's prologue reads a field of the object being constructed", "import java.util.function.*; public class T { class I { int k = 1; I() { IntSupplier s = () -> k; super(); } } }", /Cannot reference k before supertype constructor has been called/],
+    ["an anonymous class in a constructor's prologue reads a field of the object being constructed", "import java.util.function.*; public class T { class I { int k = 1; I() { IntSupplier t = new IntSupplier() { public int getAsInt() { return k; } }; super(); } } }", /Cannot reference k before supertype constructor has been called/],
+    ["a local class in a constructor's prologue names I.this of the class being constructed", "public class T { class I { int k; I() { class L { int g() { return I.this.k; } } super(); } } }", /Cannot reference this before supertype constructor has been called/],
+    ["a local class in a constructor's prologue creates an inner class of the class being constructed", "public class T<E> { class N { E e; } T(E e) { class L { N n = new N(); } super(); } }", /Cannot reference this before supertype constructor has been called/],
+    ["a lambda body in a constructor's prologue of a static class reads a field of the class around it", "import java.util.function.*; public class T { int ov; static class I { I() { IntSupplier s = () -> ov; super(); } } }", /Non-static variable 'ov' cannot be referenced from a static context/],
+    ["S.this where S is a superclass that does not enclose the class (JLS 15.8.4)", "public class T { static class S {} static class U extends S { Object f() { return S.this; } } }", /Not an enclosing class: T\$S/],
+  ];
+  for (const [name, source, expected] of programs) {
+    if (expected instanceof RegExp) {
+      test(`rejects: ${name}`, () => { assert.throws(() => compile(source), expected); });
+    } else {
+      test(name, async () => { assert.equal(await runSnippet(source, "T"), expected); });
+    }
+  }
+});
+
 describe("Type declarations at top level, as members and in blocks (JLS 7.6, 8.1.3, 8.5, 8.9, 8.10, 9.5, 9.6, 13.1, 14.3)", () => {
   // Each program compiles to the classes javac 25 writes for it, which load through the HotSpot verifier (see "Class files").
   const classes: [string, string, string[]][] = [

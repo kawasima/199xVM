@@ -93,15 +93,19 @@ export interface ClassDecl {
   isStatic?: boolean;
   /**
    * With an enclosing instance (JLS 8.1.3, 15.9.2): an inner class not
-   * declared in a static context. This is not the negation of being static:
-   * a top-level class is not static and has none, and neither has a local
-   * class declared in a static method, which is inner.
+   * declared in a static context, a direct inner class of `outer`. This is
+   * not the negation of being static: a top-level class is not static and
+   * has none, and neither has a local class declared in a static method,
+   * which is inner.
    */
   hasEnclosingInstance?: boolean;
   /**
-   * Declared in an early construction context (JLS 8.8.7.1): a local or
-   * anonymous class in a constructor's prologue, which has no enclosing
-   * instance of the class being constructed, though not static nor in a static context.
+   * Declared in the early construction context of `outer` (JLS 8.8.7): a
+   * local or anonymous class in the prologue of a constructor of `outer`.
+   * Its enclosing instance is the object being constructed, which it may
+   * not use (JLS 8.8.7.1, 15.8.4); the lexically enclosing instances beyond
+   * that object are usable, and its object holds the first of them in place
+   * of the one it may not use, as javac's does (constructorExtras).
    */
   inEarlyConstruction?: boolean;
   /** Declared in a block, or by a class instance creation (JLS 14.3, 15.9.5). */
@@ -205,6 +209,13 @@ export interface MethodDecl {
   isSynthetic?: boolean;
   /** A lambda body from a constructor's prologue, an early construction context (JLS 8.8.7.1). */
   isEarly?: boolean;
+  /**
+   * Of a lambda body that `isEarly`: its first parameter is the enclosing
+   * instance of the object being constructed, through which its code
+   * reaches the lexically enclosing instances, as the constructor does
+   * through its own (JLS 8.8.7.1, 15.8.4).
+   */
+  takesEnclosingInstance?: boolean;
   /** The last parameter is a variable arity parameter (JLS 8.4.1). */
   isVarargs?: boolean;
   /** The types of the throws clause, which may be type variables (JLS 8.4.6). */

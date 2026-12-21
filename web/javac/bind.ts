@@ -1189,12 +1189,14 @@ export function bindUnit(tops: ClassDecl[]): BoundUnit {
     bodies(decl, scope, frame);
   };
 
-  /** A class declared in a constructor's prologue has no enclosing instance of the class being constructed (JLS 8.1.3, 15.9.2). */
+  /**
+   * A class declared in a constructor's prologue is in the early construction
+   * context of the class being constructed (JLS 8.8.7): it is still a direct
+   * inner class of that class, whose object it may not use (JLS 8.8.7.1).
+   */
   const inPrologue = (decl: ClassDecl, frame: Frame): void => {
     for (let f: Frame | undefined = frame; f && f.cls === frame.cls; f = f.parent) {
-      if (!f.early) continue;
-      decl.hasEnclosingInstance = false;
-      decl.inEarlyConstruction = true;
+      if (f.early) decl.inEarlyConstruction = true;
     }
   };
 
